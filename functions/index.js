@@ -1277,6 +1277,10 @@ exports.purchaseRaffleTicket = onCall(async (request) => {
                 lame_points: newBalance,
                 updated_at: admin.firestore.FieldValue.serverTimestamp()
             });
+            transaction.set(admin.firestore().collection('public_profiles').doc(userId), {
+                lame_points: newBalance,
+                updated_at: admin.firestore.FieldValue.serverTimestamp()
+            }, { merge: true });
 
             // Mise à jour de user_stats avec le total des Lames dépensées
             transaction.set(userStatsRef, {
@@ -1452,6 +1456,10 @@ exports.placeBid = onCall(async (request) => {
                         lame_points: admin.firestore.FieldValue.increment(currentHighestBid),
                         updated_at: admin.firestore.FieldValue.serverTimestamp()
                     });
+                    transaction.set(admin.firestore().collection('public_profiles').doc(oldBidderId), {
+                        lame_points: (oldBidderDoc.data().lame_points || 0) + currentHighestBid,
+                        updated_at: admin.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true });
 
                     const refundHistoryRef = oldBidderRef.collection('lame_history').doc();
                     transaction.set(refundHistoryRef, {
@@ -1470,6 +1478,10 @@ exports.placeBid = onCall(async (request) => {
                 lame_points: admin.firestore.FieldValue.increment(-amountToDeduct),
                 updated_at: admin.firestore.FieldValue.serverTimestamp()
             });
+            transaction.set(admin.firestore().collection('public_profiles').doc(userId), {
+                lame_points: newBalance,
+                updated_at: admin.firestore.FieldValue.serverTimestamp()
+            }, { merge: true });
 
             // Mettre à jour le document de l'état de l'enchère (séparé pour éviter la contention)
             transaction.set(contestStateRef, {

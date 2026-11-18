@@ -475,8 +475,10 @@ class OnboardingGuard extends StatelessWidget {
           if (snapshot.hasData && snapshot.data != null) {
             return MainScreenController();
           }
-          // L'utilisateur est déconnecté : réinitialise les contrôleurs pour éviter les résidus
-          resetAppControllers();
+          // L'utilisateur est déconnecté : réinitialise les contrôleurs après la frame pour éviter setState during build
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            resetAppControllers();
+          });
           return const AuthScreen();
         },
       );

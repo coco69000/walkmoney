@@ -4183,7 +4183,6 @@ class NavigationController extends GetxController {
         homeController._updateDriverMarker(snappedOnNew, newBearing);
       }
 
-      _cumulatedDeviationMeters = 0.0;
       _lastOnRoutePosition = snappedOnNew;
       _lastOnRouteTime = DateTime.now();
 
@@ -8036,7 +8035,7 @@ class ShopItem {
   }
 }
 
-const bool ENABLE_SECURITY_CHECKS = false;
+const bool ENABLE_SECURITY_CHECKS = true;
 
 /// ================================================================
 /// SERVICE DE FOND : Détection position domicile et Navigation
@@ -8338,22 +8337,21 @@ void onBackgroundServiceStart(ServiceInstance service) async {
             if (speedKmh <= WARNING_SPEED_THRESHOLD_KMH) {
               _showBackgroundWarning('highSpeedWarning'.tr,
                   'youDriveFastConfirmTransport'.tr);
-              return;
-            }
-
-            // Si > 60km/h pendant plus de 15s en marchant (Grosse triche)
-            if (bgHighSpeedBurstStartTime == null) {
-              bgHighSpeedBurstStartTime = DateTime.now();
-              await SecureBgStorage.setInt('bg_high_speed_burst_start',
-                  bgHighSpeedBurstStartTime!.millisecondsSinceEpoch);
-            }
-            if (DateTime.now()
-                    .difference(bgHighSpeedBurstStartTime!)
-                    .inSeconds >
-                15) {
-              await _safeServiceInvoke(service, 'cheat_detected',
-                  {'reason': 'speed_violation_burst'});
-              return;
+            } else {
+              // Si > 60km/h pendant plus de 15s en marchant (Grosse triche)
+              if (bgHighSpeedBurstStartTime == null) {
+                bgHighSpeedBurstStartTime = DateTime.now();
+                await SecureBgStorage.setInt('bg_high_speed_burst_start',
+                    bgHighSpeedBurstStartTime!.millisecondsSinceEpoch);
+              }
+              if (DateTime.now()
+                      .difference(bgHighSpeedBurstStartTime!)
+                      .inSeconds >
+                  15) {
+                await _safeServiceInvoke(service, 'cheat_detected',
+                    {'reason': 'speed_violation_burst'});
+                return;
+              }
             }
           } else {
             bgHighSpeedBurstStartTime = null;
@@ -8375,10 +8373,10 @@ void onBackgroundServiceStart(ServiceInstance service) async {
               if (speedKmh > MAX_VEHICLE_SPEED_VIOLATION_KMH) {
                 await _safeServiceInvoke(service, 'cheat_detected',
                     {'reason': 'vehicle_speed_violation'});
+                return;
               } else {
                 _showBackgroundWarning("Vitesse excessive",
                     "Réduisez l'allure ou vérifiez votre mode de transport.");
-                return; // Pause
               }
             }
           } else {
