@@ -17,6 +17,7 @@ class AuthController extends GetxController {
   final RxInt currentPage = 0.obs;
 
   final RxBool isLoadingAuth = false.obs;
+  final RxBool isRegistering = false.obs;
   final RxBool isLogin = true.obs;
   final RxBool acceptTerms = false.obs;
 
@@ -248,6 +249,7 @@ class AuthController extends GetxController {
           return;
         }
 
+        isRegistering.value = true;
         fb_auth.UserCredential userCred =
             await fb_auth.FirebaseAuth.instance.createUserWithEmailAndPassword(
           email: email,
@@ -388,6 +390,7 @@ class AuthController extends GetxController {
         }
       });
     } finally {
+      isRegistering.value = false;
       isLoadingAuth.value = false;
     }
   }
@@ -452,6 +455,7 @@ class OnboardingGuard extends StatelessWidget {
         : Get.put(AuthController());
 
     return Obx(() {
+      final bool isRegistering = authController.isRegistering.value;
       if (authController.isLoadingOnboarding.value) {
         return const Scaffold(
           body: Center(child: CircularProgressIndicator(color: primaryGreen)),
@@ -466,7 +470,8 @@ class OnboardingGuard extends StatelessWidget {
       return StreamBuilder<fb_auth.User?>(
         stream: fb_auth.FirebaseAuth.instance.authStateChanges(),
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          if (snapshot.connectionState == ConnectionState.waiting ||
+              isRegistering) {
             return const Scaffold(
               body:
                   Center(child: CircularProgressIndicator(color: primaryGreen)),

@@ -1083,6 +1083,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       final List<dynamic> steps = leg['steps'] as List<dynamic>;
 
       LatLng? firstTransitStopLocation;
+      LatLng? alightingStopLocation;
       DateTime? transitDepartureTime;
       bool transitStopFound = false;
 
@@ -1165,14 +1166,6 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
             }
             transitStopFound = true;
 
-            _safeSnackbar(
-              "🚌 Embarquement",
-              'busStopReachedWaiting'.tr,
-              backgroundColor: Colors.blue.shade700,
-              duration: const Duration(seconds: 3),
-              snackPosition: SnackPosition.BOTTOM,
-            );
-
             if (Get.isRegistered<NavigationController>()) {
               Get.find<NavigationController>().currentInstructionText.value =
                   'busStopReachedWaiting'.tr;
@@ -1192,14 +1185,6 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
               'type': 'correspondence',
               'line': currentLine,
             });
-
-            _safeSnackbar(
-              "🔄 Correspondance",
-              "Ligne $currentLine. Changez de bus ici.",
-              backgroundColor: Colors.orange.shade700,
-              duration: const Duration(seconds: 4),
-              snackPosition: SnackPosition.BOTTOM,
-            );
 
             if (Get.isRegistered<NavigationController>()) {
               Get.find<NavigationController>().currentInstructionText.value =
@@ -1225,19 +1210,12 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
                   steps[stepIndex + 1]['travel_mode'] != 'TRANSIT')) {
             double lat = (step['end_location']['lat'] as num).toDouble();
             double lng = (step['end_location']['lng'] as num).toDouble();
+            alightingStopLocation = LatLng(lat, lng);
             busStops.add({
-              'location': LatLng(lat, lng),
+              'location': alightingStopLocation,
               'type': 'arrival',
               'line': currentLine,
             });
-
-            _safeSnackbar(
-              "🚌 Descente",
-              "Arrêt atteint. Descendez du bus ici.",
-              backgroundColor: Colors.green.shade700,
-              duration: const Duration(seconds: 3),
-              snackPosition: SnackPosition.BOTTOM,
-            );
           }
 
           String segmentColor = "#3d5afe";
@@ -1334,7 +1312,8 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
         nav.setRouteInstructions(steps);
         if (transitStopFound && firstTransitStopLocation != null) {
           nav.setTargetTransitStop(
-              firstTransitStopLocation, transitDepartureTime);
+              firstTransitStopLocation, transitDepartureTime,
+              alightingLocation: alightingStopLocation);
         } else {
           nav.clearTargetTransitStop();
         }
@@ -2239,6 +2218,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
                 "❌ Message d'erreur détaillé : ${data['error_message'] ?? 'Aucun message d\'erreur fourni par Google.'}");
 
             transitRouteOptions.clear();
+            showTransitOptions.value = true;
             gettingRoute.value = false;
             _safeSnackbar(
               "Transports",
@@ -2635,6 +2615,7 @@ class NavigationController extends GetxController {
 
   // Variables spécifiques Arrêt de Bus
   LatLng? _targetBusStopLocation;
+  LatLng? _alightingBusStopLocation;
   DateTime? _targetBusStopSchedule;
   DateTime? _busStopArrivalTime; // Ajout pour la détection d'arrêt de bus
   bool _hasReachedBusStop = false;
@@ -2924,14 +2905,17 @@ class NavigationController extends GetxController {
   void setActiveUserProfile(UserProfile? profile) =>
       _activeUserProfile = profile;
 
-  void setTargetTransitStop(LatLng location, DateTime? schedule) {
+  void setTargetTransitStop(LatLng location, DateTime? schedule,
+      {LatLng? alightingLocation}) {
     _targetBusStopLocation = location;
+    _alightingBusStopLocation = alightingLocation;
     _targetBusStopSchedule = schedule;
     _hasReachedBusStop = false;
   }
 
   void clearTargetTransitStop() {
     _targetBusStopLocation = null;
+    _alightingBusStopLocation = null;
     _targetBusStopSchedule = null;
     _hasReachedBusStop = false;
   }
@@ -3277,20 +3261,6 @@ class NavigationController extends GetxController {
         );
       }
 
-      // Arrivée à un arrêt (si déjà dans le bus)
-      if (isOnBus.value && distanceToStop <= 15.0 && currentSpeedKmh < 5.0) {
-        isOnBus.value = false;
-        _busStopArrivalTime = DateTime.now();
-        currentInstructionText.value =
-            'busAtStopAlight'.tr;
-        homeController._safeSnackbar(
-          "🚌 Arrivée",
-          'busAtStopAlight'.tr,
-          backgroundColor: Colors.blue.shade700,
-          duration: const Duration(seconds: 4),
-        );
-      }
-
       // --- CORRECTION LOGIQUE RETARD BUS ---
       if (_busStopArrivalTime != null &&
           _hasReachedBusStop &&
@@ -3323,6 +3293,27 @@ class NavigationController extends GetxController {
           !_isScheduleDialogOpen &&
           !_hasReachedBusStop) {
         _checkBusStopArrivalLogic();
+      }
+    }
+
+    // Arrivée à l'arrêt de descente (si déjà dans le bus)
+    if (isOnBus.value && _alightingBusStopLocation != null) {
+      double distanceToAlight = Geolocator.distanceBetween(
+          rawPos.latitude,
+          rawPos.longitude,
+          _alightingBusStopLocation!.latitude,
+          _alightingBusStopLocation!.longitude);
+      if (distanceToAlight <= 25.0 && currentSpeedKmh < 8.0) {
+        isOnBus.value = false;
+        _alightingBusStopLocation = null;
+        _busStopArrivalTime = DateTime.now();
+        currentInstructionText.value = 'busAtStopAlight'.tr;
+        homeController._safeSnackbar(
+          "🚌 Arrivée",
+          'busAtStopAlight'.tr,
+          backgroundColor: Colors.blue.shade700,
+          duration: const Duration(seconds: 4),
+        );
       }
     }
 
@@ -3420,7 +3411,7 @@ class NavigationController extends GetxController {
                 ),
                 ElevatedButton(
                   onPressed: () => Get.back(result: true),
-                  child: Text('continue'.tr),
+                  child: Text('continueWord'.tr),
                 ),
               ],
             ),
@@ -4986,7 +4977,11 @@ class NavigationController extends GetxController {
     );
   }
 
-  void stopNavigation({bool keepChallengeCallbacks = false}) {
+  void stopNavigation({
+    bool keepChallengeCallbacks = false,
+    bool keepStoreCallbacks = false,
+    bool deferCleanup = false,
+  }) {
     _stopGpsWatchdog();
     _isUpdatingGpsStream = false;
     positionStream?.cancel();
@@ -4999,11 +4994,13 @@ class NavigationController extends GetxController {
     _transitOffRouteSince = null;
     _transitOffRouteLongWarning = false;
 
-    // CORRECTION : Ne pas écraser le défi si on demande de le garder pour la popup/minuteur
+    // CORRECTION : Ne pas écraser le défi ou le magasin si on demande de les garder pour la popup/minuteur
     if (!keepChallengeCallbacks) {
       activeChallenge = null;
     }
-    onStoreDestinationReached = null;
+    if (!keepStoreCallbacks) {
+      onStoreDestinationReached = null;
+    }
 
     // ── Firebase : log annulation si trajet en cours ─────────────────────
     if (_activeTripId != null) {
@@ -5018,13 +5015,16 @@ class NavigationController extends GetxController {
     SharedPreferences.getInstance().then((prefs) {
       prefs.remove('active_nav_running');
     });
+    SecureBgStorage.setBool('bg_is_navigating', false);
 
-    homeController.clearDestination();
+    if (!keepStoreCallbacks && !deferCleanup) {
+      homeController.clearDestination();
+      _speedHistory.clear();
+    }
     isCameraLocked.value = true;
     isOnBus.value = false;
     _transitMonitor = null;
     speedController.cheatStatus.value = CheatModeStatus.none;
-    _speedHistory.clear();
     _recentWalkingSpeeds.clear();
     _highSpeedBurstStartTime = null;
     _isSwitchingModeDialogTrace = false;
@@ -5065,6 +5065,8 @@ class NavigationController extends GetxController {
     }
 
     final bool isChallengeTrip = activeChallenge != null;
+    final bool isStoreTrip = homeController.isNavigatingToStore.value &&
+        onStoreDestinationReached != null;
     int lamesGagnees = homeController.activeRouteEstimatedGain.value;
 
     _lastCompletedTripId = _activeTripId ?? _lastCompletedTripId;
@@ -5089,8 +5091,9 @@ class NavigationController extends GetxController {
     } else {
       _showNotification('🏁 ' + 'arrivalNotificationTitle'.tr, 'tripCompleted'.tr, id: 3);
       stopNavigation(
-          keepChallengeCallbacks:
-              isChallengeTrip); // On garde le callback pour la popup !
+          keepChallengeCallbacks: isChallengeTrip,
+          keepStoreCallbacks: isStoreTrip,
+          deferCleanup: true); // On garde les callbacks & données pour la popup !
       _showArrivalRecapPopup(duration, avgSpeed, isChallenge: isChallengeTrip);
     }
   }
@@ -5234,6 +5237,7 @@ class NavigationController extends GetxController {
     // Nettoyage final
     activeChallenge = null;
     onStoreDestinationReached = null;
+    _speedHistory.clear();
 
     homeController.clearDestination();
     speedController.cheatStatus.value = CheatModeStatus.none;
@@ -7810,6 +7814,7 @@ class Challenge {
       'challenge_id': id,
       'status': status.toString().split('.').last,
       'current_step': currentStep,
+      'total_steps': visitCount ?? 1,
       'started_at': startedAtUser ?? FieldValue.serverTimestamp(),
       'selected_store': selectedStore,
       'proof_image_identifier': proofImageIdentifier,
@@ -8209,10 +8214,13 @@ void onBackgroundServiceStart(ServiceInstance service) async {
           (await SecureBgStorage.getBool('bg_is_navigating')) ?? false;
       final bool isAppInForeground =
           prefs.getBool('is_app_in_foreground') ?? false;
+      final int lastHeartbeat = prefs.getInt('fg_heartbeat_ms') ?? 0;
+      final bool isHeartbeatFresh = lastHeartbeat == 0 ||
+          (DateTime.now().millisecondsSinceEpoch - lastHeartbeat) < 45000;
 
       if (!isNavigating) return;
 
-      if (isAppInForeground) {
+      if (isAppInForeground && isHeartbeatFresh) {
         // L'application gère déjà l'anti-triche et la navigation au premier plan.
         return;
       }
@@ -8617,6 +8625,7 @@ void onBackgroundServiceStart(ServiceInstance service) async {
     await prefs.remove('bg_elevation_factor');
     await prefs.remove('bg_max_deviation');
     await prefs.remove('bg_route_polyline');
+    startBackgroundTracking(false);
     print('[BG] Navigation terminée, nettoyage effectué.');
   });
 
@@ -8997,9 +9006,10 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
                 : 'forceUpdateMessageDefault'.tr);
 
         // Détection automatique du bon Store (iOS vs Android)
+        final bool isIos = !kIsWeb && Platform.isIOS;
         final String defaultStoreUrl =
-            Platform.isIOS ? IOS_STORE_URL : ANDROID_STORE_URL;
-        final String storeUrl = (Platform.isIOS
+            isIos ? IOS_STORE_URL : ANDROID_STORE_URL;
+        final String storeUrl = (isIos
                 ? data['storeUrlIos']
                 : data['storeUrlAndroid']) ??
             data['storeUrl'] ??
@@ -9261,6 +9271,8 @@ class LeaderboardController extends GetxController {
   final RxString userCountry = 'Chargement...'.obs;
   final RxBool isLoadingCountry = true.obs;
   final RxList<String> friendIds = <String>[].obs;
+  final RxList<String> friendRequestsSent = <String>[].obs;
+  final RxList<String> friendRequestsReceived = <String>[].obs;
   final RxBool isLoadingFriends = true.obs;
 
   @override
@@ -9324,10 +9336,18 @@ class LeaderboardController extends GetxController {
     try {
       final userDoc = await _firestore.collection('users').doc(userId).get();
       if (userDoc.exists) {
+        final data = userDoc.data();
         final ids =
-            (userDoc.data()?['friend_ids'] as List<dynamic>?)?.cast<String>() ??
+            (data?['friend_ids'] as List<dynamic>?)?.cast<String>() ?? [];
+        final sent =
+            (data?['friend_requests_sent'] as List<dynamic>?)?.cast<String>() ??
                 [];
+        final received = (data?['friend_requests_received'] as List<dynamic>?)
+                ?.cast<String>() ??
+            [];
         friendIds.assignAll(ids);
+        friendRequestsSent.assignAll(sent);
+        friendRequestsReceived.assignAll(received);
         isLoadingFriends.value = false;
       }
     } catch (e) {
@@ -9584,16 +9604,6 @@ class LeaderboardScreen extends StatelessWidget {
           !controller.isLoadingCountry.value &&
           controller.userCountry.value != 'Monde') {
         query = query.where('country', isEqualTo: controller.userCountry.value);
-      } else if (controller.selectedFilter.value == 'friends' &&
-          !controller.isLoadingFriends.value) {
-        if (controller.friendIds.isNotEmpty) {
-          List<String> queryIds = List.from(controller.friendIds);
-          final currentUserId = _firebaseAuth.currentUser?.uid;
-          if (currentUserId != null && !queryIds.contains(currentUserId)) {
-            queryIds.add(currentUserId);
-          }
-          query = query.where(FieldPath.documentId, whereIn: queryIds);
-        }
       }
 
       return Scaffold(
@@ -9632,9 +9642,11 @@ class LeaderboardScreen extends StatelessWidget {
                   ? Center(
                       child: Text('noFriendsYet'.tr,
                           style: Theme.of(context).textTheme.bodyLarge))
-                  : (controller.selectedFilter.value == 'world')
-                      ? _buildAggregatedLeaderboard(context)
-                      : StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                  : (controller.selectedFilter.value == 'friends')
+                      ? _buildFriendsLeaderboard(context, controller)
+                      : (controller.selectedFilter.value == 'world')
+                          ? _buildAggregatedLeaderboard(context)
+                          : StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
                           stream: query.snapshots(),
                           builder: (context, snapshot) {
                             if (snapshot.connectionState ==
@@ -9762,6 +9774,130 @@ class LeaderboardScreen extends StatelessWidget {
     });
   }
 
+  Future<List<DocumentSnapshot<Map<String, dynamic>>>> _fetchFriendsProfiles(
+      List<String> friendIds) async {
+    final List<String> allIds = List.from(friendIds);
+    final currentUserId = _firebaseAuth.currentUser?.uid;
+    if (currentUserId != null && !allIds.contains(currentUserId)) {
+      allIds.add(currentUserId);
+    }
+    final List<DocumentSnapshot<Map<String, dynamic>>> docs = [];
+    for (int i = 0; i < allIds.length; i += 10) {
+      final chunk = allIds.sublist(i, math.min(i + 10, allIds.length));
+      final snap = await _firestore
+          .collection('public_profiles')
+          .where(FieldPath.documentId, whereIn: chunk)
+          .get();
+      docs.addAll(snap.docs);
+    }
+    docs.sort((a, b) {
+      final int aLame = (a.data()?['total_lame_earned'] as num?)?.toInt() ?? 0;
+      final int bLame = (b.data()?['total_lame_earned'] as num?)?.toInt() ?? 0;
+      return bLame.compareTo(aLame);
+    });
+    return docs;
+  }
+
+  Widget _buildFriendsLeaderboard(
+      BuildContext context, LeaderboardController controller) {
+    final currentUserId = _firebaseAuth.currentUser?.uid;
+    return FutureBuilder<List<DocumentSnapshot<Map<String, dynamic>>>>(
+      future: _fetchFriendsProfiles(controller.friendIds),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting ||
+            controller.isLoadingFriends.value) {
+          return const Center(
+              child: CircularProgressIndicator(color: primaryGreen));
+        }
+        if (snapshot.hasError) {
+          return Center(
+              child: Text("${'error'.tr}: ${snapshot.error}",
+                  style: const TextStyle(color: Colors.red)));
+        }
+        final userDocs = snapshot.data ?? [];
+        if (userDocs.isEmpty) {
+          return Center(
+              child: Text('noFriendsYet'.tr,
+                  style: Theme.of(context).textTheme.bodyLarge));
+        }
+        return ListView.builder(
+          padding: const EdgeInsets.symmetric(vertical: 8.0),
+          itemCount: userDocs.length,
+          itemBuilder: (context, index) {
+            final entry = LeaderboardEntry.fromFirestore(
+                userDocs[index], index + 1);
+            final isCurrentUser = entry.id == currentUserId;
+            final userProfile = UserProfile.fromFirestore(userDocs[index]);
+
+            return Card(
+              elevation: isCurrentUser ? 4 : 2,
+              margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              color: isCurrentUser ? lightGreen.withOpacity(0.7) : cardWhite,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: isCurrentUser
+                    ? const BorderSide(color: primaryGreen, width: 1.5)
+                    : BorderSide.none,
+              ),
+              child: ListTile(
+                onTap: () =>
+                    _showUserProfileDialog(context, userProfile, entry),
+                leading: CircleAvatar(
+                  radius: 20,
+                  backgroundColor: isCurrentUser ? accentGold : primaryGreen,
+                  child: Text(
+                    '${entry.rank}',
+                    style: TextStyle(
+                      color: isCurrentUser ? textDark : Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 16,
+                    ),
+                  ),
+                ),
+                title: Text(
+                  entry.username,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 15,
+                    color: textDark,
+                  ),
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          'Niv. ${entry.userLevel}',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            color: accentGold,
+                            fontSize: 16,
+                          ),
+                        ),
+                        Text(
+                          '${entry.lamePoints} L',
+                          style: const TextStyle(
+                            color: textGrey,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(width: 8),
+                    const Icon(Icons.chevron_right, color: Colors.grey),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget _buildAggregatedLeaderboard(BuildContext context) {
     final currentUserId = _firebaseAuth.currentUser?.uid;
 
@@ -9805,6 +9941,21 @@ class LeaderboardScreen extends StatelessWidget {
                       : BorderSide.none,
                 ),
                 child: ListTile(
+                  onTap: () async {
+                    try {
+                      final doc = await _firestore
+                          .collection('public_profiles')
+                          .doc(entry.id)
+                          .get();
+                      if (!context.mounted) return;
+                      if (doc.exists) {
+                        final userProfile = UserProfile.fromFirestore(doc);
+                        _showUserProfileDialog(context, userProfile, entry);
+                      }
+                    } catch (e) {
+                      debugPrint('Erreur ouverture profil mondial: $e');
+                    }
+                  },
                   leading: CircleAvatar(
                     radius: 20,
                     backgroundColor: isCurrentUser ? accentGold : primaryGreen,
@@ -9884,9 +10035,11 @@ class LeaderboardScreen extends StatelessWidget {
       showDragHandle: true,
       builder: (ctx) => StatefulBuilder(builder: (ctx, setState) {
         final bool hasSentRequest =
-            userProfile.friendRequestsReceived.contains(currentUserId);
+            lbController.friendRequestsSent.contains(userProfile.id) ||
+                userProfile.friendRequestsReceived.contains(currentUserId);
         final bool hasReceivedRequest =
-            userProfile.friendRequestsSent.contains(currentUserId);
+            lbController.friendRequestsReceived.contains(userProfile.id) ||
+                userProfile.friendRequestsSent.contains(currentUserId);
 
         return Container(
           decoration: BoxDecoration(
@@ -10267,13 +10420,21 @@ class _MainScreenControllerState extends State<MainScreenController>
   String? get _currentUserId => _firebaseAuth.currentUser?.uid;
 
   StreamSubscription? _userReturnedHomeSub;
+  Timer? _fgHeartbeatTimer;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    SharedPreferences.getInstance()
-        .then((prefs) => prefs.setBool('is_app_in_foreground', true));
+    SharedPreferences.getInstance().then((prefs) {
+      prefs.setBool('is_app_in_foreground', true);
+      prefs.setInt('fg_heartbeat_ms', DateTime.now().millisecondsSinceEpoch);
+    });
+    _fgHeartbeatTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      SharedPreferences.getInstance().then((prefs) {
+        prefs.setInt('fg_heartbeat_ms', DateTime.now().millisecondsSinceEpoch);
+      });
+    });
     _homeController = Get.find<HomeController>();
     _navigationController = Get.find<NavigationController>();
     _speedController = Get.find<SpeedController>();
@@ -10305,6 +10466,7 @@ class _MainScreenControllerState extends State<MainScreenController>
 
   @override
   void dispose() {
+    _fgHeartbeatTimer?.cancel();
     _userReturnedHomeSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _destinationController.dispose();
@@ -10315,8 +10477,10 @@ class _MainScreenControllerState extends State<MainScreenController>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      SharedPreferences.getInstance()
-          .then((prefs) => prefs.setBool('is_app_in_foreground', true));
+      SharedPreferences.getInstance().then((prefs) {
+        prefs.setBool('is_app_in_foreground', true);
+        prefs.setInt('fg_heartbeat_ms', DateTime.now().millisecondsSinceEpoch);
+      });
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden) {
@@ -11192,6 +11356,23 @@ class _MainScreenControllerState extends State<MainScreenController>
             onAddLame: _addLame,
             weatherData: _currentWeatherData,
             pendingValidations: _pendingValidations,
+            onCashbackValidated: (String storeId) async {
+              if (mounted) {
+                setState(() {
+                  _pendingValidations.remove(storeId);
+                });
+              }
+              try {
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setStringList('pending_validation_store_ids',
+                    _pendingValidations.keys.toList());
+                final mapJson = _pendingValidations
+                    .map((k, v) => MapEntry(k, v.toIso8601String()));
+                await prefs.setString(
+                    'pending_validation_timestamps', jsonEncode(mapJson));
+              } catch (_) {}
+              _fetchUserProfileData();
+            },
           ),
         ],
       ),
@@ -11880,6 +12061,25 @@ class _DefisScreenState extends State<DefisScreen> {
       if (pickedName != null)
         prefs.setString(
             'defi_custom_name_${widget.currentUserId}', pickedName!);
+      // Nettoyer les anciens défis poi_ de user_challenges pour ne pas fausser le Super Défi
+      try {
+        final oldPoiSnap = await _firestore
+            .collection('user_challenges')
+            .where('user_id', isEqualTo: widget.currentUserId)
+            .get();
+        final batch = _firestore.batch();
+        int deleteCount = 0;
+        for (final doc in oldPoiSnap.docs) {
+          final cId = (doc.data()['challenge_id'] ?? doc.id).toString();
+          if (cId.contains('poi_')) {
+            batch.delete(doc.reference);
+            deleteCount++;
+          }
+        }
+        if (deleteCount > 0) await batch.commit();
+      } catch (e) {
+        debugPrint('Erreur nettoyage anciens défis POI: $e');
+      }
       await _fetchLocalPoisAsChallenges(forceRefresh: true);
       _showSnackBar(
           "Zone mise à jour : ${pickedName ?? 'nouvelle position'} ($newUsed/$maxChanges)",
@@ -12372,13 +12572,34 @@ class _DefisScreenState extends State<DefisScreen> {
                       '${widget.currentUserId}_${cachedChallenges[i].id}';
                   if (existing.containsKey(k)) {
                     var p = existing[k];
-                    cachedChallenges[i].status =
+                    final dynamic rawLastCompleted =
+                        p['last_completed_at'] ?? p['completed_at'];
+                    final Timestamp? lastCompletedTs =
+                        rawLastCompleted is Timestamp ? rawLastCompleted : null;
+                    ChallengeStatus parsedStatus =
                         ChallengeStatus.values.firstWhere(
                       (e) => e.toString().split('.').last == p['status'],
                       orElse: () => ChallengeStatus.notStarted,
                     );
-                    cachedChallenges[i].currentStep = p['current_step'] ?? 0;
-                    cachedChallenges[i].selectedStore = p['selected_store'];
+                    int parsedStep = p['current_step'] ?? 0;
+                    if (parsedStatus == ChallengeStatus.rewardClaimed &&
+                        lastCompletedTs != null) {
+                      final completedDate = lastCompletedTs.toDate();
+                      final now = DateTime.now();
+                      final bool isToday = completedDate.year == now.year &&
+                          completedDate.month == now.month &&
+                          completedDate.day == now.day;
+                      if (!isToday) {
+                        parsedStatus = ChallengeStatus.notStarted;
+                        parsedStep = 0;
+                      }
+                    }
+                    cachedChallenges[i] = cachedChallenges[i].copyWith(
+                      status: parsedStatus,
+                      currentStep: parsedStep,
+                      selectedStore: () => p['selected_store'] as String?,
+                      lastCompletedAt: () => lastCompletedTs,
+                    );
                   }
                 }
                 setState(() => _localPoiChallenges = cachedChallenges);
@@ -13381,7 +13602,7 @@ class _DefisCardState extends State<DefisCard> {
                     widget.challenge.latitude!, widget.challenge.longitude!))
             .toDouble();
 
-        distKm = (rawMeters / 1000.0) * 1.3;
+        distKm = math.min((rawMeters / 1000.0) * 1.3, 15.0);
         double speedKmh = _selectedTravelType == TravelType.bike
             ? 15.0
             : (_selectedTravelType == TravelType.transit ? 20.0 : 5.0);
@@ -13613,6 +13834,8 @@ class _DefisCardState extends State<DefisCard> {
         cooldownEnd = DateTime(now.year, now.month, now.day + 1);
       } else {
         displayStatus = ChallengeStatus.notStarted;
+        widget.challenge.status = ChallengeStatus.notStarted;
+        widget.challenge.currentStep = 0;
       }
     }
 
@@ -15483,6 +15706,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       homeController.setDestination(destinationName, destinationCoords,
           mode: travelMode);
       _updateGainAndRouteData();
+    } else {
+      homeController.showTransitOptions.value = true;
     }
     homeController.update();
   }
@@ -15885,6 +16110,18 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         ? Colors.purple
                         : Colors.grey,
                     icon: Icons.bolt),
+                Builder(builder: (_) {
+                  final levelData = _calculateUserLevel(
+                      widget.userProfile.totalLameEarned ?? 0);
+                  final currentLevel = levelData['currentLevel'] as int;
+                  final double levelMultiplier = 1.0 + (currentLevel * 0.01);
+                  return _buildDetailRowDialog(
+                    "${'levelBonus'.tr} (Niv. $currentLevel) :",
+                    "x${levelMultiplier.toStringAsFixed(2)}",
+                    valueColor: Colors.teal,
+                    icon: Icons.trending_up,
+                  );
+                }),
                 const Divider(height: 30),
                 Container(
                   padding: const EdgeInsets.all(15),
@@ -16858,8 +17095,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
                   // --- BARRE DU BAS (Info Route) ---
                   Obx(() => Visibility(
-                        visible:
-                            homeController.mapStatus.value != Constants.idle,
+                        visible: homeController.mapStatus.value ==
+                            Constants.onDestination,
                         child: const Positioned(
                             bottom: 0, left: 0, right: 0, child: BottomBar()),
                       )),
@@ -17054,7 +17291,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         bool showRouteSummary =
             homeController.mapStatus.value == Constants.route &&
                 !isSearching &&
-                (!isTransit || !homeController.showTransitOptions.value);
+                (!isTransit ||
+                    (!homeController.showTransitOptions.value &&
+                        homeController.polylineCoordinates.isNotEmpty));
 
         return Column(
           mainAxisSize: MainAxisSize.min,
@@ -19251,6 +19490,7 @@ class StoresScreen extends StatefulWidget {
 
   /// Map storeId → DateTime du trajet terminé, en attente de validation ticket
   final Map<String, DateTime> pendingValidations;
+  final Function(String storeId)? onCashbackValidated;
 
   const StoresScreen({
     Key? key,
@@ -19260,6 +19500,7 @@ class StoresScreen extends StatefulWidget {
     required this.onAddLame,
     this.weatherData,
     this.pendingValidations = const {},
+    this.onCashbackValidated,
   }) : super(key: key);
 
   @override
@@ -19714,6 +19955,7 @@ class _StoresScreenState extends State<StoresScreen> {
                               weatherData: widget.weatherData,
                               tripCompletedAt:
                                   widget.pendingValidations[store.id],
+                              onCashbackValidated: widget.onCashbackValidated,
                             );
                           },
                         ),
@@ -19738,6 +19980,7 @@ class StoreCard extends StatefulWidget {
 
   /// Date/heure à laquelle le trajet vers ce magasin s'est terminé (null = pas de trajet terminé)
   final DateTime? tripCompletedAt;
+  final Function(String storeId)? onCashbackValidated;
 
   const StoreCard({
     Key? key,
@@ -19749,6 +19992,7 @@ class StoreCard extends StatefulWidget {
     this.weatherData,
     this.showValidateOnOpen = false,
     this.tripCompletedAt,
+    this.onCashbackValidated,
   }) : super(key: key);
 
   @override
@@ -19756,6 +20000,7 @@ class StoreCard extends StatefulWidget {
 }
 
 class _StoreCardState extends State<StoreCard> {
+  static final Map<String, Map<String, double>> _directionsCache = {};
   bool _isLoading = false;
   bool _isProcessingPurchase = false;
   String? _error;
@@ -20096,24 +20341,35 @@ class _StoreCardState extends State<StoreCard> {
       double? durationMins;
       double? distKm;
 
-      final dirCallable =
-          FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
-      final dirRes = await dirCallable.call({
-        'origin': "${userPos.latitude},${userPos.longitude}",
-        'destination':
-            "${widget.store.coordinates.latitude},${widget.store.coordinates.longitude}",
-        'mode': modeStr,
-      });
-      final dirData = Map<String, dynamic>.from(dirRes.data as Map);
-      if (dirData['status'] == 'OK' &&
-          dirData['routes'] != null &&
-          (dirData['routes'] as List).isNotEmpty) {
-        final route0 = (dirData['routes'] as List).first as Map;
-        final legs = route0['legs'] as List?;
-        if (legs != null && legs.isNotEmpty) {
-          final leg = legs.first as Map;
-          durationMins = ((leg['duration']['value'] as num).toDouble() / 60.0);
-          distKm = ((leg['distance']['value'] as num).toDouble() / 1000.0);
+      final String cacheKey = '${widget.store.id}_$modeStr';
+      if (_directionsCache.containsKey(cacheKey)) {
+        durationMins = _directionsCache[cacheKey]!['durationMins'];
+        distKm = _directionsCache[cacheKey]!['distKm'];
+      } else {
+        final dirCallable =
+            FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
+        final dirRes = await dirCallable.call({
+          'origin': "${userPos.latitude},${userPos.longitude}",
+          'destination':
+              "${widget.store.coordinates.latitude},${widget.store.coordinates.longitude}",
+          'mode': modeStr,
+        });
+        final dirData = Map<String, dynamic>.from(dirRes.data as Map);
+        if (dirData['status'] == 'OK' &&
+            dirData['routes'] != null &&
+            (dirData['routes'] as List).isNotEmpty) {
+          final route0 = (dirData['routes'] as List).first as Map;
+          final legs = route0['legs'] as List?;
+          if (legs != null && legs.isNotEmpty) {
+            final leg = legs.first as Map;
+            durationMins =
+                ((leg['duration']['value'] as num).toDouble() / 60.0);
+            distKm = ((leg['distance']['value'] as num).toDouble() / 1000.0);
+            _directionsCache[cacheKey] = {
+              'durationMins': durationMins,
+              'distKm': distKm,
+            };
+          }
         }
       }
 
@@ -20125,17 +20381,17 @@ class _StoreCardState extends State<StoreCard> {
         return;
       }
 
-// Calcul des Lames (Utilisation de doubles pour éviter le 0 intempestif)
-      const double W_DIST = 5.0;
-      const double W_DUREE = 0.5;
+      // Calcul des Lames aligné sur MainHomeScreen._updateGainAndRouteData
+      double effort = 0.0;
+      if (_selectedTravelType == TravelType.walk) {
+        effort = (distKm * 10.0) + (durationMins * 0.5);
+      } else if (_selectedTravelType == TravelType.bike) {
+        effort = (distKm * 6.0) + (durationMins * 0.2);
+      } else if (_selectedTravelType == TravelType.transit) {
+        effort = (distKm * 5.0 * 0.8) + (durationMins * 0.5 * 0.8);
+      }
 
-      double effort = (distKm! * W_DIST) + (durationMins! * W_DUREE);
-
-      double mult = 1.0;
-      if (_selectedTravelType == TravelType.bike) mult = 1.2;
-      if (_selectedTravelType == TravelType.transit) mult = 0.8;
-
-// Bonus de niveau, VIP, etc.
+      // Bonus de niveau, VIP, etc.
       final levelData =
           _calculateUserLevel(widget.userProfile.totalLameEarned ?? 0);
       final int currentLevel =
@@ -20148,7 +20404,7 @@ class _StoreCardState extends State<StoreCard> {
       if (widget.userProfile.isVip) effort *= 1.15;
       if (widget.userProfile.adPoints >= 10) effort *= 1.2;
 
-      _effortBonus = (effort * mult).round();
+      _effortBonus = effort.round();
       double total = _effortBonus!.toDouble();
 
 // Météo
@@ -21197,6 +21453,7 @@ class _StoreCardState extends State<StoreCard> {
           await prefs.setStringList('pending_validation_store_ids', ids);
         }
       } catch (_) {}
+      widget.onCashbackValidated?.call(widget.store.id);
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -22473,13 +22730,8 @@ class ProfileBottomSheet extends StatelessWidget {
                         await user.reauthenticateWithCredential(cred);
 
                         // 2. Envoi du lien de vérification / mise à jour
+                        // Note : l'email dans Firestore sera synchronisé une fois le lien validé.
                         await user.verifyBeforeUpdateEmail(newEmail);
-
-                        // 3. Mise à jour dans Firestore
-                        await FirebaseFirestore.instance
-                            .collection('users')
-                            .doc(user.uid)
-                            .update({'email': newEmail});
 
                         if (dialogCtx.mounted) Navigator.pop(dialogCtx);
                         Get.snackbar(
@@ -22706,6 +22958,12 @@ class ProfileBottomSheet extends StatelessWidget {
   }
 
   void _deleteAccountGdpr(BuildContext context) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+    final passwordController = TextEditingController();
+    final bool hasPasswordProvider = user.providerData
+        .any((p) => p.providerId == EmailAuthProvider.PROVIDER_ID);
+
     bool? confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -22714,7 +22972,25 @@ class ProfileBottomSheet extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(child: Text('accountDeletion'.tr)),
         ]),
-        content: Text("${"gdprDeletionIntro".tr}${"accountDeletionNotice".tr}${"actionIrreversibleContinue".tr}"),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+                "${"gdprDeletionIntro".tr}${"accountDeletionNotice".tr}${"actionIrreversibleContinue".tr}"),
+            if (hasPasswordProvider && user.email != null) ...[
+              const SizedBox(height: 12),
+              TextField(
+                controller: passwordController,
+                obscureText: true,
+                decoration: InputDecoration(
+                  labelText: 'currentPassword'.tr,
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ],
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -22736,6 +23012,17 @@ class ProfileBottomSheet extends StatelessWidget {
       );
 
       try {
+        if (hasPasswordProvider &&
+            user.email != null &&
+            passwordController.text.isNotEmpty) {
+          final cred = EmailAuthProvider.credential(
+            email: user.email!,
+            password: passwordController.text,
+          );
+          await user.reauthenticateWithCredential(cred);
+          await user.getIdToken(true);
+        }
+
         final callable =
             FirebaseFunctions.instance.httpsCallable('deleteUserAccount');
         await callable.call();
@@ -24389,7 +24676,7 @@ class RewardOffer {
       brandName: json['brand_name'] as String?,
       ecoCost: json['eco_cost'] as int?,
       valueText: json['value_text'] as String?,
-      createdAt: (json['created_at'] as Timestamp).toDate(),
+      createdAt: (json['created_at'] as Timestamp?)?.toDate() ?? DateTime.now(),
       expiryDate: (json['expiry_date'] as Timestamp?)?.toDate(),
       isActive: json['is_active'] as bool? ?? true,
       detailsJson: (json['details_json'] as Map<String, dynamic>?) ?? {},
@@ -24411,6 +24698,8 @@ class RewardOffer {
       case 'transfer':
         return OfferType.transfer;
       case 'contest':
+      case 'raffle':
+      case 'auction':
         return OfferType.contest;
       case 'treeplanting':
       case 'tree_planting':
@@ -24635,7 +24924,7 @@ class _RewardScreenState extends State<RewardScreen>
     },
   ];
 
-  String _totalSdgCollectedDisplay = "5.65";
+  String _totalSdgCollectedDisplay = "0";
 
   bool _treePlantConfirming = false;
   Timer? _treePlantConfirmTimer;
@@ -24652,8 +24941,29 @@ class _RewardScreenState extends State<RewardScreen>
     if (!mounted) return;
     await _loadUserStatsFromProvider();
     await _fetchOffersFromFirestore();
+    await _fetchSdgTotal();
     if (!mounted) return;
     setState(() {});
+  }
+
+  Future<void> _fetchSdgTotal() async {
+    try {
+      final snap = await firestore
+          .collection('campaign_donations')
+          .where('offer_id', isGreaterThanOrEqualTo: 'sdg_donation_')
+          .where('offer_id', isLessThan: 'sdg_donation_\uf8ff')
+          .get();
+      double total = 0.0;
+      for (final doc in snap.docs) {
+        total += (doc.data()['amount'] as num?)?.toDouble() ?? 0.0;
+      }
+      if (mounted) {
+        setState(() {
+          _totalSdgCollectedDisplay =
+              total == total.roundToDouble() ? total.toInt().toString() : total.toStringAsFixed(2);
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadUserStatsFromProvider() async {
@@ -24932,7 +25242,8 @@ class _RewardScreenState extends State<RewardScreen>
       builder: (ctx) => AlertDialog(
         title: Row(children: [
           if (sdg['imageUrl'] != null &&
-              (sdg['imageUrl'] as String).startsWith('images/'))
+              ((sdg['imageUrl'] as String).startsWith('assets/images/') ||
+                  (sdg['imageUrl'] as String).startsWith('images/')))
             Image.asset(sdg['imageUrl'],
                 width: 30,
                 height: 30,
@@ -25072,12 +25383,23 @@ class _RewardScreenState extends State<RewardScreen>
 
         Padding(
           padding: const EdgeInsets.only(right: 16.0),
-          child: Chip(
-            avatar: Icon(Icons.eco,
-                color: Theme.of(context).primaryColor, size: 18),
-            label: Text("${widget.userProfile.lamePoints} Lame Points",
-                style: GoogleFonts.poppins(fontWeight: FontWeight.w500)),
-            backgroundColor: Colors.green.shade50,
+          child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+            stream: firestore
+                .collection('users')
+                .doc(widget.userProfile.id)
+                .snapshots(),
+            builder: (context, snapshot) {
+              final int livePoints =
+                  (snapshot.data?.data()?['lame_points'] as num?)?.toInt() ??
+                      widget.userProfile.lamePoints;
+              return Chip(
+                avatar: Icon(Icons.eco,
+                    color: Theme.of(context).primaryColor, size: 18),
+                label: Text("$livePoints Lame Points",
+                    style: GoogleFonts.poppins(fontWeight: FontWeight.w500)),
+                backgroundColor: Colors.green.shade50,
+              );
+            },
           ),
         ),
       ],
@@ -25686,7 +26008,8 @@ class OfferActionPage extends StatefulWidget {
   final UserProfile userProfile;
   // Mise à jour de la signature du callback
   final Future<bool> Function(
-          double amount, String offerId, String offerTitle, String email)
+          double amount, String offerId, String offerTitle, String email,
+          {bool isInstantApproval})
       onClaimOffer;
 
   const OfferActionPage({
@@ -25758,8 +26081,13 @@ class _OfferActionPageState extends State<OfferActionPage> {
     setState(() => _isClaiming = true);
     try {
       // 2. Appel de la fonction avec l'email saisi
+      final promoCodePreview = widget.offer.detailsJson?['code']?.toString();
+      final bool isInstant =
+          widget.offer.offerType == OfferType.promoCode ||
+              (promoCodePreview != null && promoCodePreview.isNotEmpty);
       final bool success = await widget.onClaimOffer(cost, widget.offer.id,
-          widget.offer.title, _emailController.text.trim());
+          widget.offer.title, _emailController.text.trim(),
+          isInstantApproval: isInstant);
 
       if (success) {
         setState(() {

@@ -113,7 +113,6 @@ const verifyEmailVerified = (context) => {
     if (!context.auth) {
         throw new HttpsError('unauthenticated', 'Utilisateur non authentifié');
     }
-    verifyEmailVerified(context);
     if (process.env.FUNCTIONS_EMULATOR === 'true' || process.env.FIREBASE_AUTH_EMULATOR_HOST) return;
     if (!context.auth.token || !context.auth.token.email_verified) {
         throw new HttpsError('failed-precondition', 'Veuillez vérifier votre adresse e-mail avant de réclamer des gains ou des récompenses.');
@@ -632,11 +631,25 @@ exports.validateTrip = onCall(async (request) => {
                     const userChallengeDoc = await transaction.get(userChallengeRef);
                     const validStatuses = ['inProgress', 'completedPendingReward', 'rewardClaimed'];
 
+                    const isNewDailyChallengeAttempt = (ucData) => {
+                        const completedAtMs = ucData.completed_at?.toMillis ? ucData.completed_at.toMillis() : 0;
+                        if (completedAtMs <= 0 || ucData.status === 'rewardClaimed') return false;
+                        // Autoriser une nouvelle tentative si > 20h ou si le jour calendaire (Europe/Paris) a changé
+                        const nowMs = Date.now();
+                        if ((nowMs - completedAtMs) > 20 * 3600 * 1000) return true;
+                        const tz = 'Europe/Paris';
+                        const lastDay = new Date(completedAtMs).toLocaleDateString('fr-CA', { timeZone: tz });
+                        const today = new Date(nowMs).toLocaleDateString('fr-CA', { timeZone: tz });
+                        return lastDay !== today;
+                    };
+
                     if (challengeId.startsWith('poi_')) {
                         if (!userChallengeDoc.exists) {
                             throw new HttpsError('permission-denied', 'Défi POI non commencé ou introuvable dans vos défis.');
                         }
-                        if (userChallengeDoc.data().reward_already_credited === true || userChallengeDoc.data().completed === true) {
+                        const ucData = userChallengeDoc.data();
+                        const isNewDailyAttempt = isNewDailyChallengeAttempt(ucData);
+                        if (!isNewDailyAttempt && (ucData.reward_already_credited === true || ucData.completed === true)) {
                             throw new HttpsError('already-exists', 'Ce défi a déjà été validé et récompensé.');
                         }
                         transaction.set(userChallengeRef, {
@@ -650,21 +663,20 @@ exports.validateTrip = onCall(async (request) => {
                         if (!userChallengeDoc.exists || !validStatuses.includes(userChallengeDoc.data().status)) {
                             throw new HttpsError('permission-denied', 'Défi non commencé ou invalide dans vos défis.');
                         }
-                            const ucData = userChallengeDoc.data();
-                            const completedAtMs = ucData.completed_at?.toMillis ? ucData.completed_at.toMillis() : 0;
-                            const isNewDailyAttempt = ucData.status !== 'rewardClaimed' && completedAtMs > 0 && (Date.now() - completedAtMs) > 20 * 3600 * 1000;
-                            if (!isNewDailyAttempt && (ucData.reward_already_credited === true || ucData.completed === true)) {
-                                throw new HttpsError('already-exists', 'Ce défi a déjà été validé et récompensé.');
-                            }
-                            transaction.set(userChallengeRef, {
-                                user_id: userId,
-                                challenge_id: challengeId,
-                                reward_already_credited: true,
-                                status: 'rewardClaimed',
-                                completed_at: admin.firestore.FieldValue.serverTimestamp()
-                            }, { merge: true });
+                        const ucData = userChallengeDoc.data();
+                        const isNewDailyAttempt = isNewDailyChallengeAttempt(ucData);
+                        if (!isNewDailyAttempt && (ucData.reward_already_credited === true || ucData.completed === true)) {
+                            throw new HttpsError('already-exists', 'Ce défi a déjà été validé et récompensé.');
                         }
+                        transaction.set(userChallengeRef, {
+                            user_id: userId,
+                            challenge_id: challengeId,
+                            reward_already_credited: true,
+                            status: 'rewardClaimed',
+                            completed_at: admin.firestore.FieldValue.serverTimestamp()
+                        }, { merge: true });
                     }
+                }
 
                     // Cooldown de 10 minutes SEULEMENT pour les validations de trajet ou de visite
                     const sourceLower = source.toLowerCase();
@@ -1423,7 +1435,7 @@ exports.placeBid = onCall(async (request) => {
                 throw new HttpsError('failed-precondition', 'Cette enchère est terminée.');
             }
 
-            const minNextBid = currentHighestBid > 0 ? Math.ceil(currentHighestBid) + 1.0 : minBid;
+            const minNextBid = currentHighestBid > 0 ? Number((currentHighestBid + 0.1).toFixed(1)) : minBid;
             if (bidAmount < minNextBid) {
                 throw new HttpsError('failed-precondition', `L'enchère doit être d'au moins ${minNextBid} Lames.`);
             }
@@ -1675,14 +1687,17 @@ exports.deleteUserAccount = onCall({ timeoutSeconds: 300, memory: '512MiB' }, as
             const usernameDocs = await admin.firestore().collection('usernames').where('uid', '==', userId).get();
             await deleteQueryDocsChunked(usernameDocs);
 
-            // 6. Anonymiser les enchères (auctions) et tickets de tombola (raffle_tickets) (Item 142)
-            const auctionsSnap = await admin.firestore().collection('auctions').where('highest_bidder', '==', userId).get();
-            if (!auctionsSnap.empty) {
-                for (const doc of auctionsSnap.docs) {
-                    await doc.ref.update({
-                        highest_bidder: 'deleted_user',
+            // 6. Anonymiser les enchères (contest_state) et tickets de tombola (raffle_tickets) (Item 142)
+            const contestStatesSnap = await admin.firestore().collection('contest_state').where('highest_bidder_user_id', '==', userId).get();
+            if (!contestStatesSnap.empty) {
+                const chunks = chunkArray(contestStatesSnap.docs, 400);
+                for (const chunk of chunks) {
+                    const b = admin.firestore().batch();
+                    chunk.forEach(doc => b.update(doc.ref, {
+                        highest_bidder_user_id: 'deleted_user',
                         highest_bidder_name: 'Utilisateur supprimé'
-                    });
+                    }));
+                    await b.commit();
                 }
             }
 
@@ -2827,6 +2842,7 @@ exports.seedInitialOffers = onCall(async (request) => {
             const ref = admin.firestore().collection('shop_items').doc(item.id);
             batch.set(ref, {
                 ...item,
+                created_at: admin.firestore.FieldValue.serverTimestamp(),
                 updated_at: admin.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
         }
@@ -2835,6 +2851,7 @@ exports.seedInitialOffers = onCall(async (request) => {
             const ref = admin.firestore().collection('rewards').doc(offer.id);
             batch.set(ref, {
                 ...offer,
+                created_at: admin.firestore.FieldValue.serverTimestamp(),
                 updated_at: admin.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
         }
@@ -3101,6 +3118,11 @@ exports.cancelVipSubscription = onCall(async (request) => {
         revenuecat_active: false,
         updated_at: admin.firestore.FieldValue.serverTimestamp()
     });
+
+    await admin.firestore().collection('public_profiles').doc(uid).set({
+        is_vip: false,
+        updated_at: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true });
 
     console.log(`👑 Statut VIP révoqué avec succès par le serveur pour ${uid}`);
     return { success: true };
@@ -3519,7 +3541,7 @@ exports.claimSuperChallengeBonus = onCall({ enforceAppCheck: false }, async (req
             const cId = data.challenge_id || doc.id;
             if (!String(cId).includes('poi_')) return;
             totalChallenges++;
-            if (data.status === 'rewardClaimed' || data.status === 'completed' || (data.current_step >= (data.total_steps || 1))) {
+            if (data.status === 'rewardClaimed' || data.status === 'completed' || (typeof data.total_steps === 'number' && data.total_steps > 0 && data.current_step >= data.total_steps)) {
                 completedChallenges++;
             }
         });
@@ -3721,7 +3743,17 @@ exports.updateUsername = onCall(async (request) => {
             throw new HttpsError('not-found', 'Profil utilisateur introuvable.');
         }
 
-        const oldUsername = (userDoc.data().username || '').trim();
+        const userData = userDoc.data();
+        const lastChange = userData.last_username_change;
+        if (lastChange && typeof lastChange.toMillis === 'function') {
+            const daysSinceLastChange = (Date.now() - lastChange.toMillis()) / (1000 * 60 * 60 * 24);
+            if (daysSinceLastChange < 30) {
+                const daysRemaining = Math.ceil(30 - daysSinceLastChange);
+                throw new HttpsError('failed-precondition', `Vous pourrez modifier votre pseudo dans ${daysRemaining} jour(s).`);
+            }
+        }
+
+        const oldUsername = (userData.username || '').trim();
         const cleanOld = oldUsername.toLowerCase();
 
         if (cleanNew === cleanOld) {
@@ -3752,6 +3784,7 @@ exports.updateUsername = onCall(async (request) => {
         // 3. Mettre à jour `users` et `public_profiles`
         transaction.update(userRef, {
             username: newUsername,
+            last_username_change: admin.firestore.FieldValue.serverTimestamp(),
             updated_at: admin.firestore.FieldValue.serverTimestamp(),
         });
 
