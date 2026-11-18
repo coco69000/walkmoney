@@ -49,21 +49,46 @@ class IpGeoService {
         } catch (_) {}
       }
 
-      // Requête HTTP unique
-      final response = await http
-          .get(Uri.parse('https://ipapi.co/json/'))
-          .timeout(const Duration(seconds: 4));
+      // Requête HTTP principale avec fallback en cas de rate-limit 429
+      http.Response? response;
+      try {
+        response = await http
+            .get(Uri.parse('https://ipapi.co/json/'))
+            .timeout(const Duration(seconds: 3));
+      } catch (_) {}
 
-      if (response.statusCode == 200) {
+      if (response != null && response.statusCode == 200) {
         final Map<String, dynamic> data =
             json.decode(response.body) as Map<String, dynamic>;
         _memoryCache = data;
         await prefs.setString(_prefKeyData, json.encode(data));
         await prefs.setInt(_prefKeyTime, now);
         return data;
-      } else {
-        debugPrint(
-            "⚠️ ipapi.co réponse ${response.statusCode}: ${response.body}");
+      }
+
+      // Repli transparent en HTTPS uniquement sur ipwho.is si ipapi.co est limité ou indisponible
+      try {
+        final fallbackRes = await http
+            .get(Uri.parse('https://ipwho.is/'))
+            .timeout(const Duration(seconds: 3));
+        if (fallbackRes.statusCode == 200) {
+          final Map<String, dynamic> data =
+              json.decode(fallbackRes.body) as Map<String, dynamic>;
+          if (data['success'] != false) {
+            final normalized = <String, dynamic>{
+              'country_name': data['country'],
+              'country_code': data['country_code'],
+              'city': data['city'],
+              'country': data['country'],
+            };
+            _memoryCache = normalized;
+            await prefs.setString(_prefKeyData, json.encode(normalized));
+            await prefs.setInt(_prefKeyTime, now);
+            return normalized;
+          }
+        }
+      } catch (e) {
+        debugPrint("⚠️ Erreur fallback IpGeoService: $e");
       }
     } catch (e) {
       debugPrint("⚠️ Erreur IpGeoService: $e");
@@ -117,7 +142,27 @@ class IpGeoService {
       return 'fr';
     } else if (['US', 'GB', 'CA', 'AU', 'NZ', 'IE', 'ZA'].contains(code)) {
       return 'en';
-    } else if (['ES', 'MX', 'AR', 'CO', 'CL', 'PE', 'VE', 'EC', 'GT', 'CU', 'BO', 'DO', 'HN', 'PY', 'SV', 'NI', 'CR', 'PA', 'UY'].contains(code)) {
+    } else if ([
+      'ES',
+      'MX',
+      'AR',
+      'CO',
+      'CL',
+      'PE',
+      'VE',
+      'EC',
+      'GT',
+      'CU',
+      'BO',
+      'DO',
+      'HN',
+      'PY',
+      'SV',
+      'NI',
+      'CR',
+      'PA',
+      'UY'
+    ].contains(code)) {
       return 'es';
     } else if (['DE', 'AT'].contains(code)) {
       return 'de';

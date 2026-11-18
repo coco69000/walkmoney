@@ -3,8 +3,13 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // ── HELPERS DE SÉCURITÉ ──────────────────────────────────────────────────
+    function isMaintenance() {
+      return exists(/databases/$(database)/documents/config/app_version) &&
+             get(/databases/$(database)/documents/config/app_version).data.get('isMaintenance', false) == true;
+    }
+
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && !isMaintenance();
     }
     
     function isOwner(userId) {
@@ -12,12 +17,18 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isAuthenticated() && request.auth.token.admin == true;
+      return request.auth != null && request.auth.token.admin == true;
     }
 
     // ── RÈGLE PAR DÉFAUT : REFUS TOTAL ──────────────────────────────────────
     match /{document=**} {
       allow read, write: if false;
+    }
+
+    // ── CONFIGURATION SYSTÈME (Mise à jour forcée & Maintenance) ────────────
+    match /config/app_version {
+      allow read: if true;
+      allow write: if isAdmin();
     }
 
     // ── PROFILS PUBLICS (Pour le classement - données anonymisées et minimales) ──
@@ -54,6 +65,9 @@ service cloud.firestore {
         'current_level',
         'next_level_boost',
         'unlocked_badges',
+        'total_distance_km',
+        'total_trips_count',
+        'total_calories_burned',
         'consecutive_logins',
         'ad_points',
         'store_boosts',
@@ -94,7 +108,18 @@ service cloud.firestore {
     match /user_stats/{userId} {
       allow read: if isOwner(userId) || isAdmin();
       // Permet au client de rafraîchir les timestamps de défis locaux, mais interdit de modifier les totaux/points
-      allow create, update: if isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+      allow create: if isOwner(userId) && !request.resource.data.keys().hasAny([
+        'ad_points',
+        'store_boosts',
+        'total_lame_earned',
+        'total_trips',
+        'total_distance_meters',
+        'total_duration_seconds',
+        'total_calories',
+        'daily_ad_views',
+        'daily_store_boosts'
+      ]);
+      allow update: if isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'ad_points',
         'store_boosts',
         'total_lame_earned',
@@ -116,12 +141,19 @@ service cloud.firestore {
 
     match /user_challenges/{docId} {
       allow read: if isAuthenticated() && (
+        resource == null ||
         resource.data.user_id == request.auth.uid ||
         docId.matches('^' + request.auth.uid + '_.*') ||
         isAdmin()
       );
-      // Le client peut initier ou progresser, mais seul le serveur (validateTrip) peut valider la récompense
-      allow create, update: if isAuthenticated() 
+      // Le client peut initier ou démarrer un défi
+      allow create: if isAuthenticated() 
+        && request.resource.data.user_id == request.auth.uid
+        && (!('reward_already_credited' in request.resource.data) || request.resource.data.reward_already_credited == false)
+        && (!('status' in request.resource.data) || request.resource.data.status != 'rewardClaimed');
+
+      // Le client peut progresser, mais seul le serveur (validateTrip) peut valider la récompense
+      allow update: if isAuthenticated() 
         && request.resource.data.user_id == request.auth.uid
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['reward_already_credited'])
             || request.resource.data.reward_already_credited == false)

@@ -28,12 +28,16 @@ class AuthController extends GetxController {
 
   List<Map<String, String>> getSlides(BuildContext context) {
     final l10n = context.tr;
+    final String gpsTitle = 'onboardingTitleGps'.tr;
+    final String gpsDesc = 'onboardingDescGps'.tr;
+
     return [
       {
         "title": l10n.onboardingTitle1,
         "description": l10n.onboardingDesc1,
         "icon": "directions_walk"
       },
+      {"title": gpsTitle, "description": gpsDesc, "icon": "navigation"},
       {
         "title": l10n.onboardingTitle2,
         "description": l10n.onboardingDesc2,
@@ -105,7 +109,8 @@ class AuthController extends GetxController {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('has_seen_onboarding', true);
     } catch (e) {
-      debugPrint("⚠️ Impossible d'écrire has_seen_onboarding dans SharedPreferences : $e");
+      debugPrint(
+          "⚠️ Impossible d'écrire has_seen_onboarding dans SharedPreferences : $e");
     } finally {
       // Déclenche le passage à l'écran suivant QUOI QU'IL ARRIVE
       hasSeenOnboarding.value = true;
@@ -150,8 +155,8 @@ class AuthController extends GetxController {
         r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$");
     if (!emailRegex.hasMatch(email)) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text("Format d'adresse e-mail invalide."),
+        SnackBar(
+          content: Text('invalidEmailFormat'.tr),
           backgroundColor: Colors.red,
         ),
       );
@@ -162,8 +167,8 @@ class AuthController extends GetxController {
     if (!isLogin.value) {
       if (username.length < 3 || username.length > 20) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text("Le pseudo doit contenir entre 3 et 20 caractères."),
+          SnackBar(
+            content: Text('usernameLengthError'.tr),
             backgroundColor: Colors.red,
           ),
         );
@@ -172,9 +177,8 @@ class AuthController extends GetxController {
       final usernameRegex = RegExp(r'^[a-zA-Z0-9_]+$');
       if (!usernameRegex.hasMatch(username)) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-                "Le pseudo ne peut contenir que des lettres, chiffres et tirets bas (_)."),
+          SnackBar(
+            content: Text('usernameCharsError'.tr),
             backgroundColor: Colors.red,
           ),
         );
@@ -226,7 +230,24 @@ class AuthController extends GetxController {
           usernameController.clear();
         }
       } else {
-        // INSCRIPTION
+        // INSCRIPTION : 0. Vérification préalable de disponibilité du pseudo
+        final checkCallable =
+            FirebaseFunctions.instance.httpsCallable('checkUsernameAvailable');
+        final checkRes = await checkCallable.call({'username': username});
+        if (checkRes.data?['available'] != true) {
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                    'Ce pseudo est déjà pris. Veuillez en choisir un autre.'),
+                backgroundColor: Colors.red,
+              ),
+            );
+          }
+          isLoadingAuth.value = false;
+          return;
+        }
+
         fb_auth.UserCredential userCred =
             await fb_auth.FirebaseAuth.instance.createUserWithEmailAndPassword(
           email: email,
@@ -237,12 +258,25 @@ class AuthController extends GetxController {
         if (user == null) {
           throw fb_auth.FirebaseAuthException(
             code: 'user-not-found',
-            message: 'Impossible de créer le compte utilisateur.',
+            message: 'cannotCreateAccount'.tr,
           );
         }
         final uid = user.uid;
 
-        // 1. Initialisation directe du profil utilisateur dans Firestore
+        // 1. Réservation atomique et stricte du pseudo côté serveur avant d'écrire le profil
+        try {
+          final callable =
+              FirebaseFunctions.instance.httpsCallable('claimInitialUsername');
+          await callable.call({'username': username});
+        } catch (claimErr) {
+          // Nettoyer le compte Auth nouvellement créé si le pseudo vient d'être pris
+          try {
+            await user.delete();
+          } catch (_) {}
+          rethrow;
+        }
+
+        // 2. Initialisation du profil utilisateur dans Firestore
         await FirebaseFirestore.instance.collection('users').doc(uid).set({
           'username': username,
           'email': email,
@@ -267,6 +301,8 @@ class AuthController extends GetxController {
           'id': uid,
           'username': username,
           'current_level': 1,
+          'is_vip': false,
+          'lame_points': 0,
           'country': "Monde",
           'total_lame_earned': 0,
           'total_distance_km': 0.0,
@@ -276,19 +312,10 @@ class AuthController extends GetxController {
           'updated_at': FieldValue.serverTimestamp(),
         }, SetOptions(merge: true));
 
-        // 2. Mise à jour du DisplayName
+        // 3. Mise à jour du DisplayName
         try {
           await user.updateDisplayName(username);
         } catch (_) {}
-
-        // 3. Appel de réservation serveur du pseudo en non-bloquant
-        try {
-          final callable =
-              FirebaseFunctions.instance.httpsCallable('claimInitialUsername');
-          await callable.call({'username': username});
-        } catch (claimErr) {
-          debugPrint("⚠️ Note réservation pseudo: $claimErr");
-        }
 
         try {
           await Purchases.logIn(uid);
@@ -299,10 +326,8 @@ class AuthController extends GetxController {
         // 4. Détection de pays en tâche de fond
         IpGeoService.getCountryName().then((detectedCountry) {
           final batch = FirebaseFirestore.instance.batch();
-          batch.set(
-              FirebaseFirestore.instance.collection('users').doc(uid),
-              {'country': detectedCountry},
-              SetOptions(merge: true));
+          batch.set(FirebaseFirestore.instance.collection('users').doc(uid),
+              {'country': detectedCountry}, SetOptions(merge: true));
           batch.set(
               FirebaseFirestore.instance.collection('public_profiles').doc(uid),
               {'country': detectedCountry},
@@ -324,8 +349,8 @@ class AuthController extends GetxController {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (Get.overlayContext != null) {
             Get.snackbar(
-              "Compte créé !",
-              "Bienvenue sur EcoNav. Vérifiez votre boîte e-mail pour confirmer votre compte.",
+              'accountCreated'.tr,
+              'accountCreatedCheckEmail'.tr,
               backgroundColor: Colors.green,
               colorText: Colors.white,
               duration: const Duration(seconds: 4),
@@ -358,7 +383,7 @@ class AuthController extends GetxController {
     } catch (e) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (Get.overlayContext != null) {
-          Get.snackbar("Erreur", '$e',
+          Get.snackbar(currentL10n.error, '$e',
               backgroundColor: Colors.red, colorText: Colors.white);
         }
       });
@@ -367,10 +392,10 @@ class AuthController extends GetxController {
     }
   }
 
-  Future<void> sendPasswordReset(BuildContext context) async {
-    final l10n = context.tr;
-    final email = emailController.text.trim();
-    if (email.isEmpty) {
+  Future<void> sendPasswordReset(String email) async {
+    final l10n = currentL10n;
+    final trimmedEmail = email.trim();
+    if (trimmedEmail.isEmpty) {
       Get.snackbar(
         l10n.emailRequired,
         l10n.enterEmailForReset,
@@ -381,22 +406,21 @@ class AuthController extends GetxController {
     }
 
     try {
-      await fb_auth.FirebaseAuth.instance.sendPasswordResetEmail(email: email);
-      if (context.mounted) {
-        Get.snackbar(
-          l10n.emailSent,
-          'Si un compte est associé à $email, un e-mail de réinitialisation a été envoyé.',
-          backgroundColor: Colors.green,
-          colorText: Colors.white,
-          duration: const Duration(seconds: 5),
-        );
-      }
+      await fb_auth.FirebaseAuth.instance
+          .sendPasswordResetEmail(email: trimmedEmail);
+      Get.snackbar(
+        l10n.emailSent,
+        "${'resetEmailSentDetail'.tr} ($trimmedEmail)",
+        backgroundColor: Colors.green,
+        colorText: Colors.white,
+        duration: const Duration(seconds: 5),
+      );
     } on fb_auth.FirebaseAuthException catch (e) {
-      // Protection anti-énumération de comptes (Item 138)
       if (e.code == 'user-not-found') {
+        // Protection anti-énumération de comptes
         Get.snackbar(
           l10n.emailSent,
-          'Si un compte est associé à $email, un e-mail de réinitialisation a été envoyé.',
+          "${'resetEmailSentDetail'.tr} ($trimmedEmail)",
           backgroundColor: Colors.green,
           colorText: Colors.white,
           duration: const Duration(seconds: 5),
@@ -469,6 +493,8 @@ class OnboardingScreen extends StatelessWidget {
     switch (iconName) {
       case 'directions_walk':
         return Icons.directions_walk;
+      case 'navigation':
+        return Icons.navigation_rounded;
       case 'receipt_long':
         return Icons.receipt_long;
       case 'emoji_events':
@@ -482,7 +508,9 @@ class OnboardingScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final authController = Get.find<AuthController>();
+    final authController = Get.isRegistered<AuthController>()
+        ? Get.find<AuthController>()
+        : Get.put(AuthController());
     final l10n = context.tr;
     final slides = authController.getSlides(context);
 
@@ -491,6 +519,23 @@ class OnboardingScreen extends StatelessWidget {
       body: SafeArea(
         child: Column(
           children: [
+            Align(
+              alignment: Alignment.topRight,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 8.0, right: 16.0),
+                child: TextButton(
+                  onPressed: onFinish,
+                  child: Text(
+                    'skip'.tr,
+                    style: const TextStyle(
+                      color: primaryGreen,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15,
+                    ),
+                  ),
+                ),
+              ),
+            ),
             Expanded(
               child: PageView.builder(
                 controller: authController.pageController,
@@ -588,8 +633,7 @@ class OnboardingScreen extends StatelessWidget {
                               horizontal: 30, vertical: 12),
                         ),
                         child: Text(
-                          authController.currentPage.value ==
-                                  slides.length - 1
+                          authController.currentPage.value == slides.length - 1
                               ? l10n.getStarted
                               : l10n.next,
                           style: const TextStyle(fontWeight: FontWeight.bold),
@@ -645,272 +689,278 @@ class AuthScreen extends StatelessWidget {
                   width: double.infinity,
                   decoration: const BoxDecoration(
                     color: Colors.white,
-                    borderRadius: BorderRadius.vertical(top: Radius.circular(40)),
+                    borderRadius:
+                        BorderRadius.vertical(top: Radius.circular(40)),
                   ),
                   child: SingleChildScrollView(
                     padding: const EdgeInsets.all(30),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                    Obx(() => Text(
-                          authController.isLogin.value
-                              ? l10n.welcomeBack
-                              : l10n.createAccount,
-                          style: const TextStyle(
-                            fontSize: 24,
-                            fontWeight: FontWeight.bold,
-                            color: textDark,
-                          ),
-                          textAlign: TextAlign.center,
-                        )),
-                    const SizedBox(height: 30),
-
-                    // CHAMP PSEUDO (Seulement pour l'inscription)
-                    Obx(() {
-                      if (authController.isLogin.value) {
-                        return const SizedBox.shrink();
-                      }
-                      return Column(
-                        children: [
-                          TextField(
-                            controller: authController.usernameController,
-                            autofillHints: const [AutofillHints.username],
-                            decoration: InputDecoration(
-                              labelText: l10n.username,
-                              prefixIcon:
-                                  const Icon(Icons.person, color: primaryGreen),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(15),
-                                borderSide: BorderSide.none,
+                        Obx(() => Text(
+                              authController.isLogin.value
+                                  ? l10n.welcomeBack
+                                  : l10n.createAccount,
+                              style: const TextStyle(
+                                fontSize: 24,
+                                fontWeight: FontWeight.bold,
+                                color: textDark,
                               ),
-                              filled: true,
-                              fillColor: Colors.grey[100],
-                            ),
-                          ),
-                          const SizedBox(height: 15),
-                        ],
-                      );
-                    }),
+                              textAlign: TextAlign.center,
+                            )),
+                        const SizedBox(height: 30),
 
-                    // CHAMP EMAIL
-                    TextField(
-                      controller: authController.emailController,
-                      keyboardType: TextInputType.emailAddress,
-                      autofillHints: const [AutofillHints.email],
-                      decoration: InputDecoration(
-                        labelText: l10n.email,
-                        prefixIcon:
-                            const Icon(Icons.email, color: primaryGreen),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(15),
-                          borderSide: BorderSide.none,
-                        ),
-                        filled: true,
-                        fillColor: Colors.grey[100],
-                      ),
-                    ),
-                    const SizedBox(height: 15),
-
-                    // CHAMP MOT DE PASSE
-                    TextField(
-                      controller: authController.passwordController,
-                      obscureText: true,
-                      enableSuggestions: false,
-                      autocorrect: false,
-                      autofillHints: const [AutofillHints.password],
-                      decoration: InputDecoration(
-                        labelText: l10n.password,
-                        prefixIcon: const Icon(Icons.lock, color: primaryGreen),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(15),
-                          borderSide: BorderSide.none,
-                        ),
-                        filled: true,
-                        fillColor: Colors.grey[100],
-                      ),
-                    ),
-                    // LIEN MOT DE PASSE OUBLIÉ (affiché uniquement en mode connexion)
-                    Obx(() {
-                      if (!authController.isLogin.value) {
-                        return const SizedBox.shrink();
-                      }
-                      return Align(
-                        alignment: Alignment.centerRight,
-                        child: TextButton(
-                          onPressed: () {
-                            final resetEmailController = TextEditingController(
-                              text: authController.emailController.text.trim(),
-                            );
-
-                            showDialog(
-                              context: context,
-                              builder: (ctx) => AlertDialog(
-                                title: const Text("Mot de passe oublié"),
-                                content: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Text(
-                                      "Saisissez votre e-mail pour recevoir un lien de réinitialisation :",
-                                      style: TextStyle(fontSize: 14),
-                                    ),
-                                    const SizedBox(height: 12),
-                                    TextField(
-                                      controller: resetEmailController,
-                                      keyboardType: TextInputType.emailAddress,
-                                      decoration: const InputDecoration(
-                                        labelText: "Adresse e-mail",
-                                        border: OutlineInputBorder(),
-                                      ),
-                                    ),
-                                  ],
+                        // CHAMP PSEUDO (Seulement pour l'inscription)
+                        Obx(() {
+                          if (authController.isLogin.value) {
+                            return const SizedBox.shrink();
+                          }
+                          return Column(
+                            children: [
+                              TextField(
+                                controller: authController.usernameController,
+                                autofillHints: const [AutofillHints.username],
+                                decoration: InputDecoration(
+                                  labelText: l10n.username,
+                                  prefixIcon: const Icon(Icons.person,
+                                      color: primaryGreen),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(15),
+                                    borderSide: BorderSide.none,
+                                  ),
+                                  filled: true,
+                                  fillColor: Colors.grey[100],
                                 ),
-                                actions: [
-                                  TextButton(
-                                    onPressed: () => Navigator.pop(ctx),
-                                    child: const Text("Annuler"),
-                                  ),
-                                  ElevatedButton(
-                                    style: ElevatedButton.styleFrom(
-                                        backgroundColor: primaryGreen),
-                                    onPressed: () async {
-                                      final email =
-                                          resetEmailController.text.trim();
-                                      if (email.isEmpty) return;
-
-                                      Navigator.pop(ctx);
-                                      authController.emailController.text =
-                                          email;
-                                      await authController
-                                          .sendPasswordReset(context);
-                                    },
-                                    child: const Text("Envoyer le lien"),
-                                  ),
-                                ],
                               ),
-                            );
-                          },
-                          child: Text(
-                            l10n.forgotPassword,
-                            style: const TextStyle(
-                              color: primaryGreen,
-                              fontWeight: FontWeight.w600,
-                              fontSize: 13,
+                              const SizedBox(height: 15),
+                            ],
+                          );
+                        }),
+
+                        // CHAMP EMAIL
+                        TextField(
+                          controller: authController.emailController,
+                          keyboardType: TextInputType.emailAddress,
+                          autofillHints: const [AutofillHints.email],
+                          decoration: InputDecoration(
+                            labelText: l10n.email,
+                            prefixIcon:
+                                const Icon(Icons.email, color: primaryGreen),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(15),
+                              borderSide: BorderSide.none,
                             ),
+                            filled: true,
+                            fillColor: Colors.grey[100],
                           ),
                         ),
-                      );
-                    }),
-                    // CHAMP CONDITIONS LÉGALES (Uniquement affiché lors de l'inscription)
-                    Obx(() {
-                      if (authController.isLogin.value) {
-                        return const SizedBox.shrink();
-                      }
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 15.0),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            Checkbox(
-                              value: authController.acceptTerms.value,
-                              activeColor: primaryGreen,
-                              onChanged: (val) => authController
-                                  .acceptTerms.value = val ?? false,
+                        const SizedBox(height: 15),
+
+                        // CHAMP MOT DE PASSE
+                        TextField(
+                          controller: authController.passwordController,
+                          obscureText: true,
+                          enableSuggestions: false,
+                          autocorrect: false,
+                          autofillHints: const [AutofillHints.password],
+                          decoration: InputDecoration(
+                            labelText: l10n.password,
+                            prefixIcon:
+                                const Icon(Icons.lock, color: primaryGreen),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(15),
+                              borderSide: BorderSide.none,
                             ),
-                            Expanded(
-                              child: Wrap(
-                                children: [
-                                  Text(l10n.acceptTermsPrefix,
-                                      style: const TextStyle(
-                                          fontSize: 12, color: textDark)),
-                                  GestureDetector(
-                                    onTap: () => launchUrl(
-                                      Uri.parse(
-                                          'https://walkmoney-1cdad.web.app/cgu'),
-                                      mode: LaunchMode.externalApplication,
+                            filled: true,
+                            fillColor: Colors.grey[100],
+                          ),
+                        ),
+                        // LIEN MOT DE PASSE OUBLIÉ (affiché uniquement en mode connexion)
+                        Obx(() {
+                          if (!authController.isLogin.value) {
+                            return const SizedBox.shrink();
+                          }
+                          return Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(
+                              onPressed: () {
+                                final resetEmailController =
+                                    TextEditingController(
+                                  text: authController.emailController.text
+                                      .trim(),
+                                );
+
+                                showDialog(
+                                  context: context,
+                                  builder: (ctx) => AlertDialog(
+                                    title: Text('forgotPassword'.tr),
+                                    content: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'enterEmailForResetInstructions'.tr,
+                                          style: const TextStyle(fontSize: 14),
+                                        ),
+                                        const SizedBox(height: 12),
+                                        TextField(
+                                          controller: resetEmailController,
+                                          keyboardType:
+                                              TextInputType.emailAddress,
+                                          decoration: InputDecoration(
+                                            labelText: l10n.email,
+                                            border: const OutlineInputBorder(),
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                    child: Text(
-                                      l10n.cguAndEula,
-                                      style: const TextStyle(
-                                          fontSize: 12,
-                                          color: primaryGreen,
-                                          fontWeight: FontWeight.bold,
-                                          decoration: TextDecoration.underline),
-                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () => Navigator.pop(ctx),
+                                        child: Text('cancel'.tr),
+                                      ),
+                                      ElevatedButton(
+                                        style: ElevatedButton.styleFrom(
+                                            backgroundColor: primaryGreen),
+                                        onPressed: () async {
+                                          final email =
+                                              resetEmailController.text.trim();
+                                          if (email.isEmpty) return;
+
+                                          Navigator.pop(ctx);
+                                          await authController
+                                              .sendPasswordReset(email);
+                                        },
+                                        child: Text('sendResetLink'.tr),
+                                      ),
+                                    ],
                                   ),
-                                  Text(l10n.andThe,
-                                      style: const TextStyle(
-                                          fontSize: 12, color: textDark)),
-                                  GestureDetector(
-                                    onTap: () => launchUrl(
-                                      Uri.parse(
-                                          'https://walkmoney-1cdad.web.app/privacy'),
-                                      mode: LaunchMode.externalApplication,
-                                    ),
-                                    child: Text(
-                                      l10n.privacyPolicy,
-                                      style: const TextStyle(
-                                          fontSize: 12,
-                                          color: primaryGreen,
-                                          fontWeight: FontWeight.bold,
-                                          decoration: TextDecoration.underline),
-                                    ),
-                                  ),
-                                ],
+                                );
+                              },
+                              child: Text(
+                                l10n.forgotPassword,
+                                style: const TextStyle(
+                                  color: primaryGreen,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 13,
+                                ),
                               ),
                             ),
-                          ],
-                        ),
-                      );
-                    }),
+                          );
+                        }),
+                        // CHAMP CONDITIONS LÉGALES (Uniquement affiché lors de l'inscription)
+                        Obx(() {
+                          if (authController.isLogin.value) {
+                            return const SizedBox.shrink();
+                          }
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 15.0),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Checkbox(
+                                  value: authController.acceptTerms.value,
+                                  activeColor: primaryGreen,
+                                  onChanged: (val) => authController
+                                      .acceptTerms.value = val ?? false,
+                                ),
+                                Expanded(
+                                  child: Wrap(
+                                    children: [
+                                      Text(l10n.acceptTermsPrefix,
+                                          style: const TextStyle(
+                                              fontSize: 12, color: textDark)),
+                                      GestureDetector(
+                                        onTap: () => launchUrl(
+                                          Uri.parse(
+                                              'https://walkmoney-1cdad.web.app/cgu'),
+                                          mode: LaunchMode.externalApplication,
+                                        ),
+                                        child: Text(
+                                          l10n.cguAndEula,
+                                          style: const TextStyle(
+                                              fontSize: 12,
+                                              color: primaryGreen,
+                                              fontWeight: FontWeight.bold,
+                                              decoration:
+                                                  TextDecoration.underline),
+                                        ),
+                                      ),
+                                      Text(l10n.andThe,
+                                          style: const TextStyle(
+                                              fontSize: 12, color: textDark)),
+                                      GestureDetector(
+                                        onTap: () => launchUrl(
+                                          Uri.parse(
+                                              'https://walkmoney-1cdad.web.app/privacy'),
+                                          mode: LaunchMode.externalApplication,
+                                        ),
+                                        child: Text(
+                                          l10n.privacyPolicy,
+                                          style: const TextStyle(
+                                              fontSize: 12,
+                                              color: primaryGreen,
+                                              fontWeight: FontWeight.bold,
+                                              decoration:
+                                                  TextDecoration.underline),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
 
-                    // BOUTON DE VALIDATION
-                    Obx(() {
-                      if (authController.isLoadingAuth.value) {
-                        return const Center(
-                            child:
-                                CircularProgressIndicator(color: primaryGreen));
-                      }
-                      return ElevatedButton(
-                        onPressed: () => authController.submitAuth(context),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: primaryGreen,
-                          padding: const EdgeInsets.symmetric(vertical: 15),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(15),
-                          ),
-                          elevation: 2,
-                        ),
-                        child: Text(
-                          authController.isLogin.value
-                              ? l10n.login
-                              : l10n.signup,
-                          style: const TextStyle(
-                              fontSize: 16, fontWeight: FontWeight.bold),
-                        ),
-                      );
-                    }),
-                    const SizedBox(height: 15),
+                        // BOUTON DE VALIDATION
+                        Obx(() {
+                          if (authController.isLoadingAuth.value) {
+                            return const Center(
+                                child: CircularProgressIndicator(
+                                    color: primaryGreen));
+                          }
+                          return ElevatedButton(
+                            onPressed: () => authController.submitAuth(context),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: primaryGreen,
+                              padding: const EdgeInsets.symmetric(vertical: 15),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(15),
+                              ),
+                              elevation: 2,
+                            ),
+                            child: Text(
+                              authController.isLogin.value
+                                  ? l10n.login
+                                  : l10n.signup,
+                              style: const TextStyle(
+                                  fontSize: 16, fontWeight: FontWeight.bold),
+                            ),
+                          );
+                        }),
+                        const SizedBox(height: 15),
 
-                    // BOUTON BASCULE LOGIN / SIGNUP
-                    Obx(() => TextButton(
-                          onPressed: () => authController.toggleAuthMode(),
-                          child: Text(
-                            authController.isLogin.value
-                                ? l10n.noAccountYet
-                                : l10n.alreadyHaveAccount,
-                            style: TextStyle(color: Colors.grey[700]),
-                          ),
-                        )),
-                  ],
+                        // BOUTON BASCULE LOGIN / SIGNUP
+                        Obx(() => TextButton(
+                              onPressed: () => authController.toggleAuthMode(),
+                              child: Text(
+                                authController.isLogin.value
+                                    ? l10n.noAccountYet
+                                    : l10n.alreadyHaveAccount,
+                                style: TextStyle(color: Colors.grey[700]),
+                              ),
+                            )),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            ),
+            ],
           ),
-        ],
+        ),
       ),
-    ),
-  ),
-);
+    );
   }
 }

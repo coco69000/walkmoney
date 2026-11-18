@@ -29,6 +29,7 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:get/get.dart';
 import 'app_translations.dart';
+import 'l10n/app_localizations.dart';
 import 'package:google_directions_api/google_directions_api.dart';
 import 'package:http/http.dart' as http;
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -38,6 +39,7 @@ import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart' as latlong;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:maps_toolkit/maps_toolkit.dart' as toolkit;
 import 'package:firebase_auth/firebase_auth.dart' as fb_auth;
@@ -61,6 +63,8 @@ import 'auth_screen.dart';
 import 'package:sensors_plus/sensors_plus.dart'; // ← AJOUTER CETTE LIGNE
 import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'ip_geo_service.dart';
+import 'admob_service.dart';
 
 /// Helper pour sécuriser le stockage local anti-triche via Android Keystore / iOS Keychain
 class SecureBgStorage {
@@ -113,9 +117,12 @@ Future<bool> verifyDeviceIntegrity() async {
 class OsrmService {
   final Dio _dio = Dio();
 
-  // AJOUT: On ajoute un paramètre optionnel "bearing"
-  Future<Map<String, dynamic>?> getRoute(LatLng start, LatLng end, String mode,
-      {double? bearing}) async {
+  Future<Map<String, dynamic>?> getRoute(
+    LatLng start,
+    LatLng end,
+    String mode, {
+    double? bearing,
+  }) async {
     String baseUrl;
     String urlProfile = 'driving';
 
@@ -127,26 +134,50 @@ class OsrmService {
       baseUrl = "https://router.project-osrm.org";
     }
 
-    // OSRM format de base
-    String url =
-        "$baseUrl/route/v1/$urlProfile/${start.longitude},${start.latitude};${end.longitude},${end.latitude}?overview=full&geometries=geojson&steps=true";
+    final String coords =
+        "${start.longitude},${start.latitude};${end.longitude},${end.latitude}";
 
-    // AJOUT: Si on a un cap (bearing), on force OSRM à partir dans cette direction (tolérance de 45 degrés)
-    // Le ";" vide à la fin signifie qu'on n'impose pas de direction d'arrivée.
-    if (bearing != null && bearing >= 0) {
-      url += "&bearings=${bearing.round()},45;";
+    // Tentative 1 : avec bearing si disponible (pour privilégier le sens de circulation du véhicule)
+    if (bearing != null && bearing >= 0 && mode != Constants.modeWalking) {
+      final String urlWithBearing =
+          "$baseUrl/route/v1/$urlProfile/$coords?overview=full&geometries=geojson&steps=true&bearings=${(bearing % 360).round()},60;";
+      try {
+        final response = await _dio.get(
+          urlWithBearing,
+          options: Options(
+            sendTimeout: const Duration(seconds: 4),
+            receiveTimeout: const Duration(seconds: 4),
+          ),
+        );
+        if (response.statusCode == 200 &&
+            response.data['routes'] != null &&
+            (response.data['routes'] as List).isNotEmpty) {
+          return response.data['routes'][0];
+        }
+      } catch (e) {
+        debugPrint(
+            "OSRM tentative 1 (avec bearing) échouée: $e - Repli sans contrainte de cap...");
+      }
     }
 
+    // Tentative 2 (ou par défaut) : sans contrainte pour trouver la route navigable la plus proche
+    final String urlDefault =
+        "$baseUrl/route/v1/$urlProfile/$coords?overview=full&geometries=geojson&steps=true";
     try {
-      var response = await _dio.get(url);
-
+      final response = await _dio.get(
+        urlDefault,
+        options: Options(
+          sendTimeout: const Duration(seconds: 5),
+          receiveTimeout: const Duration(seconds: 5),
+        ),
+      );
       if (response.statusCode == 200 &&
           response.data['routes'] != null &&
-          response.data['routes'].isNotEmpty) {
+          (response.data['routes'] as List).isNotEmpty) {
         return response.data['routes'][0];
       }
     } catch (e) {
-      debugPrint("Erreur OSRM ($mode): $e");
+      debugPrint("Erreur globale OSRM ($mode): $e");
     }
     return null;
   }
@@ -367,7 +398,7 @@ class SpeedController extends GetxController {
 // Variables pour le calcul précis de la vitesse
   Position? _lastPosition;
   DateTime? _lastPositionTime;
-  TravelMode _currentExpectedTravelMode = TravelMode.driving;
+  TravelMode _currentExpectedTravelMode = TravelMode.walking;
 
   // NOUVEAU: Timer pour forcer à zéro
   Timer? _stopTimer;
@@ -377,12 +408,14 @@ class SpeedController extends GetxController {
 // Conversion dynamique si besoin
     if (mode is TravelMode) {
       _currentExpectedTravelMode = mode;
-    } else if (mode == Constants.modeWalking) {
+    } else if (mode == Constants.modeWalking || mode == 'walking') {
       _currentExpectedTravelMode = TravelMode.walking;
-    } else if (mode == Constants.modeCycling) {
+    } else if (mode == Constants.modeCycling || mode == 'cycling') {
       _currentExpectedTravelMode = TravelMode.bicycling;
+    } else if (mode == Constants.modeTransit || mode == 'transit') {
+      _currentExpectedTravelMode = TravelMode.transit;
     } else {
-      _currentExpectedTravelMode = TravelMode.driving;
+      _currentExpectedTravelMode = TravelMode.walking;
     }
 // Reset logique triche si nécessaire
     cheatStatus.value = CheatModeStatus.none;
@@ -454,10 +487,20 @@ class _ArrowTrailPoint {
   _ArrowTrailPoint(this.time, this.pos);
 }
 
+TravelMode normalizeTravelMode(dynamic mode) {
+  if (mode is TravelMode) return mode;
+  final s = mode?.toString().toLowerCase() ?? '';
+  if (s.contains('transit')) return TravelMode.transit;
+  if (s.contains('bicycling') || s.contains('cycling') || s.contains('bike')) {
+    return TravelMode.bicycling;
+  }
+  return TravelMode.walking;
+}
+
 class HomeController extends GetxController with GetTickerProviderStateMixin {
   late MapLibreMapController mapController;
-  final Completer<void> _mapReadyCompleter = Completer<void>();
-  final Completer<void> _styleReadyCompleter = Completer<void>();
+  Completer<void> _mapReadyCompleter = Completer<void>();
+  Completer<void> _styleReadyCompleter = Completer<void>();
   final OsrmService _osrmService = OsrmService();
   StreamSubscription<Position>? _idlePositionStream;
 
@@ -468,7 +511,9 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   var mapStatus = Constants.idle.obs;
   var gettingRoute = false.obs;
 
-  var currentTravelMode = Rx<dynamic>(Constants.modeDriving);
+  var currentTravelMode = Rx<TravelMode>(TravelMode.walking);
+  DateTime _lastCameraMoveTime = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _isCameraMoving = false;
 
   var isNavigatingToStore = false.obs;
   var validationCountdown = Rx<Duration?>(null);
@@ -525,8 +570,8 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   final KinematicFilter kinematicFilter = KinematicFilter();
   Ticker? _navigationTicker; // <--- REMPLACE Timer? _fluidTimer
 
-  // ── VARIABLE POUR AFFICHER/MASQUER LES POINTS (AJOUT) ──
-  var showDiagnosticPoints = true.obs;
+  // ── VARIABLE POUR AFFICHER/MASQUER LES POINTS (UNIQUEMENT EN DEBUG) ──
+  var showDiagnosticPoints = kDebugMode.obs;
   int _diagFrameCount = 0;
 
   /// Temps d'affichage réel du point GPS sur la carte (en millisecondes)
@@ -580,7 +625,13 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
   void onMapCreated(MapLibreMapController controller) {
     mapController = controller;
-    if (!_mapReadyCompleter.isCompleted) _mapReadyCompleter.complete();
+    if (_mapReadyCompleter.isCompleted) {
+      _mapReadyCompleter = Completer<void>();
+    }
+    if (_styleReadyCompleter.isCompleted) {
+      _styleReadyCompleter = Completer<void>();
+    }
+    _mapReadyCompleter.complete();
   }
 
   // Méthode sécurisée pour définir les sources GeoJSON avec gestion des erreurs
@@ -630,10 +681,10 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       await prefs.setDouble('user_home_lng', coordinates.longitude);
 
       // Mettre à jour le profil localement si nécessaire
-      Get.snackbar("Succès", "Domicile défini !",
+      Get.snackbar('success'.tr, 'homeAddressSet'.tr,
           backgroundColor: Colors.green, colorText: Colors.white);
     } catch (e) {
-      Get.snackbar("Erreur", "Impossible de sauvegarder le domicile: $e",
+      Get.snackbar('error'.tr, "${'cannotSaveHomeAddress'.tr}: $e",
           backgroundColor: Colors.red, colorText: Colors.white);
     }
   }
@@ -976,7 +1027,6 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
         debugPrint("⚠️ Diag Raw: $e");
       }
 
-      startIdleTracking();
       _checkPermissionsAndInitLocation();
       if (!_styleReadyCompleter.isCompleted) _styleReadyCompleter.complete();
     } catch (e) {
@@ -1117,7 +1167,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
             _safeSnackbar(
               "🚌 Embarquement",
-              "Arrêt de bus atteint. En attente du départ...",
+              'busStopReachedWaiting'.tr,
               backgroundColor: Colors.blue.shade700,
               duration: const Duration(seconds: 3),
               snackPosition: SnackPosition.BOTTOM,
@@ -1125,7 +1175,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
             if (Get.isRegistered<NavigationController>()) {
               Get.find<NavigationController>().currentInstructionText.value =
-                  "🚌 Arrêt de bus atteint. En attente du départ...";
+                  'busStopReachedWaiting'.tr;
             }
           }
 
@@ -1561,14 +1611,22 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
           _smoothedCameraZoom = _smoothedCameraZoom * 0.94 + targetZoom * 0.06;
           _smoothedCameraTilt = _smoothedCameraTilt * 0.94 + targetTilt * 0.06;
 
-          mapController.moveCamera(
-            CameraUpdate.newCameraPosition(CameraPosition(
-              target: predictedPos,
-              zoom: _smoothedCameraZoom,
-              bearing: _smoothedCameraBearing,
-              tilt: _smoothedCameraTilt,
-            )),
-          );
+          final nowMove = DateTime.now();
+          if (!_isCameraMoving &&
+              nowMove.difference(_lastCameraMoveTime).inMilliseconds >= 33) {
+            _lastCameraMoveTime = nowMove;
+            _isCameraMoving = true;
+            mapController
+                .moveCamera(
+                  CameraUpdate.newCameraPosition(CameraPosition(
+                    target: predictedPos,
+                    zoom: _smoothedCameraZoom,
+                    bearing: _smoothedCameraBearing,
+                    tilt: _smoothedCameraTilt,
+                  )),
+                )
+                .whenComplete(() => _isCameraMoving = false);
+          }
         }
       }
     });
@@ -2023,7 +2081,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
     if (_lastPermissionErrorTime != null &&
         DateTime.now().difference(_lastPermissionErrorTime!).inSeconds < 5) {
       return Future.error(
-          'Permission GPS refusée récemment. Veuillez patienter.');
+          'gpsPermissionRecentlyDenied'.tr);
     }
 
     _pendingLocationFuture = _fetchLocationSafely().catchError((e) {
@@ -2040,7 +2098,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   Future<Position> _fetchLocationSafely() async {
     bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) {
-      return Future.error('Les services de localisation sont désactivés.');
+      return Future.error('locationServicesDisabled'.tr);
     }
 
     // On VÉRIFIE la permission avant de la demander
@@ -2049,12 +2107,12 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       // Si refusé, on demande (une seule fenêtre apparaîtra grâce au verrou)
       permission = await Geolocator.requestPermission();
       if (permission == LocationPermission.denied) {
-        return Future.error('Permission GPS refusée');
+        return Future.error('gpsPermissionDenied'.tr);
       }
     }
 
     if (permission == LocationPermission.deniedForever) {
-      return Future.error('Permission GPS refusée de façon permanente');
+      return Future.error('gpsPermissionPermanentlyDenied'.tr);
     }
 
     return await Geolocator.getCurrentPosition(
@@ -2065,7 +2123,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       {dynamic mode, bool isStore = false}) async {
     destination.value = name;
     destinationCoordinates = coords;
-    if (mode != null) currentTravelMode.value = mode;
+    if (mode != null) currentTravelMode.value = normalizeTravelMode(mode);
     isNavigatingToStore.value = isStore;
     mapStatus.value = Constants.route;
     arrived.value = false;
@@ -2075,35 +2133,44 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   }
 
   void setTravelMode(dynamic mode) {
-    currentTravelMode.value = mode;
+    final normalized = normalizeTravelMode(mode);
+    currentTravelMode.value = normalized;
+    try {
+      if (Get.isRegistered<SpeedController>()) {
+        Get.find<SpeedController>().setExpectedTravelMode(normalized);
+      }
+    } catch (_) {}
     if (mapStatus.value == Constants.route && destination.value.isNotEmpty) {
       drawRoute(destinationCoordinates);
     }
   }
 
-  Future<void> drawRoute(LatLng dest,
+  Future<bool> drawRoute(LatLng dest,
       {LatLng? origin,
       DateTime? departureTime,
       DateTime? arrivalTime,
-      double? currentBearing}) async {
+      double? currentBearing,
+      bool clearOldRoute = true}) async {
     // <-- 1. ON AJOUTE LE PARAMÈTRE ICI
 
     // Attendre que le style soit chargé (sources disponibles) avant d'utiliser mapController
     await _styleReadyCompleter.future;
     // 1. Initialisation et Nettoyage
     gettingRoute.value = true;
-    polylineCoordinates.clear();
-    transitRouteOptions.clear();
-    showTransitOptions.value = false;
+    if (clearOldRoute) {
+      polylineCoordinates.clear();
+      transitRouteOptions.clear();
+      showTransitOptions.value = false;
 
-    // On remet le dénivelé à 0 avant le nouveau calcul
-    elevationGain.value = 0.0;
+      // On remet le dénivelé à 0 avant le nouveau calcul
+      elevationGain.value = 0.0;
 
-    // Nettoyage visuel des anciennes routes sur la carte
-    await _setSafeGeoJsonSource(
-        routeSourceId, {"type": "FeatureCollection", "features": []});
-    await _setSafeGeoJsonSource(
-        walkingRouteSourceId, {"type": "FeatureCollection", "features": []});
+      // Nettoyage visuel des anciennes routes sur la carte
+      await _setSafeGeoJsonSource(
+          routeSourceId, {"type": "FeatureCollection", "features": []});
+      await _setSafeGeoJsonSource(
+          walkingRouteSourceId, {"type": "FeatureCollection", "features": []});
+    }
 
     try {
       // 2. Détermination du point de départ
@@ -2126,38 +2193,30 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
         String destStr = "${dest.latitude},${dest.longitude}";
 
         // Gestion des horaires : s'assurer que c'est >= maintenant
-        String timeParam = "";
+        int? depSec;
+        int? arrSec;
         if (departureTime != null) {
           DateTime actualDeparture = departureTime.isBefore(DateTime.now())
               ? DateTime.now()
               : departureTime;
-          timeParam =
-              "&departure_time=${(actualDeparture.millisecondsSinceEpoch / 1000).round()}";
+          depSec = (actualDeparture.millisecondsSinceEpoch / 1000).round();
         } else if (arrivalTime != null) {
-          timeParam =
-              "&arrival_time=${(arrivalTime.millisecondsSinceEpoch / 1000).round()}";
+          arrSec = (arrivalTime.millisecondsSinceEpoch / 1000).round();
         }
 
-        String apiKey = dotenv.env['GOOGLE_MAPS_API_KEY'] ?? "";
-
-        // 🔍 LOGS PRÉCIS : Avant la requête
-        debugPrint("========== DÉBUT REQUÊTE GOOGLE TRANSIT ==========");
-        debugPrint("📍 Origine : $originStr");
-        debugPrint("📍 Destination : $destStr");
-        debugPrint(
-            "🕒 Paramètre temps : ${timeParam.isEmpty ? 'Aucun (Maintenant par défaut)' : timeParam}");
-        debugPrint(
-            "🔑 Clé API chargée : ${apiKey.isNotEmpty ? 'OUI (Commence par ${apiKey.substring(0, 4)}...)' : 'NON (Chaîne vide)'}");
-
-        String url =
-            "https://maps.googleapis.com/maps/api/directions/json?units=metric&origin=$originStr&destination=$destStr&mode=transit$timeParam&alternatives=true&language=fr&key=$apiKey";
-
         try {
-          var response = await Dio().get(url);
-          var data = response.data;
+          final callable =
+              FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
+          final result = await callable.call({
+            'origin': originStr,
+            'destination': destStr,
+            'mode': 'transit',
+            'alternatives': true,
+            if (depSec != null) 'departureTime': depSec,
+            if (arrSec != null) 'arrivalTime': arrSec,
+          });
+          final data = Map<String, dynamic>.from(result.data as Map);
 
-          // 🔍 LOGS PRÉCIS : Réponse de l'API
-          debugPrint("🌐 Statut HTTP : ${response.statusCode}");
           debugPrint("📝 Statut API Google : ${data['status']}");
 
           if (data['status'] == 'OK' &&
@@ -2169,24 +2228,28 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
             transitRouteOptions.assignAll(routes);
             showTransitOptions.value = true;
+            gettingRoute.value = false;
 
             debugPrint("========== FIN REQUÊTE GOOGLE TRANSIT ==========");
-            return;
+            return true;
           } else {
             // 🔍 LOGS PRÉCIS : Si Google ne renvoie pas 'OK'
             debugPrint("⚠️ L'API a répondu mais a refusé ou n'a rien trouvé.");
             debugPrint(
                 "❌ Message d'erreur détaillé : ${data['error_message'] ?? 'Aucun message d\'erreur fourni par Google.'}");
 
+            transitRouteOptions.clear();
+            gettingRoute.value = false;
             _safeSnackbar(
               "Transports",
-              "Aucun itinéraire trouvé (Statut: ${data['status']})",
+              data['status'] == 'ZERO_RESULTS'
+                  ? 'noTransitRouteAvailable'.tr
+                  : "Aucun itinéraire trouvé (Statut: ${data['status']})",
               backgroundColor: Colors.orange.shade700,
             );
-            gettingRoute.value = false;
             debugPrint(
                 "========== FIN REQUÊTE GOOGLE TRANSIT (ÉCHEC API) ==========");
-            return; // On empêche OSRM de prendre le relais !
+            return false; // On empêche OSRM de prendre le relais !
           }
         } on DioException catch (e) {
           // 🔍 LOGS PRÉCIS : Si la requête réseau plante (pas d'internet, timeout...)
@@ -2194,15 +2257,24 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
           if (e.response != null) {
             debugPrint("❌ Données d'erreur HTTP : ${e.response?.data}");
           }
+          transitRouteOptions.clear();
+          gettingRoute.value = false;
+          _safeSnackbar(
+            "Transports",
+            'networkTimeoutOrIssue'.tr,
+            backgroundColor: Colors.red.shade700,
+          );
         } catch (e) {
           // 🔍 LOGS PRÉCIS : Si le code plante (erreur de parsing JSON, etc.)
           debugPrint("❌ Erreur Inattendue Google Transit : $e");
+          transitRouteOptions.clear();
+          gettingRoute.value = false;
         }
 
         gettingRoute.value = false;
         debugPrint(
             "========== FIN REQUÊTE GOOGLE TRANSIT (AVEC EXCEPTION) ==========");
-        return; // On empêche OSRM de prendre le relais
+        return false; // On empêche OSRM de prendre le relais
       }
 
       // ---------------------------------------------------------
@@ -2299,9 +2371,12 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
           Get.find<NavigationController>()
               .setRouteInstructions(routeData['legs'][0]['steps']);
         }
+        return true;
       }
+      return false;
     } catch (e) {
       debugPrint("Erreur globale drawRoute: $e");
+      return false;
     } finally {
       gettingRoute.value = false;
     }
@@ -2345,6 +2420,8 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
     isNavigationCameraLocked.value = true;
     destination.value = "";
     arrived.value = false;
+    isNavigatingToStore.value = false;
+    destinationCoordinates = const LatLng(0, 0);
     polylineCoordinates.clear();
     transitRouteOptions.clear();
 
@@ -2364,33 +2441,46 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
   void startIdleTracking() async {
     await _idlePositionStream?.cancel();
-    const settings =
-        LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 0);
-    _idlePositionStream =
-        Geolocator.getPositionStream(locationSettings: settings)
-            .listen((Position position) {
-      if (mapStatus.value == Constants.onDestination) return;
+    try {
+      final bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) return;
 
-      // ✅ Évite de faire tourner la flèche quand la vitesse est quasi nulle.
-      final double heading =
-          position.speed > 0.3 ? position.heading : _lastBearing;
+      final LocationPermission permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        return;
+      }
 
-      _updateDriverMarker(
-        LatLng(position.latitude, position.longitude),
-        heading,
-      );
-    });
+      const settings =
+          LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 0);
+      _idlePositionStream =
+          Geolocator.getPositionStream(locationSettings: settings)
+              .listen((Position position) {
+        if (mapStatus.value == Constants.onDestination) return;
+
+        // ✅ Évite de faire tourner la flèche quand la vitesse est quasi nulle.
+        final double heading =
+            position.speed > 0.3 ? position.heading : _lastBearing;
+
+        _updateDriverMarker(
+          LatLng(position.latitude, position.longitude),
+          heading,
+        );
+      });
+    } catch (e) {
+      debugPrint("ℹ️ startIdleTracking non démarré: $e");
+    }
   }
 
   void stopIdleTracking() => _idlePositionStream?.cancel();
 
   Future<void> recenterMap() async {
     try {
+      final Position pos = await getMyCurrentLocation();
       if (mapStatus.value == Constants.onDestination) {
         // CAS NAVIGATION : On reverrouille la caméra sur le conducteur
         isNavigationCameraLocked.value = true;
 
-        // On force un mouvement immédiat vers la dernière position connue ou animée
         if (_currentAnimatedPos != null) {
           await mapController.animateCamera(CameraUpdate.newCameraPosition(
               CameraPosition(
@@ -2399,8 +2489,6 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
                   bearing: _lastBearing,
                   tilt: 50)));
         } else {
-          // Fallback si pas d'animation fluide en cours
-          Position pos = await Geolocator.getCurrentPosition();
           await mapController.animateCamera(CameraUpdate.newCameraPosition(
               CameraPosition(
                   target: LatLng(pos.latitude, pos.longitude),
@@ -2410,11 +2498,10 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
         }
       } else {
         // CAS IDLE / ROUTE : On centre simplement sur la position utilisateur
-        Position pos = await Geolocator.getCurrentPosition();
         await moveMapCamera(LatLng(pos.latitude, pos.longitude));
       }
     } catch (e) {
-      debugPrint("Erreur lors du recentrage: $e");
+      debugPrint("ℹ️ Recentrage ignoré (GPS non prêt): $e");
     }
   }
 
@@ -2426,28 +2513,77 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
     } catch (_) {}
   }
 
-  Future<void> _checkPermissionsAndInitLocation() async {
-    LocationPermission permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-    }
+  bool _isLocationInitializing = false;
 
-    recenterMap();
+  Future<void> _checkPermissionsAndInitLocation() async {
+    if (_isLocationInitializing) return;
+    _isLocationInitializing = true;
+
+    try {
+      final bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) {
+        debugPrint("ℹ️ Service de localisation désactivé à l'ouverture.");
+        return;
+      }
+
+      LocationPermission permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+        if (permission == LocationPermission.denied ||
+            permission == LocationPermission.deniedForever) {
+          return;
+        }
+      } else if (permission == LocationPermission.deniedForever) {
+        return;
+      }
+
+      await recenterMap();
+      startIdleTracking();
+    } catch (e) {
+      debugPrint("ℹ️ Erreur init location: $e");
+    } finally {
+      _isLocationInitializing = false;
+    }
   }
 }
 
 class NavigationController extends GetxController {
+  StreamSubscription? _bgArrivalSub;
+  StreamSubscription? _bgCheatSub;
+
   @override
   void onInit() {
     super.onInit();
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-      FlutterBackgroundService().on('bg_arrival_detected').listen((event) {
+      _bgArrivalSub =
+          FlutterBackgroundService().on('bg_arrival_detected').listen((event) {
         if (!homeController.arrived.value) {
           homeController.arrived.value = true;
           _finishTripWithRecap();
         }
       });
+      _bgCheatSub =
+          FlutterBackgroundService().on('cheat_detected').listen((event) {
+        final reason = event?['reason']?.toString() ?? 'background_cheat';
+        if (homeController.mapStatus.value == Constants.onDestination) {
+          _endTripLog(status: 'cheat_detected', cheatReason: reason);
+          stopNavigation();
+          Get.snackbar(
+            'cheatDetectedTitle'.tr,
+            'motorVehicleSpeedDetectedNotification'.tr,
+            backgroundColor: Colors.red,
+            colorText: Colors.white,
+          );
+        }
+      });
     }
+  }
+
+  @override
+  void onClose() {
+    _bgArrivalSub?.cancel();
+    _bgCheatSub?.cancel();
+    super.onClose();
   }
 
   final HomeController homeController = Get.find();
@@ -2473,6 +2609,9 @@ class NavigationController extends GetxController {
   DateTime? _lastOnRouteTime;
   bool _isDeviationDialogOpen = false;
   DateTime? _lastAutoRecalculateTime;
+  DateTime? _lastDeviationDialogDismissedTime;
+  int _offRouteConsecutiveCount = 0;
+  bool _isRecalculatingRoute = false;
   UserProfile? _activeUserProfile;
 
   // NOUVEAU : Verrou de sécurité pour limiter le recalcul à 1 seule fois
@@ -2545,86 +2684,13 @@ class NavigationController extends GetxController {
       []; // Store speed samples for calculating average
   final FlutterLocalNotificationsPlugin _notificationsPlugin =
       FlutterLocalNotificationsPlugin();
-// ── AJOUT : MISE À JOUR DES STATS ET DISTRIBUTION DES BADGES ──
+// ── SÉCURITÉ : LES STATS ET LES BADGES SONT DÉSORMAIS VALIDÉS PAR CLOUD FUNCTIONS ──
   Future<void> _updateStatsAndCheckBadges(double distanceMeters) async {
-    final userId = FirebaseAuth.instance.currentUser?.uid;
-    if (userId == null) return;
-
-    try {
-      final doc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(userId)
-          .get();
-      if (!doc.exists) return;
-
-      final data = doc.data()!;
-      double currentDist =
-          (data['total_distance_km'] as num?)?.toDouble() ?? 0.0;
-      int currentTrips = (data['total_trips_count'] as num?)?.toInt() ?? 0;
-      int currentCals = (data['total_calories_burned'] as num?)?.toInt() ?? 0;
-      List<String> unlocked =
-          (data['unlocked_badges'] as List<dynamic>?)?.cast<String>() ?? [];
-      List<String> friends =
-          (data['friend_ids'] as List<dynamic>?)?.cast<String>() ?? [];
-      bool isVip = data['is_vip'] ?? false;
-
-      // 1. Incrémenter les statistiques
-      double addedKm = distanceMeters / 1000.0;
-      currentDist += addedKm;
-      currentTrips += 1;
-      int addedCals =
-          (addedKm * 50).round(); // Moyenne de 50 calories brûlées par km
-      currentCals += addedCals;
-
-      // 2. Vérifier si de nouveaux badges sont débloqués
-      List<String> newBadges = [];
-
-      if (currentDist >= 1.0 && !unlocked.contains('first_km'))
-        newBadges.add('first_km');
-      if (currentDist >= 10.0 && !unlocked.contains('endurance_10km'))
-        newBadges.add('endurance_10km');
-      if (currentDist >= 42.0 && !unlocked.contains('marathon'))
-        newBadges.add('marathon');
-      if (currentDist >= 100.0 && !unlocked.contains('hundred_km'))
-        newBadges.add('hundred_km');
-
-      if (currentTrips >= 50 && !unlocked.contains('fifty_trips'))
-        newBadges.add('fifty_trips');
-      if (currentTrips >= 100 && !unlocked.contains('hundred_trips'))
-        newBadges.add('hundred_trips');
-
-      if (currentCals >= 1000 && !unlocked.contains('burn_thousand_calories'))
-        newBadges.add('burn_thousand_calories');
-
-      if (friends.length >= 10 && !unlocked.contains('social_butterfly'))
-        newBadges.add('social_butterfly');
-      if (isVip && !unlocked.contains('vip_member'))
-        newBadges.add('vip_member');
-
-      // 3. Sauvegarder dans Firestore et alerter l'utilisateur
-      if (newBadges.isNotEmpty) {
-        unlocked.addAll(newBadges);
-        for (var b in newBadges) {
-          // Notification en haut de l'écran pour féliciter !
-          Get.snackbar(
-            "Nouveau Badge ! 🏅",
-            "Vous avez débloqué un nouvel accomplissement, vérifiez votre profil !",
-            backgroundColor: Colors.amber,
-            colorText: Colors.black,
-            duration: const Duration(seconds: 4),
-          );
-        }
-      }
-
-      await FirebaseFirestore.instance.collection('users').doc(userId).update({
-        'total_distance_km': currentDist,
-        'total_trips_count': currentTrips,
-        'total_calories_burned': currentCals,
-        'unlocked_badges': unlocked,
-      });
-    } catch (e) {
-      print("Erreur mise à jour stats et badges: $e");
-    }
+    // Les statistiques (distance, trajets, calories) et les accomplissements (badges)
+    // sont désormais mis à jour et validés exclusivement et de manière atomique
+    // par la Cloud Function validateTrip (côté serveur).
+    // Cela élimine les risques de doublon, de course de threads et toute tentative
+    // d'injection frauduleuse de données depuis le client.
   }
 
   void stopIndependentStayTimer() {
@@ -2831,11 +2897,11 @@ class NavigationController extends GetxController {
       } else if (firstStep['name'] != null) {
         // Format OSRM avec juste le nom de la route
         currentInstructionText.value =
-            "Continuer sur ${firstStep['name'].toString()}";
+            "${'continueOn'.tr} ${firstStep['name'].toString()}";
       } else {
         // Dernier recours: afficher quelque chose
         debugPrint("⚠️ Format d'instruction non reconnu: ${firstStep.keys}");
-        currentInstructionText.value = "Navigation en cours...";
+        currentInstructionText.value = 'navigationInProgress'.tr;
       }
     }
   }
@@ -3041,14 +3107,32 @@ class NavigationController extends GetxController {
       fixAgeMs: fixAgeMs,
     );
 
-    // 🚀 2. DONNER LA VRAIE POSITION AU FILTRE !
+    // 🚨 ANTI-TRICHE: Détection des fausses positions GPS (Mock Location)
+    if (!kDebugMode && position.isMocked) {
+      debugPrint("🚨 ANTI-TRICHE : Position GPS simulée détectée (isMocked=true). Annulation.");
+      _triggerMockLocationFailure();
+      return;
+    }
+
+    speedController.updateSpeed(position);
+    double currentSpeedKmh = speedController.currentSpeed.value;
+    if (currentSpeedKmh < 0) currentSpeedKmh = 0;
+
+    // 🚀 2. DONNER LA VRAIE POSITION AU FILTRE AVEC LA VITESSE LISSÉE !
     final currentMode = homeController.currentTravelMode.value;
-    bool isWalking = currentMode == TravelMode.walking ||
+    final bool isWalking = currentMode == TravelMode.walking ||
         currentMode == Constants.modeWalking;
+    final bool isCycling = currentMode == TravelMode.bicycling ||
+        currentMode == Constants.modeCycling;
+    final bool isTransit = currentMode == TravelMode.transit ||
+        currentMode == Constants.modeTransit;
     homeController.kinematicFilter.updateRealPosition(
       position,
       isWalkingMode: isWalking,
+      isCyclingMode: isCycling,
+      isTransitMode: isTransit,
       routePolyline: homeController.polylineCoordinates,
+      currentSpeedKmh: currentSpeedKmh,
     );
 
     // 🔍 3. MISE À JOUR DES POINTS DE DIAGNOSTIC
@@ -3058,12 +3142,8 @@ class NavigationController extends GetxController {
     if (homeController.gettingRoute.value) return;
 
     final now = DateTime.now();
-    speedController.updateSpeed(position);
 
     LatLng rawPos = LatLng(position.latitude, position.longitude);
-    // CORRIGÉ : On utilise la vitesse lissée du SpeedController
-    double currentSpeedKmh = speedController.currentSpeed.value;
-    if (currentSpeedKmh < 0) currentSpeedKmh = 0;
 
     // 🚀 AJOUT : Ajustement dynamique de l'intervalle GPS selon la vitesse
     _updateGpsInterval(currentSpeedKmh);
@@ -3094,12 +3174,10 @@ class NavigationController extends GetxController {
           "✅ Déviation: Point de référence initialisé à ${snappedPos.latitude}, ${snappedPos.longitude}");
     }
 
-    var mode = homeController.currentTravelMode.value;
-    bool isWalkOrBike =
-        mode == TravelMode.walking || mode == TravelMode.bicycling;
-
-    if (isWalkOrBike && !_isDeviationDialogOpen) {
-      if (distanceDeviation > 30.0) {
+    // 🔄 RECALCUL D'ITINÉRAIRE FIABLE ET UNIFIÉ (VOITURE, VÉLO, PIÉTON)
+    if (!_isDeviationDialogOpen && homeController.polylineCoordinates.isNotEmpty) {
+      final double offRouteThreshold = isWalking ? 30.0 : (isCycling ? 35.0 : 45.0);
+      if (distanceDeviation > offRouteThreshold) {
         LatLng referencePoint = _lastOnRoutePosition ?? snappedPos;
         double distSinceLastOnRoute = Geolocator.distanceBetween(
           rawPos.latitude,
@@ -3116,40 +3194,39 @@ class NavigationController extends GetxController {
         _cumulatedDeviationMeters = 0.0;
       }
 
-      // RÈGLE DE LA MORT SUBITE
-      if (_hasUsedManualRecalculate && _cumulatedDeviationMeters > 50.0) {
-        print("🚨 DEUXIÈME DÉVIATION DÉTECTÉE (> 50m). ARRÊT IMMÉDIAT.");
-        _triggerDeviationFailure();
-        return;
-      }
-
       bool isPremium = _activeUserProfile?.isVip ?? false;
       double deviationLimitMeters = isPremium ? 6000.0 : 3000.0;
-      double autoRecalculateLimitMeters = isWalkOrBike ? 50.0 : 100.0;
+      double autoRecalculateLimitMeters = isWalking ? 45.0 : (isCycling ? 60.0 : 80.0);
 
+      // Recalcul automatique régulier avec un cooldown de 8 secondes
       if (_cumulatedDeviationMeters >= autoRecalculateLimitMeters &&
           !_isDeviationDialogOpen &&
-          !_hasUsedManualRecalculate) {
+          !_isRecalculatingRoute) {
         bool canAutoRecalculate = _lastAutoRecalculateTime == null ||
-            DateTime.now().difference(_lastAutoRecalculateTime!).inSeconds >=
-                10;
+            DateTime.now().difference(_lastAutoRecalculateTime!).inSeconds >= 8;
 
         if (canAutoRecalculate) {
           print(
-              "🚨 DÉVIATION MAJEURE DÉTECTÉE : ${(_cumulatedDeviationMeters / 1000).toStringAsFixed(2)}km - RECALCUL AUTOMATIQUE");
-          _isDeviationDialogOpen = true;
+              "🚨 DÉVIATION ITINÉRAIRE DÉTECTÉE (${_cumulatedDeviationMeters.toStringAsFixed(0)}m) - RECALCUL AUTOMATIQUE");
+          _isRecalculatingRoute = true;
           _recalculateToLastOnRoutePoint(rawPos).then((_) {
-            _isDeviationDialogOpen = false;
+            _isRecalculatingRoute = false;
           }).catchError((e) {
             debugPrint("❌ Erreur recalcul déviation: $e");
-            _isDeviationDialogOpen = false;
+            _isRecalculatingRoute = false;
           });
           return;
         }
       }
 
+      // Si l'utilisateur part complètement ailleurs (> 3km ou > 6km VIP), afficher le dialogue
+      final bool canShowDeviationDialog = _lastDeviationDialogDismissedTime == null ||
+          DateTime.now().difference(_lastDeviationDialogDismissedTime!).inSeconds >= 15;
+
       if (_cumulatedDeviationMeters >= deviationLimitMeters &&
-          !_hasUsedManualRecalculate) {
+          !_isDeviationDialogOpen &&
+          !_isRecalculatingRoute &&
+          canShowDeviationDialog) {
         _showDeviationPopup(
             _cumulatedDeviationMeters, deviationLimitMeters, rawPos);
         return;
@@ -3173,10 +3250,10 @@ class NavigationController extends GetxController {
         isOnBus.value = false;
         _busStopArrivalTime = DateTime.now();
         currentInstructionText.value =
-            "🚌 Arrêt de bus atteint. En attente du départ...";
+            'busStopReachedWaiting'.tr;
         homeController._safeSnackbar(
-          "🚌 Arrêt de bus atteint",
-          "Restez près du point d'arrêt pour monter à bord.",
+          'busStopReachedWaiting'.tr,
+          'stayNearStop'.tr,
           backgroundColor: Colors.blue.shade700,
           duration: const Duration(seconds: 4),
         );
@@ -3194,7 +3271,7 @@ class NavigationController extends GetxController {
         currentInstructionText.value = "🚌 Bus parti. Bon voyage !";
         homeController._safeSnackbar(
           "🚌 Bus parti",
-          "Le bus est en mouvement. Profitez du trajet.",
+          'busInMotion'.tr,
           backgroundColor: Colors.green.shade700,
           duration: const Duration(seconds: 4),
         );
@@ -3205,10 +3282,10 @@ class NavigationController extends GetxController {
         isOnBus.value = false;
         _busStopArrivalTime = DateTime.now();
         currentInstructionText.value =
-            "🚌 Bus à l'arrêt. Préparez-vous à descendre.";
+            'busAtStopAlight'.tr;
         homeController._safeSnackbar(
           "🚌 Arrivée",
-          "Le bus est à l'arrêt. Préparez-vous à descendre.",
+          'busAtStopAlight'.tr,
           backgroundColor: Colors.blue.shade700,
           duration: const Duration(seconds: 4),
         );
@@ -3233,51 +3310,52 @@ class NavigationController extends GetxController {
 
         if (isDelayed) {
           _showCriticalModal(
-            'Retard de bus détecté',
-            '⏳ Le bus semble bloqué ou en retard. Vérifiez le planning ou choisissez un autre itinéraire.',
+            'busDelayDetected'.tr,
+            'busSeemsBlocked'.tr,
           );
           _busStopArrivalTime = null; // Ne pas spammer l'utilisateur
         }
       }
       // --------------------------------------
 
-      // Détection d'écart du tracé (transit)
-      if (_transitMonitor != null &&
-          homeController.polylineCoordinates.isNotEmpty) {
-        bool isOnRoute = _transitMonitor!.checkPosition(
-          rawPos,
-          homeController.polylineCoordinates,
-          currentSpeedKmh,
-        );
-
-        if (!isOnRoute && _transitOffRouteSince != null) {
-          final offRouteDuration =
-              DateTime.now().difference(_transitOffRouteSince!);
-
-          if (offRouteDuration.inSeconds > 60) {
-            print(
-                "🚨 TRICHE TRANSIT : Hors du tracé depuis plus de 60s. ARRÊT IMMÉDIAT.");
-            _triggerCheatDetection("Vous avez quitté le trajet du bus.");
-            return;
-          }
-
-          if (offRouteDuration.inSeconds > 30 && !_transitOffRouteLongWarning) {
-            _transitOffRouteLongWarning = true;
-            homeController._safeSnackbar(
-              "⚠️ Hors itinéraire",
-              "Vous avez quitté le trajet du bus. Retournez-y vite !",
-              backgroundColor: Colors.orange.shade700,
-              duration: const Duration(seconds: 5),
-            );
-          }
-        }
-      }
-
       // Gestion du pop-up horaire du bus (retard / avance)
       if (distanceToStop <= 10.0 &&
           !_isScheduleDialogOpen &&
           !_hasReachedBusStop) {
         _checkBusStopArrivalLogic();
+      }
+    }
+
+    // Détection d'écart du tracé (transit) — reste actif même après la montée dans le bus
+    if (homeController.currentTravelMode.value == TravelMode.transit &&
+        _transitMonitor != null &&
+        homeController.polylineCoordinates.isNotEmpty) {
+      bool isOnRoute = _transitMonitor!.checkPosition(
+        rawPos,
+        homeController.polylineCoordinates,
+        currentSpeedKmh,
+      );
+
+      if (!isOnRoute && _transitOffRouteSince != null) {
+        final offRouteDuration =
+            DateTime.now().difference(_transitOffRouteSince!);
+
+        if (offRouteDuration.inSeconds > 60) {
+          print(
+              "🚨 TRICHE TRANSIT : Hors du tracé depuis plus de 60s. ARRÊT IMMÉDIAT.");
+          _triggerCheatDetection('leftBusRoute'.tr);
+          return;
+        }
+
+        if (offRouteDuration.inSeconds > 30 && !_transitOffRouteLongWarning) {
+          _transitOffRouteLongWarning = true;
+          homeController._safeSnackbar(
+            "⚠️ Hors itinéraire",
+            'leftBusRouteReturnQuick'.tr,
+            backgroundColor: Colors.orange.shade700,
+            duration: const Duration(seconds: 5),
+          );
+        }
       }
     }
 
@@ -3303,13 +3381,70 @@ class NavigationController extends GetxController {
   void navigateToDestination({bool validateWalkingLegs = false}) async {
     if (homeController.polylineCoordinates.isEmpty) return;
 
+    // --- 0. VÉRIFICATION PERMISSIONS & DIVULGATION GOOGLE PLAY (Android 11+/14+) ---
+    LocationPermission fgPerm = await Geolocator.checkPermission();
+    if (fgPerm == LocationPermission.denied) {
+      fgPerm = await Geolocator.requestPermission();
+    }
+    if (fgPerm == LocationPermission.denied ||
+        fgPerm == LocationPermission.deniedForever) {
+      homeController._safeSnackbar(
+        'permissionRequired'.tr,
+        'locationRequiredForTrip'.tr,
+        backgroundColor: Colors.orange,
+      );
+      return;
+    }
+
+    if (!kIsWeb && Platform.isAndroid) {
+      final notifStatus = await Permission.notification.status;
+      if (!notifStatus.isGranted) {
+        await Permission.notification.request();
+      }
+      final bgLocStatus = await Permission.locationAlways.status;
+      if (!bgLocStatus.isGranted) {
+        final prefs = await SharedPreferences.getInstance();
+        final bool disclosureShown =
+            prefs.getBool('bg_location_disclosure_shown') ?? false;
+        if (!disclosureShown && Get.context != null) {
+          final bool? accept = await Get.dialog<bool>(
+            AlertDialog(
+              title: const Text('Localisation en arrière-plan'),
+              content: const Text(
+                'WalkMoney collecte vos données de localisation même lorsque l\'application est fermée ou en arrière-plan afin de suivre vos trajets écologiques, calculer vos gains de Lames, prévenir la fraude et détecter votre arrivée ou retour à domicile.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Get.back(result: false),
+                  child: Text('later'.tr),
+                ),
+                ElevatedButton(
+                  onPressed: () => Get.back(result: true),
+                  child: Text('continue'.tr),
+                ),
+              ],
+            ),
+            barrierDismissible: false,
+          );
+          await prefs.setBool('bg_location_disclosure_shown', true);
+          if (accept == true) {
+            await Permission.locationAlways.request();
+          }
+        }
+      }
+    }
+
+    homeController.arrived.value = false;
+
     // --- 1. SAUVEGARDE DES DONNÉES POUR L'ARRIÈRE-PLAN ---
     double currentElevFactor = _getElevationSpeedFactor();
     bool isPremium = _activeUserProfile?.isVip ?? false;
     double deviationLimit = isPremium ? 6000.0 : 3000.0;
 
-    String bgModeStr =
-        homeController.currentTravelMode.value.toString().toLowerCase();
+    final TravelMode navMode = homeController.currentTravelMode.value;
+    String bgModeStr = navMode == TravelMode.transit
+        ? 'transit'
+        : (navMode == TravelMode.bicycling ? 'bicycling' : 'walking');
 
     // On sérialise la polyline pour que le background puisse vérifier la déviation
     List<Map<String, double>> serializedPolyline = homeController
@@ -3318,6 +3453,8 @@ class NavigationController extends GetxController {
         .toList();
 
     await SecureBgStorage.setBool('bg_is_navigating', true);
+    await SecureBgStorage.setInt(
+        'bg_nav_start_time', DateTime.now().millisecondsSinceEpoch);
     await SecureBgStorage.setString('bg_travel_mode', bgModeStr);
     await SecureBgStorage.setDouble('bg_elevation_factor', currentElevFactor);
     await SecureBgStorage.setDouble('bg_max_deviation', deviationLimit);
@@ -3329,9 +3466,9 @@ class NavigationController extends GetxController {
         'bg_destination_lng', homeController.destinationCoordinates.longitude);
     // ----------------------------------------------------
 
-    // Démarrer le service de fond s'il n'est pas déjà actif
+    // Démarrer le service de fond s'il n'est pas déjà actif, puis attendre que l'isolat écoute
     await FlutterBackgroundService().startService();
-    // Envoyer le signal pour activer le mode navigation
+    await Future.delayed(const Duration(milliseconds: 500));
     FlutterBackgroundService().invoke("start_navigation_tracking", {
       'travel_mode': bgModeStr,
     });
@@ -3378,7 +3515,7 @@ class NavigationController extends GetxController {
       _transitMonitor = TransitMonitor(
         onWarning: (msg) {
           // Première alerte dès la déviation détectée
-          homeController._safeSnackbar("⚠️ Déviation Transports", msg,
+          homeController._safeSnackbar('transitDeviation'.tr, msg,
               backgroundColor: Colors.orange.shade700);
           _transitOffRouteSince ??= DateTime.now();
           _transitOffRouteLongWarning = false;
@@ -3387,8 +3524,8 @@ class NavigationController extends GetxController {
           // Remise sur la route
           _transitOffRouteSince = null;
           _transitOffRouteLongWarning = false;
-          homeController._safeSnackbar("✅ Retour sur l'itinéraire",
-              "Vous êtes de nouveau sur le trajet du bus.",
+          homeController._safeSnackbar('returnToRoute'.tr,
+              'backOnBusRoute'.tr,
               backgroundColor: Colors.green.shade700);
         },
       );
@@ -3399,13 +3536,13 @@ class NavigationController extends GetxController {
     }
 
     // ─── LOG DU MODE DE TRANSPORT CHOISI ───
-    String modeStr = "à pied 🚶";
+    String modeStr = 'onFoot'.tr;
     MaterialColor modeColor = Colors.green;
     String currentModeString =
         homeController.currentTravelMode.value.toString().toLowerCase();
 
     if (currentModeString.contains('bicycl')) {
-      modeStr = "à vélo 🚲";
+      modeStr = 'byBike'.tr;
       modeColor = Colors.blue;
     } else if (currentModeString.contains('transit')) {
       modeStr = "en transports 🚌";
@@ -3413,7 +3550,7 @@ class NavigationController extends GetxController {
     }
 
     homeController._safeSnackbar(
-      "Navigation démarrée",
+      'navigationStarted'.tr,
       "Trajet $modeStr",
       backgroundColor: modeColor.shade700,
       colorText: Colors.white,
@@ -3444,12 +3581,27 @@ class NavigationController extends GetxController {
       );
     });
 
-    // ═══ AJOUT : Démarrer l'accéléromètre ═══
-    final bool isWalkMode =
-        homeController.currentTravelMode.value == TravelMode.walking ||
-            homeController.currentTravelMode.value == Constants.modeWalking;
-    homeController.kinematicFilter.accelDetector.setWalkingMode(isWalkMode);
-    homeController.kinematicFilter.accelDetector.start(isWalking: isWalkMode);
+    // 🔄 Réinitialiser le filtre pour le nouveau trajet (vitesse 0, arrêt complet)
+    homeController.kinematicFilter.reset();
+
+    // ═══ Démarrer l'accéléromètre ═══
+    final currentNavMode = homeController.currentTravelMode.value;
+    final bool isWalkMode = currentNavMode == TravelMode.walking ||
+        currentNavMode == Constants.modeWalking;
+    final bool isBikeMode = currentNavMode == TravelMode.bicycling ||
+        currentNavMode == Constants.modeCycling;
+    final bool isTransitMode = currentNavMode == TravelMode.transit ||
+        currentNavMode == Constants.modeTransit;
+    homeController.kinematicFilter.accelDetector.setMode(
+      isWalking: isWalkMode,
+      isCycling: isBikeMode,
+      isTransit: isTransitMode,
+    );
+    homeController.kinematicFilter.accelDetector.start(
+      isWalking: isWalkMode,
+      isCycling: isBikeMode,
+      isTransit: isTransitMode,
+    );
 
     // 🚀 Lancer l'animation prédictive
     homeController.startFluidNavigation();
@@ -3578,7 +3730,7 @@ class NavigationController extends GetxController {
     return false;
   }
 
-  void _triggerDeviationFailure() {
+  void _triggerMockLocationFailure() {
     // On ferme les éventuelles popups existantes
     _closeGetDialog();
 
@@ -3586,7 +3738,7 @@ class NavigationController extends GetxController {
     if (_activeTripId != null) {
       _endTripLog(
         status: 'cancelled',
-        cheatReason: 'second_deviation_exceeded',
+        cheatReason: 'fake_gps_mock_location',
         finalDistanceMeters: homeController.activeRouteRawDistanceMeters.value,
       );
     }
@@ -3596,21 +3748,20 @@ class NavigationController extends GetxController {
     Get.dialog(
       AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(children: [
-          Icon(Icons.cancel_outlined, color: Colors.red, size: 28),
-          SizedBox(width: 10),
-          Text("Trajet annulé", style: TextStyle(color: Colors.red)),
+        title: Row(children: [
+          const Icon(Icons.gps_off_rounded, color: Colors.red, size: 28),
+          const SizedBox(width: 10),
+          Text('mockLocation'.tr, style: const TextStyle(color: Colors.red)),
         ]),
-        content: const Text(
-          "Vous avez quitté l'itinéraire de secours de plus de 50 mètres.\n\n"
-          "Pour des raisons d'équité vis-à-vis des autres utilisateurs, votre trajet a été définitivement annulé.",
-          style: TextStyle(fontSize: 14),
+        content: Text(
+          'mockLocationDetectedMsg'.tr,
+          style: const TextStyle(fontSize: 14),
         ),
         actions: [
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
             onPressed: () => _closeGetDialog(),
-            child: const Text("Compris", style: TextStyle(color: Colors.white)),
+            child: Text('understood'.tr, style: const TextStyle(color: Colors.white)),
           ),
         ],
       ),
@@ -3632,27 +3783,52 @@ class NavigationController extends GetxController {
   bool _isCarSpeedConfirmed() => _highSpeedSamples.length >= 5;
 
   bool _handleSpeedViolation(double speed, dynamic currentMode) {
-    if (currentMode == TravelMode.transit) return false;
+    final mode = normalizeTravelMode(currentMode);
+    if (mode == TravelMode.transit) return false;
+
+    // ── CAS : Mode Marche, vitesse robotique (variance < 0.2 avec 7–12 km/h) ─
+    if (mode == TravelMode.walking && speed <= 12.0) {
+      homeController._safeSnackbar(
+        '⚠️ Allure suspecte',
+        'steadyCadence'.tr,
+        backgroundColor: Colors.orange.shade700,
+      );
+      return false;
+    }
 
     // ── CAS : Mode Marche, vitesse vélo (12–60 km/h) → proposer switch vélo ─
-    if (currentMode == TravelMode.walking && speed > 12 && speed <= 60) {
+    if (mode == TravelMode.walking && speed > 12 && speed <= 60) {
       _showModeChangePopup(
-        title: "Vitesse élevée détectée 🚲",
+        title: 'highSpeedDetected'.tr,
         content:
-            "Vous roulez à ${speed.toStringAsFixed(0)} km/h. Basculer en mode VÉLO ?",
+            "${'youAreTravelingAt'.tr} ${speed.toStringAsFixed(0)} km/h. ${'switchToBikeMode'.tr}",
         newMode: TravelMode.bicycling,
         newIcon: Icons.directions_bike,
       );
       return false;
     }
 
+    // ── CAS : Mode Vélo, dépassement modéré (45–70 km/h) → avertissement ou triche si >60 ─
+    if (mode == TravelMode.bicycling && speed <= 70) {
+      if (speed > 60) {
+        _triggerCarDetected();
+        return true;
+      }
+      homeController._safeSnackbar(
+        '⚠️ Vitesse élevée',
+        "Vitesse élevée détectée (${speed.toStringAsFixed(0)} km/h). Ralentissez.",
+        backgroundColor: Colors.orange.shade700,
+      );
+      return false;
+    }
+
     // ── CAS : Mode Vélo, vitesse voiture (>70 km/h maintenu) → triche ────────
-    if (currentMode == TravelMode.bicycling && speed > 70) {
+    if (mode == TravelMode.bicycling && speed > 70) {
       _triggerCarDetected();
       return true;
     }
 
-    // ── CAS : Vitesse absolument impossible pour vélo (>80 km/h) ─────────────
+    // ── CAS : Vitesse absolument impossible (>80 km/h) ─────────────
     if (speed > 80) {
       _triggerCarDetected();
       return true;
@@ -3670,8 +3846,8 @@ class NavigationController extends GetxController {
     _endTripLog(
         status: 'cheat_detected', cheatReason: 'vehicle_speed_violation');
     _showNotification(
-      '⚠️ Triche détectée',
-      'Vitesse de véhicule motorisé détectée. Trajet annulé.',
+      '⚠️ ' + 'cheatDetectedTitle'.tr,
+      'motorVehicleSpeedDetectedNotification'.tr,
       id: 2,
     );
     // ──────────────────────────────────────────────────────────────────────
@@ -3681,21 +3857,20 @@ class NavigationController extends GetxController {
     Get.dialog(
       AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(children: [
-          Icon(Icons.directions_car, color: Colors.red, size: 28),
-          SizedBox(width: 10),
-          Text("Trajet annulé", style: TextStyle(color: Colors.red)),
+        title: Row(children: [
+          const Icon(Icons.directions_car, color: Colors.red, size: 28),
+          const SizedBox(width: 10),
+          Text('tripCancelled'.tr, style: const TextStyle(color: Colors.red)),
         ]),
-        content: const Text(
-          "Une vitesse compatible avec un véhicule motorisé a été détectée.\n\n"
-          "Le trajet a été annulé. Seuls la marche et le vélo sont autorisés pour gagner des Lames.",
-          style: TextStyle(fontSize: 14),
+        content: Text(
+          'motorVehicleSpeedDetectedContent'.tr,
+          style: const TextStyle(fontSize: 14),
         ),
         actions: [
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
             onPressed: () => _closeGetDialog(),
-            child: const Text("Compris", style: TextStyle(color: Colors.white)),
+            child: Text('understood'.tr, style: const TextStyle(color: Colors.white)),
           ),
         ],
       ),
@@ -3716,116 +3891,157 @@ class NavigationController extends GetxController {
     double deviationKm = (deviationMeters / 1000.0);
 
     Get.dialog(
-      AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Row(children: [
-          const Icon(Icons.warning_amber_rounded,
-              color: Colors.orange, size: 28),
-          const SizedBox(width: 10),
-          Expanded(
-              child: Text(
-            "Déviation détectée",
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          )),
-        ]),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Colors.orange.withOpacity(0.1),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: Colors.orange),
-              ),
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text("Déviation : ${deviationKm.toStringAsFixed(2)} km",
-                        style: const TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 16)),
-                    Text(
-                        "Limite autorisée : ${(limitMeters / 1000).toStringAsFixed(0)} km${isPremium ? ' (Premium)' : ''}",
-                        style:
-                            const TextStyle(fontSize: 13, color: Colors.grey)),
-                  ]),
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              "Vous vous êtes trop éloigné de l'itinéraire prévu.\n"
-              "Que souhaitez-vous faire ?",
-              style: TextStyle(fontSize: 14),
-            ),
-            if (!isPremium) ...[
-              const SizedBox(height: 8),
+      Builder(
+        builder: (dialogCtx) => AlertDialog(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: Row(children: [
+            const Icon(Icons.warning_amber_rounded,
+                color: Colors.orange, size: 28),
+            const SizedBox(width: 10),
+            Expanded(
+                child: Text(
+              'deviationDetected'.tr,
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            )),
+          ]),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
               Container(
-                padding: const EdgeInsets.all(8),
+                padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: Colors.amber.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.amber),
+                  color: Colors.orange.withOpacity(0.1),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.orange),
                 ),
-                child: const Row(children: [
-                  Icon(Icons.star, color: Colors.amber, size: 16),
-                  SizedBox(width: 6),
-                  Expanded(
-                      child: Text(
-                    "Premium : tolérance de 6 km",
-                    style: TextStyle(fontSize: 12, color: Colors.amber),
-                  )),
-                ]),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                          "${'deviation'.tr} : ${deviationKm.toStringAsFixed(2)} km",
+                          style: const TextStyle(
+                              fontWeight: FontWeight.bold, fontSize: 16)),
+                      Text(
+                          "${'allowedLimit'.tr} : ${(limitMeters / 1000).toStringAsFixed(0)} km${isPremium ? ' (Premium)' : ''}",
+                          style:
+                              const TextStyle(fontSize: 13, color: Colors.grey)),
+                    ]),
               ),
+              const SizedBox(height: 12),
+              Text(
+                'deviationQuestion'.tr,
+                style: const TextStyle(fontSize: 14),
+              ),
+              if (!isPremium) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.amber.withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.amber),
+                  ),
+                  child: Row(children: [
+                    const Icon(Icons.star, color: Colors.amber, size: 16),
+                    const SizedBox(width: 6),
+                    Expanded(
+                        child: Text(
+                      'premiumToleranceBenefit'.tr,
+                      style: const TextStyle(fontSize: 12, color: Colors.amber),
+                    )),
+                  ]),
+                ),
+              ],
             ],
+          ),
+          actions: [
+            // ANNULER LE TRAJET
+            TextButton.icon(
+              icon: const Icon(Icons.stop_circle_outlined, color: Colors.red),
+              label: Text('cancelTrip'.tr,
+                  style: const TextStyle(color: Colors.red)),
+              onPressed: () {
+                _isDeviationDialogOpen = false;
+                _lastDeviationDialogDismissedTime = DateTime.now();
+                if (Navigator.of(dialogCtx).canPop()) {
+                  Navigator.of(dialogCtx).pop();
+                } else {
+                  _closeGetDialog();
+                }
+                stopNavigation();
+                Future.delayed(const Duration(milliseconds: 150), () {
+                  Get.snackbar('tripCancelled'.tr, 'tripCancelledDesc'.tr,
+                      backgroundColor: Colors.red, colorText: Colors.white);
+                });
+              },
+            ),
+            // RECALCULER L'ITINÉRAIRE DYNAMIQUEMENT
+            ElevatedButton.icon(
+              icon: const Icon(Icons.alt_route_rounded),
+              label: Text('recalculateRoute'.tr),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.green,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                _isDeviationDialogOpen = false;
+                _lastDeviationDialogDismissedTime = DateTime.now();
+                if (Navigator.of(dialogCtx).canPop()) {
+                  Navigator.of(dialogCtx).pop();
+                } else {
+                  _closeGetDialog();
+                }
+
+                // Réinitialise immédiatement les compteurs de déviation pour éviter de réouvrir le popup
+                _cumulatedDeviationMeters = 0.0;
+                _lastOnRoutePosition = currentPos;
+                _lastOnRouteTime = DateTime.now();
+                _lastAutoRecalculateTime = DateTime.now();
+
+                Get.snackbar(
+                  'recalculateRoute'.tr,
+                  'searchingRoutes'.tr,
+                  backgroundColor: Colors.blue.shade700,
+                  colorText: Colors.white,
+                  duration: const Duration(seconds: 2),
+                  icon: const Icon(Icons.sync, color: Colors.white),
+                );
+
+                try {
+                  _isRecalculatingRoute = true;
+                  final bool success =
+                      await _recalculateToLastOnRoutePoint(currentPos);
+                  _isRecalculatingRoute = false;
+
+                  if (success) {
+                    Get.snackbar(
+                      'routeRecalculated'.tr,
+                      'routeAdjusted'.tr,
+                      backgroundColor: Colors.green,
+                      colorText: Colors.white,
+                      duration: const Duration(seconds: 4),
+                      icon: const Icon(Icons.navigation, color: Colors.white),
+                    );
+                  } else {
+                    Get.snackbar(
+                      'recalculateRoute'.tr,
+                      'cannotRestoreRoute'.tr,
+                      backgroundColor: Colors.orange.shade800,
+                      colorText: Colors.white,
+                      duration: const Duration(seconds: 4),
+                      icon: const Icon(Icons.warning, color: Colors.white),
+                    );
+                  }
+                } catch (e) {
+                  _isRecalculatingRoute = false;
+                  debugPrint("❌ Erreur recalcul d'itinéraire: $e");
+                }
+              },
+            ),
           ],
         ),
-        actions: [
-          // ANNULER LE TRAJET
-          TextButton.icon(
-            icon: const Icon(Icons.stop_circle_outlined, color: Colors.red),
-            label: const Text("Annuler le trajet",
-                style: TextStyle(color: Colors.red)),
-            onPressed: () {
-              _isDeviationDialogOpen = false;
-              _closeGetDialog();
-              stopNavigation();
-              Future.delayed(const Duration(milliseconds: 150), () {
-                Get.snackbar("Trajet annulé", "Votre trajet a été annulé.",
-                    backgroundColor: Colors.red, colorText: Colors.white);
-              });
-            },
-          ),
-          // DEMI-TOUR → recalculer vers le dernier point sur l'itinéraire
-          ElevatedButton.icon(
-            icon: const Icon(Icons.u_turn_left),
-            label: const Text("Faire demi-tour"),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.green,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: () {
-              _closeGetDialog();
-
-              // NOUVEAU : On grille la chance unique
-              _hasUsedManualRecalculate = true;
-
-              _recalculateToLastOnRoutePoint(currentPos).then((_) {
-                _isDeviationDialogOpen = false;
-                // Petit bonus UX : prévenir l'utilisateur de la sanction
-                Get.snackbar(
-                  "Dernière chance ⚠️",
-                  "Restez sur ce tracé. Toute sortie de plus de 50m annulera le trajet.",
-                  backgroundColor: Colors.orange,
-                  colorText: Colors.white,
-                  duration: const Duration(seconds: 5),
-                );
-              }).catchError((e) {
-                debugPrint("❌ Erreur recalcul (demi-tour): $e");
-                _isDeviationDialogOpen = false;
-              });
-            },
-          ),
-        ],
       ),
       barrierDismissible: false,
     );
@@ -3847,9 +4063,9 @@ class NavigationController extends GetxController {
 
     Get.dialog(
       AlertDialog(
-        title: const Text('Défi terminé'),
-        content: const Text(
-            '🎉 Félicitations ! Vous avez validé votre défi de zone. Bravo !'),
+        title: Text('challengeCompleted'.tr),
+        content: Text(
+            'congratulationsZoneChallenge'.tr),
         actions: [
           TextButton(
             onPressed: () => Get.back(),
@@ -3879,43 +4095,106 @@ class NavigationController extends GetxController {
     );
   }
 
-  /// Recalcule l'itinéraire depuis la position actuelle vers la destination finale
-  /// Recalcule l'itinéraire depuis la position actuelle vers la destination finale
-  Future<void> _recalculateToLastOnRoutePoint(LatLng currentPos) async {
-    final destination = homeController.destinationCoordinates;
+  Future<bool> _recalculateToLastOnRoutePoint(LatLng currentPos) async {
+    // En mode transport en commun, ne pas appeler drawRoute (qui réouvre le sélecteur transit)
+    if (homeController.currentTravelMode.value == TravelMode.transit) {
+      return false;
+    }
+    // 1. Résolution de la destination avec fallbacks sécurisés
+    LatLng? destination;
+    if (homeController.destinationCoordinates.latitude != 0.0 &&
+        homeController.destinationCoordinates.longitude != 0.0) {
+      destination = homeController.destinationCoordinates;
+    } else if (homeController.polylineCoordinates.isNotEmpty) {
+      destination = homeController.polylineCoordinates.last;
+    } else if (activeChallenge != null) {
+      try {
+        final store = activeChallenge.associatedPartnerStore;
+        if (store != null && store.location != null) {
+          destination = LatLng(store.location.latitude, store.location.longitude);
+        }
+      } catch (_) {}
+    }
+
+    if (destination == null ||
+        (destination.latitude == 0.0 && destination.longitude == 0.0)) {
+      debugPrint("❌ Impossible de recalculer : aucune destination valide");
+      return false;
+    }
+
     _currentStepIndex = 0;
     _lastAutoRecalculateTime = DateTime.now();
-    homeController.polylineCoordinates.clear();
-    directions.clear();
 
-    // CORRECTION : On demande instantanément la dernière direction (heading) au GPS
-    double bearing = 0.0;
-    try {
-      Position? lastPos = await Geolocator.getLastKnownPosition();
-      bearing = lastPos?.heading ?? 0.0;
-    } catch (_) {}
+    // 2. Déterminer la position du point jaune (valeur GPS réelle brute)
+    // Le point jaune affiché sur la carte correspond exactement à kf.rawGpsPos / lastRealPos
+    final LatLng yellowPoint = homeController.kinematicFilter.rawGpsPos ??
+        (homeController.kinematicFilter.lastRealPos != null
+            ? LatLng(homeController.kinematicFilter.lastRealPos!.latitude,
+                homeController.kinematicFilter.lastRealPos!.longitude)
+            : currentPos);
 
-    // Appeler drawRoute et attendre sa complétude
-    await homeController.drawRoute(
+    // 3. Le recalcul d'itinéraire part STRICTEMENT du point jaune réel
+    final LatLng startOrigin = yellowPoint;
+
+    // Déterminer le cap réel si et seulement si déplacement significatif avéré (vitesse > 2.0 m/s)
+    double? currentBearing;
+    final realPos = homeController.kinematicFilter.lastRealPos;
+    if (realPos != null &&
+        !realPos.heading.isNaN &&
+        realPos.heading >= 0 &&
+        homeController.kinematicFilter.speedMps > 2.0 &&
+        homeController.currentTravelMode.value != TravelMode.walking) {
+      currentBearing = realPos.heading;
+    }
+
+    // 4. Calculer le nouvel itinéraire depuis le point jaune SANS effacer la polyline actuelle au préalable
+    final bool success = await homeController.drawRoute(
       destination,
-      origin: currentPos,
-      currentBearing: bearing, // <-- ON PASSE LA DIRECTION ICI
+      origin: startOrigin,
+      currentBearing: currentBearing,
+      clearOldRoute: false,
     );
 
-    // CORRECTION: Réinitialiser les variables APRÈS que drawRoute ait terminé
-    // Réinitialiser à null - sera défini au premier point GPS du nouveau trajet
-    _cumulatedDeviationMeters = 0.0;
-    _lastOnRoutePosition = null;
-    _lastOnRouteTime = DateTime.now();
+    if (success && homeController.polylineCoordinates.isNotEmpty) {
+      // 5. Mettre à jour immédiatement les index du filtre cinématique depuis le point jaune
+      homeController.kinematicFilter.onRouteRecalculated(
+        homeController.polylineCoordinates,
+        yellowPoint,
+      );
 
-    Get.snackbar(
-      "Itinéraire recalculé",
-      "Nouvelle trajectoire trouvée.",
-      backgroundColor: Colors.green,
-      colorText: Colors.white,
-      duration: const Duration(seconds: 3),
-      icon: const Icon(Icons.u_turn_left, color: Colors.white),
-    );
+      final LatLng snappedOnNew =
+          homeController.kinematicFilter.simulatedPos ?? yellowPoint;
+
+      homeController._currentAnimatedPos = snappedOnNew;
+      homeController._arrowTrail.clear();
+
+      if (homeController.polylineCoordinates.length >= 2) {
+        final p1 = homeController.polylineCoordinates[0];
+        final p2 = homeController.polylineCoordinates[1];
+        double newBearing = Geolocator.bearingBetween(
+          p1.latitude,
+          p1.longitude,
+          p2.latitude,
+          p2.longitude,
+        );
+        if (newBearing < 0) newBearing += 360;
+        homeController._smoothedCameraBearing = newBearing;
+        homeController._lastBearing = newBearing;
+        homeController._updateDriverMarker(snappedOnNew, newBearing);
+      }
+
+      _cumulatedDeviationMeters = 0.0;
+      _lastOnRoutePosition = snappedOnNew;
+      _lastOnRouteTime = DateTime.now();
+
+      // Forcer la mise à jour des marqueurs diagnostiques
+      homeController._updateDiagnosticMarkers();
+
+      debugPrint(
+          "✅ Recalcul d'itinéraire réussi sur le point jaune : ${yellowPoint.latitude}, ${yellowPoint.longitude}");
+      return true;
+    }
+    return false;
   }
 
   // Calcul mathématique de la variance
@@ -3951,9 +4230,9 @@ class NavigationController extends GetxController {
             onPressed: () {
               _isSwitchingModeDialogTrace = false;
               _closeGetDialog();
-              _triggerCheatDetection("Mode inadapté à la vitesse.");
+              _triggerCheatDetection('speedModeMismatch'.tr);
             },
-            child: const Text("Non, arrêter"),
+            child: Text('noStopAction'.tr),
           ),
           ElevatedButton.icon(
             icon: Icon(newIcon, size: 16),
@@ -3966,13 +4245,13 @@ class NavigationController extends GetxController {
               _isSwitchingModeDialogTrace = false;
               _closeGetDialog();
               Future.delayed(const Duration(milliseconds: 150), () {
-                Get.snackbar("Mode changé", "Calculs ajustés pour ce mode.",
+                Get.snackbar('modeChanged'.tr, 'modeChangedDesc'.tr,
                     backgroundColor: Colors.green,
                     colorText: Colors.white,
                     duration: const Duration(seconds: 3));
               });
             },
-            label: const Text("Oui, changer"),
+            label: Text('yesChangeAction'.tr),
           ),
         ],
       ),
@@ -4035,10 +4314,12 @@ class NavigationController extends GetxController {
                   as String;
 
           Get.snackbar(
-            oldMode == 'TRANSIT' ? "🔄 Correspondance" : "🚌 Embarquement",
+            oldMode == 'TRANSIT'
+                ? "🔄 ${'transitConnectionTitle'.tr}"
+                : "🚌 ${'transitBoardingTitle'.tr}",
             depStop.isNotEmpty
-                ? "Prenez la ligne $line à $depStop."
-                : "Prenez la ligne $line.",
+                ? 'takeLineAtStop'.trParams({'line': line, 'stop': depStop})
+                : 'takeLine'.trParams({'line': line}),
             backgroundColor: oldMode == 'TRANSIT'
                 ? Colors.orange.shade700
                 : Colors.blue.shade700,
@@ -4069,10 +4350,10 @@ class NavigationController extends GetxController {
               (oldStep['transit_details']?['arrival_stop']?['name'] ?? '')
                   as String;
           Get.snackbar(
-            "🚶 Descente",
+            "🚶 ${'transitAlightTitle'.tr}",
             arrStop.isNotEmpty
-                ? "Descendez à $arrStop. Continuez à pied."
-                : "Vous êtes arrivé(e) à votre arrêt. Continuez à pied.",
+                ? 'alightAtStopContinueWalking'.trParams({'stop': arrStop})
+                : 'arrivedAtStopContinueWalkingGeneric'.tr,
             backgroundColor: Colors.green.shade700,
             colorText: Colors.white,
             duration: const Duration(seconds: 4),
@@ -4120,27 +4401,27 @@ class NavigationController extends GetxController {
 
             if (diffMin < -5) {
               instruction =
-                  "⏳ À l'arrêt $depStop - Bus en avance (prévu à $timeStr)";
+                  "⏳ ${'atStopBusExpected'.tr} $timeStr (${'earlyArrival'.tr})";
             } else if (diffMin >= -5 && diffMin <= 5) {
               instruction =
-                  "🚏 À l'arrêt $depStop - Bus à l'heure (prévu à $timeStr)";
+                  "🚏 ${'atStopBusExpected'.tr} $timeStr (${'busArrivingSoon'.tr})";
             } else if (diffMin > 5 && diffMin <= 15) {
               instruction =
-                  "⏱️ À l'arrêt $depStop - Bus légèrement en retard (prévu à $timeStr)";
+                  "⏱️ ${'atStopBusExpected'.tr} $timeStr (${'moderateDelay'.tr})";
             } else {
               instruction =
-                  "🚨 À l'arrêt $depStop - Bus très en retard! (prévu à $timeStr)";
+                  "🚨 ${'atStopBusExpected'.tr} $timeStr (${'majorDelay'.tr})";
             }
           } else {
-            instruction = "🚏 À l'arrêt $depStop (Ligne $line) - En attente";
+            instruction = "🚏 ${'waitingBusAtStop'.tr} ($depStop - $line)";
           }
         } else if (distToEnd < 100.0) {
           instruction =
-              "🛑 Arrivée imminente à $arrStop (Ligne $line). Préparez-vous à descendre !";
+              "🛑 ${'arrivedAtStopContinueWalking'.tr} ($arrStop - $line)";
         } else {
           final String stopsInfo =
-              numStops != null ? " · $numStops arrêt(s)" : "";
-          instruction = "🚌 Ligne $line → $arrStop (Dir. $headsign$stopsInfo)";
+              numStops != null ? " · $numStops ${"stopsCount".tr}" : "";
+          instruction = "🚌 ${'lineWord'.tr} $line → $arrStop (${'directionPrefix'.tr} $headsign$stopsInfo)";
         }
       } else {
         // WALKING, DRIVING, BICYCLING (Google)
@@ -4162,7 +4443,7 @@ class NavigationController extends GetxController {
                     as String;
             if (nextStop.isNotEmpty) {
               instruction =
-                  "🚶 Rejoignez l'arrêt $nextStop (Ligne $nextLine) · ${distToEnd.round()} m";
+                  "🚶 ${'headingToBusStop'.tr} $nextStop ($nextLine) · ${distToEnd.round()} m";
             } else if (instruction.isNotEmpty && distToEnd > 15) {
               instruction += " (${distToEnd.round()} m)";
             }
@@ -4234,14 +4515,14 @@ class NavigationController extends GetxController {
 
         // Ajout du nom de la rue s'il existe et n'est pas vide
         if (step['name'] != null && step['name'].toString().trim().isNotEmpty) {
-          instruction += " sur ${step['name'].toString()}";
+          instruction += " ${"onRoad".tr} ${step['name'].toString()}";
         }
       } else if (step['name'] != null) {
-        instruction = "Continuer sur ${step['name'].toString()}";
+        instruction = "${'continueOn'.tr} ${step['name'].toString()}";
       }
 
       currentInstructionText.value =
-          instruction.isNotEmpty ? instruction : "Navigation en cours...";
+          instruction.isNotEmpty ? instruction : 'navigatingProgress'.tr;
     }
   }
 
@@ -4251,57 +4532,57 @@ class NavigationController extends GetxController {
       case 'turn':
         switch (modifier) {
           case 'left':
-            return 'Tourner à gauche';
+            return 'turnLeft'.tr;
           case 'right':
-            return 'Tourner à droite';
+            return 'turnRight'.tr;
           case 'slight left':
-            return 'Légèrement à gauche';
+            return 'slightLeft'.tr;
           case 'slight right':
-            return 'Légèrement à droite';
+            return 'slightRight'.tr;
           case 'sharp left':
-            return 'Virage serré à gauche';
+            return 'sharpLeft'.tr;
           case 'sharp right':
-            return 'Virage serré à droite';
+            return 'sharpRight'.tr;
           case 'uturn':
-            return 'Faire demi-tour';
+            return 'makeUturn'.tr;
           default:
-            return 'Tourner';
+            return 'turnManeuver'.tr;
         }
       case 'depart':
         return modifier.isNotEmpty
-            ? 'Partir vers ${modifier == "left" ? "la gauche" : modifier == "right" ? "la droite" : modifier}'
-            : 'Départ';
+            ? modifier
+            : 'departure'.tr;
       case 'arrive':
-        return 'Vous êtes arrivé(e)';
+        return 'youHaveArrived'.tr;
       case 'merge':
-        return 'Continuer tout droit';
+        return 'continueStraight'.tr;
       case 'on ramp':
-        return 'Prendre la bretelle';
+        return 'takeRamp'.tr;
       case 'off ramp':
-        return 'Sortir';
+        return 'exitManeuver'.tr;
       case 'fork':
         return modifier.contains('left')
-            ? 'Rester à gauche'
-            : 'Rester à droite';
+            ? 'stayLeft'.tr
+            : 'stayRight'.tr;
       case 'end of road':
         return modifier.contains('left')
-            ? 'Tourner à gauche en fin de route'
-            : 'Tourner à droite en fin de route';
+            ? 'turnLeftEndOfRoad'.tr
+            : 'turnRightEndOfRoad'.tr;
       case 'roundabout':
-        return 'Prendre le rond-point';
+        return 'takeRoundabout'.tr;
       case 'rotary':
-        return 'Prendre le rond-point';
+        return 'takeRoundabout'.tr;
       case 'continue':
-        return 'Continuer tout droit';
+        return 'continueStraight'.tr;
       default:
-        return type.isNotEmpty ? type : 'Continuer';
+        return type.isNotEmpty ? type : 'continueWord'.tr;
     }
   }
 
   void _checkBusStopArrivalLogic() {
     _hasReachedBusStop = true;
     if (_targetBusStopSchedule == null) {
-      Get.snackbar("À l'arrêt 🚏", "En attente du bus...",
+      Get.snackbar('atStop'.tr, 'waitingForBus'.tr,
           backgroundColor: Colors.blue, colorText: Colors.white);
       return;
     }
@@ -4316,55 +4597,55 @@ class NavigationController extends GetxController {
     if (diffMinutes < -5) {
       // En avance
       Get.snackbar(
-        "En avance ! ⏳",
-        "Votre bus est prévu dans ${diffMinutes.abs()} min. Détendez-vous !",
+        'earlyArrival'.tr,
+        "${"busScheduledIn".tr} ${diffMinutes.abs()} min. ${"relax".tr}",
         backgroundColor: Colors.blue.shade600,
         colorText: Colors.white,
         duration: const Duration(seconds: 4),
       );
       currentInstructionText.value =
-          "Attente du bus prévu à ${DateFormat('HH:mm').format(_targetBusStopSchedule!)}";
+          "${"waitingForBusScheduledAt".tr} ${DateFormat('HH:mm').format(_targetBusStopSchedule!)}";
     } else if (diffMinutes <= 5) {
       // À l'heure ou très léger retard (<= 5 min)
       Get.snackbar(
-        "À l'arrêt 🚏",
-        "Le bus ne devrait pas tarder.",
+        'atStop'.tr,
+        'busArrivingSoon'.tr,
         backgroundColor: Colors.green.shade600,
         colorText: Colors.white,
         duration: const Duration(seconds: 4),
       );
       currentInstructionText.value =
-          "Attente du bus prévu à ${DateFormat('HH:mm').format(_targetBusStopSchedule!)}";
+          "${"waitingForBusScheduledAt".tr} ${DateFormat('HH:mm').format(_targetBusStopSchedule!)}";
     } else if (diffMinutes <= 15) {
       // Retard modéré
       Get.snackbar(
-        "Retard modéré",
-        "Le bus est retardé d'environ $diffMinutes min.${isVip ? " (Validé avec tolérance VIP)" : ""}",
+        'moderateDelay'.tr,
+        "${"busDelayedByApprox".tr} $diffMinutes min.${isVip ? " (VIP)" : ""}",
         backgroundColor: Colors.orange.shade600,
         colorText: Colors.white,
         duration: const Duration(seconds: 4),
       );
-      currentInstructionText.value = "Bus retardé d'environ $diffMinutes min.";
+      currentInstructionText.value = "${'busDelayedByApprox'.tr} $diffMinutes min.";
     } else if (diffMinutes <= 30) {
       // Retard important
       Get.snackbar(
-        "Retard important",
-        "Le bus a ${diffMinutes} min de retard.${isVip ? " (Validé avec tolérance VIP)" : ""}",
+        'majorDelay'.tr,
+        "${"busDelayedBy".tr} ${diffMinutes} min.${isVip ? " (VIP)" : ""}",
         backgroundColor: Colors.orange.shade700,
         colorText: Colors.white,
         duration: const Duration(seconds: 5),
       );
-      currentInstructionText.value = "Bus en retard (~$diffMinutes min).";
+      currentInstructionText.value = "${'busLateExpected'.tr} (~$diffMinutes min).";
     } else if (diffMinutes <= 45) {
       // Très important
       Get.snackbar(
-        "Gros retard",
-        "Le bus a plus de ${diffMinutes} min de retard. Il peut être plus rentable d'en prendre un autre.",
+        'heavyDelay'.tr,
+        'heavyDelaySuggestion'.tr,
         backgroundColor: Colors.red.shade600,
         colorText: Colors.white,
         duration: const Duration(seconds: 6),
       );
-      currentInstructionText.value = "Gros retard du bus (~$diffMinutes min).";
+      currentInstructionText.value = "${'busMajorDelay'.tr} (~$diffMinutes min).";
     } else {
       // Retard extrême ou absence de service
       _showNewSchedulePopup();
@@ -4391,25 +4672,25 @@ class NavigationController extends GetxController {
 
     Get.dialog(
       AlertDialog(
-        title: Row(children: const [
-          Icon(Icons.warning_amber_rounded, color: Colors.orange),
-          SizedBox(width: 10),
-          Text("Horaire Manqué")
+        title: Row(children: [
+          const Icon(Icons.warning_amber_rounded, color: Colors.orange),
+          const SizedBox(width: 10),
+          Text('missedSchedule'.tr)
         ]),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text("Vous êtes hors de la tolérance de 10 min."),
+            Text('outOfTolerance10Min'.tr),
             const SizedBox(height: 15),
-            const Text("Prochains passages estimés :",
-                style: TextStyle(fontWeight: FontWeight.bold)),
+            Text('nextDeparturesEstimated'.tr,
+                style: const TextStyle(fontWeight: FontWeight.bold)),
             const SizedBox(height: 5),
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.directions_bus, color: Colors.blue),
               title: Text(DateFormat('HH:mm').format(next1)),
-              subtitle: const Text("Ligne actuelle"),
+              subtitle: Text('currentLine'.tr),
               trailing: const Icon(Icons.arrow_forward_ios, size: 14),
               onTap: () => _updateScheduleAndResume(next1),
             ),
@@ -4417,7 +4698,7 @@ class NavigationController extends GetxController {
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.directions_bus, color: Colors.grey),
               title: Text(DateFormat('HH:mm').format(next2)),
-              subtitle: const Text("Alternative"),
+              subtitle: Text('alternativeLine'.tr),
               trailing: const Icon(Icons.arrow_forward_ios, size: 14),
               onTap: () => _updateScheduleAndResume(next2),
             ),
@@ -4427,7 +4708,7 @@ class NavigationController extends GetxController {
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: Colors.green),
             onPressed: () => _updateScheduleAndResume(next1),
-            child: const Text("OK, j'attends ici"),
+            child: Text('okWaitHere'.tr),
           ),
           TextButton(
             onPressed: () {
@@ -4435,7 +4716,7 @@ class NavigationController extends GetxController {
               _closeGetDialog();
               stopNavigation();
             },
-            child: const Text("Arrêter GPS"),
+            child: Text('stopGps'.tr),
           ),
           TextButton(
             onPressed: () {
@@ -4444,7 +4725,7 @@ class NavigationController extends GetxController {
               stopNavigation();
               homeController.clearDestination();
             },
-            child: const Text("Changer dest."),
+            child: Text('changeDest'.tr),
           ),
         ],
       ),
@@ -4462,12 +4743,12 @@ class NavigationController extends GetxController {
 
     // On met à jour les logs de navigation directement
     currentInstructionText.value =
-        "Attente du bus jusqu'à ${DateFormat('HH:mm').format(newTime)}";
+        "${"waitingForBusUntil".tr} ${DateFormat('HH:mm').format(newTime)}";
 
     Future.delayed(const Duration(milliseconds: 150), () {
       Get.snackbar(
-        "Nouvel horaire",
-        "Attente jusqu'à ${DateFormat('HH:mm').format(newTime)}",
+        'newSchedule'.tr,
+        "${"waitingUntil".tr} ${DateFormat('HH:mm').format(newTime)}",
         backgroundColor: Colors.blueAccent,
         colorText: Colors.white,
         duration: const Duration(seconds: 3),
@@ -4478,7 +4759,7 @@ class NavigationController extends GetxController {
   void _triggerCheatDetection(String reason) {
     stopNavigation();
     speedController.cheatStatus.value = CheatModeStatus.exceededSpeedCheating;
-    Get.snackbar("Navigation Interrompue", "Anomalie détectée : $reason",
+    Get.snackbar('navigationInterrupted'.tr, "${"anomalyDetected".tr} : $reason",
         backgroundColor: Colors.red,
         colorText: Colors.white,
         duration: const Duration(seconds: 5));
@@ -4493,6 +4774,23 @@ class NavigationController extends GetxController {
     final double maxAccuracy =
         kf.isWalking ? kf.maxAccuracyWalking : kf.maxAccuracyVehicle;
     if (kf.lastRawAccuracy > maxAccuracy) return;
+
+    if (homeController.destinationCoordinates.latitude == 0 &&
+        homeController.destinationCoordinates.longitude == 0) {
+      return;
+    }
+
+    // 🛡️ Anti-déclenchement intempestif au lancement :
+    // Si le trajet a démarré il y a moins de 15 secondes et que le trajet fait plus de 80m,
+    // l'utilisateur démarre tout juste et ne peut pas être déjà arrivé à destination !
+    final int elapsedSeconds = _startTime != null
+        ? DateTime.now().difference(_startTime!).inSeconds
+        : 0;
+    final double routeDistanceMeters =
+        homeController.activeRouteRawDistanceMeters.value;
+    if (elapsedSeconds < 15 && routeDistanceMeters > 80.0) {
+      return;
+    }
 
     double distDest = Geolocator.distanceBetween(
         checkPos.latitude,
@@ -4511,10 +4809,10 @@ class NavigationController extends GetxController {
       {bool isChallenge = false}) {
     String modeStr =
         homeController.currentTravelMode.value == TravelMode.walking
-            ? "Marche 🚶"
-            : "Vélo 🚲";
+            ? "${'walk'.tr} 🚶"
+            : "${'bike'.tr} 🚲";
     if (homeController.currentTravelMode.value == TravelMode.transit)
-      modeStr = "Transport 🚌";
+      modeStr = "${'transit'.tr} 🚌";
 
     // ── Popup DÉFI : pas de lames pour le trajet ──────────────────────────
     if (isChallenge) {
@@ -4530,19 +4828,19 @@ class NavigationController extends GetxController {
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
           title: Column(
-            children: const [
-              Icon(Icons.emoji_events, size: 50, color: Colors.purple),
-              SizedBox(height: 10),
-              Text("Destination atteinte !",
-                  style: TextStyle(fontWeight: FontWeight.bold)),
+            children: [
+              const Icon(Icons.emoji_events, size: 50, color: Colors.purple),
+              const SizedBox(height: 10),
+              Text('youHaveArrived'.tr,
+                  style: const TextStyle(fontWeight: FontWeight.bold)),
             ],
           ),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               const Divider(),
-              _buildRecapRow("Mode", modeStr),
-              _buildRecapRow("Temps",
+              _buildRecapRow('mode'.tr, modeStr),
+              _buildRecapRow('time'.tr,
                   "${duration.inMinutes} min ${duration.inSeconds % 60} s"),
               const SizedBox(height: 16),
               Container(
@@ -4554,7 +4852,7 @@ class NavigationController extends GetxController {
                     border: Border.all(color: Colors.purple.withOpacity(0.4))),
                 child: Column(children: [
                   Text(
-                    isLastStep ? "🎉 Défi complété !" : "✅ Étape accomplie !",
+                    isLastStep ? "🎉 ${'challengeCompleted'.tr}" : "✅ ${'stepAccomplished'.tr}",
                     style: const TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.bold,
@@ -4564,17 +4862,17 @@ class NavigationController extends GetxController {
                   const SizedBox(height: 8),
                   Text(
                     isLastStep
-                        ? "Récupérez votre récompense dans l'onglet Mes Défis."
-                        : "Continuez votre défi dans l'onglet Mes Défis.",
+                        ? 'claimRewardInChallengesTab'.tr
+                        : 'continueChallengeInTab'.tr,
                     style: const TextStyle(fontSize: 13, color: Colors.black87),
                     textAlign: TextAlign.center,
                   ),
                 ]),
               ),
               const SizedBox(height: 10),
-              const Text(
-                "Étape validée !\nRécupérez votre récompense de défi finale dans l'onglet Mes Défis.",
-                style: TextStyle(
+              Text(
+                'stepValidatedFinalRewardInTab'.tr,
+                style: const TextStyle(
                     fontSize: 12,
                     color: primaryGreen,
                     fontWeight: FontWeight.bold),
@@ -4595,8 +4893,8 @@ class NavigationController extends GetxController {
                 // On ne veut pas créditer de lames automatiquement ici (défi déjà traité)
                 _distributeRewardsAndCallbacks(forceChallenge: true);
               },
-              child: const Text("Voir mes Défis",
-                  style: TextStyle(fontSize: 15, color: Colors.white)),
+              child: Text('seeMyChallenges'.tr,
+                  style: const TextStyle(fontSize: 15, color: Colors.white)),
             ),
           ],
         ),
@@ -4613,22 +4911,22 @@ class NavigationController extends GetxController {
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: Column(
-          children: const [
-            Icon(Icons.emoji_events, size: 50, color: Colors.amber),
-            SizedBox(height: 10),
-            Text("Trajet Terminé !",
-                style: TextStyle(fontWeight: FontWeight.bold)),
+          children: [
+            const Icon(Icons.emoji_events, size: 50, color: Colors.amber),
+            const SizedBox(height: 10),
+            Text('tripCompleted'.tr,
+                style: const TextStyle(fontWeight: FontWeight.bold)),
           ],
         ),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             const Divider(),
-            _buildRecapRow("Mode validé", modeStr),
-            _buildRecapRow("Temps total",
+            _buildRecapRow('validatedMode'.tr, modeStr),
+            _buildRecapRow('totalTime'.tr,
                 "${duration.inMinutes} min ${duration.inSeconds % 60} s"),
             _buildRecapRow(
-                "Vitesse Moy.", "${avgSpeed.toStringAsFixed(1)} km/h"),
+                'averageSpeedShort'.tr, "${avgSpeed.toStringAsFixed(1)} km/h"),
             const SizedBox(height: 20),
             Container(
               padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 20),
@@ -4638,10 +4936,10 @@ class NavigationController extends GetxController {
                   border: Border.all(color: Colors.green)),
               child: Column(
                 children: [
-                  const Text("Gain Total",
+                  Text('totalGain'.tr,
                       style: TextStyle(
                           color: Colors.green, fontWeight: FontWeight.bold)),
-                  Text("+$lamesGagnees Lames",
+                  Text("+$lamesGagnees ${'lames'.tr}",
                       style: const TextStyle(
                           fontSize: 28,
                           fontWeight: FontWeight.bold,
@@ -4663,7 +4961,7 @@ class NavigationController extends GetxController {
               Navigator.pop(ctx);
               _distributeRewardsAndCallbacks();
             },
-            child: const Text("Récupérer mes Lames",
+            child: Text('claimMyLames'.tr,
                 style: TextStyle(
                     fontSize: 16,
                     color: Colors.white,
@@ -4706,6 +5004,7 @@ class NavigationController extends GetxController {
     if (!keepChallengeCallbacks) {
       activeChallenge = null;
     }
+    onStoreDestinationReached = null;
 
     // ── Firebase : log annulation si trajet en cours ─────────────────────
     if (_activeTripId != null) {
@@ -4731,17 +5030,24 @@ class NavigationController extends GetxController {
     _highSpeedBurstStartTime = null;
     _isSwitchingModeDialogTrace = false;
     _isDeviationDialogOpen = false;
+    _isRecalculatingRoute = false;
+    _lastDeviationDialogDismissedTime = null;
     _isScheduleDialogOpen = false;
     _currentStepIndex = 0;
     _cumulatedDeviationMeters = 0.0;
     // Arrêter le suivi de navigation
     FlutterBackgroundService().invoke("stop_navigation_tracking");
-    // Éteindre complètement le service pour économiser la batterie
-    FlutterBackgroundService().invoke("stop_service");
-    print("📡 Envoi signal: stop_navigation_tracking & stop_service");
+    // Ne couper le service que s'il n'y a aucune validation magasin en attente (sinon on garde checkHomeDistance)
+    SharedPreferences.getInstance().then((prefs) {
+      final pending = prefs.getStringList('pending_validation_store_ids') ?? [];
+      if (pending.isEmpty && !homeController.isNavigatingToStore.value) {
+        FlutterBackgroundService().invoke("stop_service");
+      }
+    });
+    print("📡 Envoi signal: stop_navigation_tracking");
   }
 
-  void _finishTripWithRecap() {
+  Future<void> _finishTripWithRecap() async {
     Duration duration = DateTime.now().difference(_startTime ?? DateTime.now());
     double avgSpeed = 0.0;
     if (_speedHistory.isNotEmpty)
@@ -4763,7 +5069,7 @@ class NavigationController extends GetxController {
     int lamesGagnees = homeController.activeRouteEstimatedGain.value;
 
     _lastCompletedTripId = _activeTripId ?? _lastCompletedTripId;
-    _endTripLog(
+    await _endTripLog(
         status: 'completed',
         finalDistanceMeters: homeController.activeRouteRawDistanceMeters.value,
         lamesEarned: lamesGagnees);
@@ -4775,14 +5081,14 @@ class NavigationController extends GetxController {
         activeChallenge != null &&
         (activeChallenge!.stayDurationSeconds ?? 0) > 0) {
       _showNotification(
-          '📍 Zone atteinte', 'Restez dans la zone pour valider le défi !',
+          '📍 ' + 'zoneReached'.tr, 'stayInZoneToValidate'.tr,
           id: 3);
       startIndependentStayTimer(activeChallenge!);
       stopNavigation(
           keepChallengeCallbacks:
               true); // On garde le callback pour la fin du timer !
     } else {
-      _showNotification('🏁 Arrivée !', 'Trajet terminé !', id: 3);
+      _showNotification('🏁 ' + 'arrivalNotificationTitle'.tr, 'tripCompleted'.tr, id: 3);
       stopNavigation(
           keepChallengeCallbacks:
               isChallengeTrip); // On garde le callback pour la popup !
@@ -4800,8 +5106,8 @@ class NavigationController extends GetxController {
     isStayTimerActive.value = true;
     isUserInStayZone.value = true;
 
-    _showStayChallengeNotification('DÉFI DE ZONE DÉMARRÉ',
-        'Restez dans la zone pendant ${staySecondsRemaining.value} secondes pour valider.');
+    _showStayChallengeNotification('zoneChallengeStarted'.tr,
+        "${'stayInZoneForSeconds'.tr} ${staySecondsRemaining.value} ${'secondsToValidate'.tr}");
 
     // Dessine le cercle
     homeController.drawCircleOnMap(
@@ -4829,7 +5135,7 @@ class NavigationController extends GetxController {
 
           if (remaining > 0 && remaining % 10 == 0) {
             _showStayChallengeNotification(
-                'DÉFI EN COURS', 'Temps restant: ${remaining}s');
+                'challengeInProgress'.tr, "${'timeRemaining'.tr} ${remaining}s");
           }
         }
 
@@ -4855,10 +5161,10 @@ class NavigationController extends GetxController {
       if (isNowInZone && !wasInZone) {
         _lastInZoneTimestamp = DateTime.now().millisecondsSinceEpoch;
         _showStayChallengeNotification(
-            'RETOUR DANS LA ZONE', 'Le timer reprend.');
+            'backInZone'.tr, 'timerResumes'.tr);
       } else if (!isNowInZone && wasInZone) {
         _showStayChallengeNotification(
-            '⚠️ HORS ZONE', 'Revenez pour continuer le défi.');
+            '⚠️ ' + 'outOfZoneWarning'.tr, 'returnToContinueChallenge'.tr);
       }
 
       // Synchronisation au point GPS si dans la zone
@@ -4896,8 +5202,8 @@ class NavigationController extends GetxController {
 
     _showStayChallengeCompletionDialog();
     Get.snackbar(
-      "✅ ÉTAPE VALIDÉE !",
-      "Temps sur place validé.",
+      'stepValidated'.tr,
+      'timeOnSiteValidated'.tr,
       backgroundColor: Colors.green,
       colorText: Colors.white,
       duration: const Duration(seconds: 5),
@@ -4907,8 +5213,11 @@ class NavigationController extends GetxController {
   void _distributeRewardsAndCallbacks({bool forceChallenge = false}) {
     final bool isChallenge = activeChallenge != null || forceChallenge;
 
-    if (onStoreDestinationReached != null) {
-      onStoreDestinationReached!();
+    if (homeController.isNavigatingToStore.value &&
+        onStoreDestinationReached != null) {
+      final cb = onStoreDestinationReached;
+      onStoreDestinationReached = null;
+      cb!();
     } else if (activeChallenge != null && _onChallengeReached != null) {
       // CORRECTION : On exécute le callback pour les défis toujours, y compris après le popup.
       // Ceci garantit que le statut passe de inProgress à completedPendingReward dans l'onglet Défis.
@@ -4925,6 +5234,7 @@ class NavigationController extends GetxController {
 
     // Nettoyage final
     activeChallenge = null;
+    onStoreDestinationReached = null;
 
     homeController.clearDestination();
     speedController.cheatStatus.value = CheatModeStatus.none;
@@ -4936,7 +5246,7 @@ class NavigationController extends GetxController {
     // Seuls les trajets classiques (hors défis) déclenchent le popup "Lames ajoutées"
     if (!isChallenge) {
       Future.delayed(const Duration(milliseconds: 150), () {
-        Get.snackbar("Félicitations 🎉", "Lames ajoutées !",
+        Get.snackbar('congratulations'.tr, 'lamesAdded'.tr,
             backgroundColor: Colors.green,
             colorText: Colors.white,
             duration: const Duration(seconds: 3));
@@ -5001,7 +5311,7 @@ class TransitMonitor {
       if (currentSpeedKmh > 1.0 && currentSpeedKmh < 8.0) {
         if (_lastWarningSent != TransitIssue.offRoute) {
           onWarning(
-              "⚠️ Vous semblez être à pied en parallèle du trajet. Montez dans le bus !");
+              "⚠️ ${'parallelWalkingTransitWarning'.tr}");
           _lastWarningSent = TransitIssue.offRoute;
         }
         return false; // Retourne false pour déclencher le timer de triche de 60s
@@ -5011,7 +5321,7 @@ class TransitMonitor {
     // 3. Logique d'avertissement standard
     if (!isOnRoute) {
       if (_lastWarningSent != TransitIssue.offRoute) {
-        onWarning("Attention, vous avez dévié de l'itinéraire du transport.");
+        onWarning('transitDeviatedWarning'.tr);
         _lastWarningSent = TransitIssue.offRoute;
       }
     } else {
@@ -5132,9 +5442,10 @@ class SpeedometerDisplay extends StatelessWidget {
                 child: Text(cheatMessage,
                     style: const TextStyle(color: Colors.white, fontSize: 10)),
               ),
-            const SizedBox(height: 6),
-            // ── POPUP TÉLÉMÉTRIE COMPACT ET COMPLET ──
-            Container(
+            if (kDebugMode) ...[
+              const SizedBox(height: 6),
+              // ── POPUP TÉLÉMÉTRIE COMPACT ET COMPLET (DEBUG UNIQUEMENT) ──
+              Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
                 color: Colors.black.withOpacity(0.88),
@@ -5322,6 +5633,7 @@ class SpeedometerDisplay extends StatelessWidget {
                 ],
               ),
             ),
+            ], // fin if (kDebugMode)
           ],
         ),
       );
@@ -5637,42 +5949,44 @@ class HomePage extends StatelessWidget {
               right: 20,
               child: Row(
                 children: [
-                  // ── BOUTON TOGGLE POINTS GPS ──
-                  Expanded(
-                    flex: 2,
-                    child: ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: showPoints
-                            ? Colors.blue.shade700
-                            : Colors.grey.shade700,
-                        padding: const EdgeInsets.symmetric(
-                            vertical: 14, horizontal: 8),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                  // ── BOUTON TOGGLE POINTS GPS (DEBUG UNIQUEMENT) ──
+                  if (kDebugMode) ...[
+                    Expanded(
+                      flex: 2,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: showPoints
+                              ? Colors.blue.shade700
+                              : Colors.grey.shade700,
+                          padding: const EdgeInsets.symmetric(
+                              vertical: 14, horizontal: 8),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          elevation: 4,
                         ),
-                        elevation: 4,
-                      ),
-                      icon: Icon(
-                        showPoints ? Icons.visibility : Icons.visibility_off,
-                        color: Colors.white,
-                        size: 20,
-                      ),
-                      label: Text(
-                        showPoints ? "Points GPS" : "Points masqués",
-                        style: const TextStyle(
+                        icon: Icon(
+                          showPoints ? Icons.visibility : Icons.visibility_off,
                           color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 11,
+                          size: 20,
                         ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        label: Text(
+                          showPoints ? "Points GPS" : "Points masqués",
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 11,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onPressed: () {
+                          home.toggleDiagnosticPoints();
+                        },
                       ),
-                      onPressed: () {
-                        home.toggleDiagnosticPoints();
-                      },
                     ),
-                  ),
-                  const SizedBox(width: 10),
+                    const SizedBox(width: 10),
+                  ],
                   // ── BOUTON STOP NAVIGATION ──
                   Expanded(
                     flex: 3,
@@ -5733,8 +6047,8 @@ class DirectionsStatusBar extends StatelessWidget {
         content = Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text(
-              "Vous êtes arrivé(e) au magasin !",
+            Text(
+              'youHaveArrivedAtStore'.tr,
               textAlign: TextAlign.center,
               style: TextStyle(
                   fontSize: 20,
@@ -5745,7 +6059,7 @@ class DirectionsStatusBar extends StatelessWidget {
             ElevatedButton.icon(
               onPressed: onValidatePurchase,
               icon: const Icon(Icons.receipt_long_rounded),
-              label: const Text("Valider un Achat"),
+              label: Text('validatePurchase'.tr),
               style: ElevatedButton.styleFrom(
                 backgroundColor: const Color(0xFFFFB300), // accentGold
                 foregroundColor: const Color(0xFF212121), // textDark
@@ -5759,14 +6073,14 @@ class DirectionsStatusBar extends StatelessWidget {
         final minutes = twoDigits(countdown.inMinutes.remainder(60));
         final seconds = twoDigits(countdown.inSeconds.remainder(60));
         content = Text(
-          "Validation dans : $minutes:$seconds",
+          "${'validationIn'.tr} $minutes:$seconds",
           textAlign: TextAlign.center,
           style: const TextStyle(
               fontSize: 20, color: Colors.white, fontWeight: FontWeight.bold),
         );
       } else {
-        content = const Text(
-          "Vous êtes arrivé(e) !",
+        content = Text(
+          'youHaveArrived'.tr,
           textAlign: TextAlign.center,
           style: TextStyle(
               fontSize: 20, color: Colors.white, fontWeight: FontWeight.bold),
@@ -5865,8 +6179,8 @@ class BottomBar extends StatelessWidget {
                       style: ElevatedButton.styleFrom(
                           backgroundColor: Colors.redAccent,
                           padding: const EdgeInsets.symmetric(horizontal: 16)),
-                      child: const Text("Arrêter",
-                          style: TextStyle(color: Colors.white)),
+                      child: Text('stop'.tr,
+                          style: const TextStyle(color: Colors.white)),
                     )
                   else if (isTransitRouteSelected)
 // Bouton spécifique pour le Transit
@@ -5876,8 +6190,8 @@ class BottomBar extends StatelessWidget {
                       style: ElevatedButton.styleFrom(
                           backgroundColor: Colors.blueAccent,
                           padding: const EdgeInsets.symmetric(horizontal: 16)),
-                      child: const Text("Partir",
-                          style: TextStyle(color: Colors.white)),
+                      child: Text('depart'.tr,
+                          style: const TextStyle(color: Colors.white)),
                     )
                   else
 // Boutons Annuler / Commencer pour Marche et Vélo
@@ -5886,8 +6200,8 @@ class BottomBar extends StatelessWidget {
                       children: [
                         TextButton(
                           onPressed: () => homeController.clearDestination(),
-                          child: const Text("Annuler",
-                              style: TextStyle(color: Colors.grey)),
+                          child: Text('cancel'.tr,
+                              style: const TextStyle(color: Colors.grey)),
                         ),
                         const SizedBox(width: 5),
                         ElevatedButton(
@@ -5897,8 +6211,8 @@ class BottomBar extends StatelessWidget {
                             backgroundColor: Colors.blueAccent,
                             padding: const EdgeInsets.symmetric(horizontal: 12),
                           ),
-                          child: const Text("Démarrer",
-                              style: TextStyle(color: Colors.white)),
+                          child: Text('start'.tr,
+                              style: const TextStyle(color: Colors.white)),
                         ),
                       ],
                     ),
@@ -5956,7 +6270,7 @@ class _PhotonSearchBarState extends State<PhotonSearchBar> {
             controller: _controller,
             textInputAction: TextInputAction.search,
             decoration: InputDecoration(
-              hintText: "Rechercher une destination...",
+              hintText: "searchDestination".tr,
               border: InputBorder.none,
               contentPadding: const EdgeInsets.all(15),
               suffixIcon: _isLoading
@@ -6047,10 +6361,10 @@ class InstructionHeader extends GetView<NavigationController> {
         }
       }
 
-      String modeLabel = "Mode";
-      if (mode == TravelMode.walking) modeLabel = "Marche";
-      if (mode == TravelMode.bicycling) modeLabel = "Vélo";
-      if (mode == TravelMode.transit) modeLabel = "Transports";
+      String modeLabel = 'mode'.tr;
+      if (mode == TravelMode.walking) modeLabel = 'walkingMode'.tr;
+      if (mode == TravelMode.bicycling) modeLabel = 'bike'.tr;
+      if (mode == TravelMode.transit) modeLabel = 'transitMode'.tr;
 
       return Container(
         padding: const EdgeInsets.all(15),
@@ -6106,13 +6420,13 @@ class TransitStatusWidget extends GetView<NavigationController> {
       return "en avance de ${diffMinutes.abs()} min ⏳";
     } else if (diffMinutes >= -5 && diffMinutes <= 5) {
       // À l'heure
-      return "à l'heure 🎯";
+      return 'onTimeStatus'.tr;
     } else if (diffMinutes > 5 && diffMinutes <= 15) {
       // Légèrement en retard
-      return "en retard de $diffMinutes min ⏱️";
+      return "${'busDelayedByApprox'.tr} $diffMinutes min ⏱️";
     } else {
       // Très en retard
-      return "très en retard ($diffMinutes min) 🚨";
+      return "${'veryLateMinutes'.tr} ($diffMinutes min) 🚨";
     }
   }
 
@@ -6140,12 +6454,12 @@ class TransitStatusWidget extends GetView<NavigationController> {
       if (hasDeviation && controller.cumulatedDeviationMeters > 3000) {
         // Déviation détectée
         statusText =
-            "⚠️ Déviation détectée (${(controller.cumulatedDeviationMeters / 1000).toStringAsFixed(1)} km)";
+            "⚠️ ${'deviationDetected'.tr} (${(controller.cumulatedDeviationMeters / 1000).toStringAsFixed(1)} km)";
         statusColor = Colors.red.shade700;
         statusIcon = Icons.warning;
       } else if (isInBus) {
         // Dans le bus
-        statusText = "🚌 Vous êtes dans le bus";
+        statusText = "🚌 ${'youAreInBus'.tr}";
         statusColor = Colors.blue.shade700;
         statusIcon = Icons.directions_bus;
       } else if (isAtStop && scheduleTime != null) {
@@ -6155,27 +6469,27 @@ class TransitStatusWidget extends GetView<NavigationController> {
 
         Duration diff = DateTime.now().difference(scheduleTime);
         if (diff.inMinutes < -5) {
-          statusText = "⏳ En attente - Bus prévu à $timeStr (en avance)";
+          statusText = "⏳ ${'waitingBusAhead'.tr} $timeStr (${'earlyArrival'.tr})";
           statusColor = Colors.blue.shade700;
           statusIcon = Icons.schedule;
         } else if (diff.inMinutes >= -5 && diff.inMinutes <= 15) {
-          statusText = "🎯 À l'arrêt - Bus prévu à $timeStr ($timeStatus)";
+          statusText = "🎯 ${'atStopBusExpected'.tr} $timeStr ($timeStatus)";
           statusColor = Colors.green.shade700;
           statusIcon = Icons.done;
         } else {
-          statusText = "🚨 Bus en retard - Prévu à $timeStr ($timeStatus)";
+          statusText = "🚨 ${'busLateExpected'.tr} $timeStr ($timeStatus)";
           statusColor = Colors.red.shade700;
           statusIcon = Icons.warning;
         }
       } else if (isAtStop) {
         // À l'arrêt sans horaire
-        statusText = "🚏 À l'arrêt - En attente du bus...";
+        statusText = "🚏 ${'waitingBusAtStop'.tr}";
         statusColor = Colors.amber.shade700;
         statusIcon = Icons.location_on;
       } else if (controller.targetBusStopLocation != null &&
           !controller.hasReachedBusStop) {
         // En route vers l'arrêt
-        statusText = "🚏 En route vers l'arrêt";
+        statusText = "🚏 ${'headingToBusStop'.tr}";
         statusColor = Colors.amber.shade700;
         statusIcon = Icons.location_on;
       }
@@ -6216,15 +6530,12 @@ class TravelModeSelector extends StatelessWidget {
   final HomeController controller;
   const TravelModeSelector({super.key, required this.controller});
 
-  Widget _buildModeBtn(String mode, IconData icon, String label) {
+  Widget _buildModeBtn(TravelMode mode, IconData icon, String label) {
     return Obx(() {
-// Comparaison String vs Enum gérée ici
-      bool isSelected = controller.currentTravelMode.value.toString() == mode ||
-          controller.currentTravelMode.value == mode;
+      bool isSelected = controller.currentTravelMode.value == mode;
 
       return GestureDetector(
-        onTap: () => controller.setTravelMode(
-            mode), // setTravelMode manque, on l'utilise pour trigger la maj
+        onTap: () => controller.setTravelMode(mode),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 200),
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -6256,11 +6567,11 @@ class TravelModeSelector extends StatelessWidget {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          _buildModeBtn(Constants.modeDriving, Icons.directions_car, "Voiture"),
+          _buildModeBtn(TravelMode.walking, Icons.directions_walk, "walk".tr),
           const SizedBox(width: 10),
-          _buildModeBtn(Constants.modeCycling, Icons.directions_bike, "Vélo"),
+          _buildModeBtn(TravelMode.bicycling, Icons.directions_bike, "bike".tr),
           const SizedBox(width: 10),
-          _buildModeBtn(Constants.modeWalking, Icons.directions_walk, "À pied"),
+          _buildModeBtn(TravelMode.transit, Icons.directions_bus, "transit".tr),
         ],
       ),
     );
@@ -6349,7 +6660,7 @@ class BottomPanel extends GetView<HomeController> {
                     color: Colors.white),
                 label: Obx(() => Text(
                     controller.mapStatus.value == Constants.route
-                        ? "DÉMARRER"
+                        ? 'startAction'.tr
                         : "STOP",
                     style: const TextStyle(
                         color: Colors.white,
@@ -6517,6 +6828,7 @@ class UserProfile {
   final Timestamp? lastWorkArrivalTimestamp;
   final int monthlyWorkAbsenceAllowance;
   final Timestamp? lastMonthlyAllowanceReset;
+  final String? photoUrl;
 
   UserProfile({
     required this.id,
@@ -6526,6 +6838,7 @@ class UserProfile {
     required this.username,
     required this.currentLevel,
     required this.nextLevelBoost,
+    this.photoUrl,
     this.totalDistanceKm = 0.0,
     this.totalTripsCount = 0,
     this.totalCaloriesBurned = 0,
@@ -6727,6 +7040,7 @@ class UserProfile {
           'monthly_work_absence_allowance'),
       lastMonthlyAllowanceReset:
           data['last_monthly_allowance_reset'] as Timestamp?,
+      photoUrl: data['photo_url'] as String? ?? data['photoUrl'] as String?,
     );
   }
 
@@ -6738,6 +7052,7 @@ class UserProfile {
       'username': username,
       'current_level': currentLevel,
       'next_level_boost': nextLevelBoost,
+      'photo_url': photoUrl,
       'updated_at': updatedAt ?? FieldValue.serverTimestamp(),
 
       // 📊 Statistiques
@@ -6818,11 +7133,13 @@ class UserProfile {
     ValueGetter<Timestamp?>? lastWorkArrivalTimestamp,
     int? monthlyWorkAbsenceAllowance,
     ValueGetter<Timestamp?>? lastMonthlyAllowanceReset,
+    ValueGetter<String?>? photoUrl,
   }) {
     return UserProfile(
       id: id ?? this.id,
       lamePoints: lamePoints ?? this.lamePoints,
       isVip: isVip ?? this.isVip,
+      photoUrl: photoUrl != null ? photoUrl() : this.photoUrl,
       totalDistanceKm: totalDistanceKm ?? this.totalDistanceKm,
       totalTripsCount: totalTripsCount ?? this.totalTripsCount,
       totalCaloriesBurned: totalCaloriesBurned ?? this.totalCaloriesBurned,
@@ -6908,76 +7225,76 @@ class Achievement {
     required this.requirement,
   });
 
-  static const List<Achievement> all = [
+  static List<Achievement> get all => [
     Achievement(
       id: 'first_km',
-      title: 'Premier Kilomètre',
-      description: 'Parcourir 1 km',
+      title: 'badgeFirstKm'.tr,
+      description: 'badgeFirstKmDesc'.tr,
       icon: '🚶',
-      requirement: '1 km parcouru',
+      requirement: 'badgeFirstKmReq'.tr,
     ),
     Achievement(
       id: 'endurance_10km',
-      title: 'Endurance',
-      description: 'Parcourir 10 km',
+      title: 'badgeEndurance'.tr,
+      description: 'badgeEnduranceDesc'.tr,
       icon: '⚡',
-      requirement: '10 km parcourus',
+      requirement: 'badgeEnduranceReq'.tr,
     ),
     Achievement(
       id: 'marathon',
-      title: 'Marathon',
-      description: 'Parcourir 42 km',
+      title: 'badgeMarathon'.tr,
+      description: 'badgeMarathonDesc'.tr,
       icon: '🏃',
-      requirement: '42 km parcourus',
+      requirement: 'badgeMarathonReq'.tr,
     ),
     Achievement(
       id: 'hundred_km',
-      title: 'Centenaire',
-      description: 'Parcourir 100 km',
+      title: 'badgeCentenaire'.tr,
+      description: 'badgeCentenaireDesc'.tr,
       icon: '💯',
-      requirement: '100 km parcourus',
+      requirement: 'badgeCentenaireReq'.tr,
     ),
     Achievement(
       id: 'fifty_trips',
-      title: 'Explorateur',
-      description: 'Effectuer 50 trajets',
+      title: 'badgeExplorateur'.tr,
+      description: 'badgeExplorateurDesc'.tr,
       icon: '🗺️',
-      requirement: '50 trajets complétés',
+      requirement: 'badgeExplorateurReq'.tr,
     ),
     Achievement(
       id: 'hundred_trips',
-      title: 'Nomade',
-      description: 'Effectuer 100 trajets',
+      title: 'badgeNomade'.tr,
+      description: 'badgeNomadeDesc'.tr,
       icon: '✈️',
-      requirement: '100 trajets complétés',
+      requirement: 'badgeNomadeReq'.tr,
     ),
     Achievement(
       id: 'burn_thousand_calories',
-      title: 'Guerrier de Feu',
-      description: 'Brûler 1000 calories',
+      title: 'badgeFireWarrior'.tr,
+      description: 'badgeFireWarriorDesc'.tr,
       icon: '🔥',
-      requirement: '1000 calories brûlées',
+      requirement: 'badgeFireWarriorReq'.tr,
     ),
     Achievement(
       id: 'social_butterfly',
-      title: 'Papillon Social',
-      description: 'Ajouter 10 amis',
+      title: 'badgeSocialButterfly'.tr,
+      description: 'badgeSocialButterflyDesc'.tr,
       icon: '🦋',
-      requirement: '10 amis ajoutés',
+      requirement: 'badgeSocialButterflyReq'.tr,
     ),
     Achievement(
       id: 'level_master',
-      title: 'Maître des Niveaux',
-      description: 'Atteindre le niveau 50',
+      title: 'badgeLevelMaster'.tr,
+      description: 'badgeLevelMasterDesc'.tr,
       icon: '👑',
-      requirement: 'Niveau 50 atteint',
+      requirement: 'badgeLevelMasterReq'.tr,
     ),
     Achievement(
       id: 'vip_member',
-      title: 'Statut Premium',
-      description: 'Devenir membre VIP',
+      title: 'badgePremiumStatus'.tr,
+      description: 'badgePremiumStatusDesc'.tr,
       icon: '✨',
-      requirement: 'Obtenir le statut VIP',
+      requirement: 'badgePremiumStatusReq'.tr,
     ),
   ];
 
@@ -7100,63 +7417,63 @@ class WeatherData {
     int codeToUse = dailyWeatherCodeToday ?? weatherCode;
     switch (codeToUse) {
       case 0:
-        return "Ciel dégagé";
+        return 'clearSky'.tr;
       case 1:
-        return "Plutôt dégagé";
+        return 'mainlyClear'.tr;
       case 2:
-        return "Partiellement nuageux";
+        return 'partlyCloudy'.tr;
       case 3:
-        return "Couvert";
+        return 'overcast'.tr;
       case 45:
-        return "Brouillard";
+        return 'foggyWeather'.tr;
       case 48:
-        return "Brouillard givrant";
+        return 'freezingFog'.tr;
       case 51:
-        return "Bruine légère";
+        return 'lightDrizzle'.tr;
       case 53:
-        return "Bruine";
+        return 'drizzleWeather'.tr;
       case 55:
-        return "Bruine forte";
+        return 'heavyDrizzle'.tr;
       case 56:
-        return "Bruine verglaçante légère";
+        return 'lightFreezingDrizzle'.tr;
       case 57:
-        return "Bruine verglaçante";
+        return 'freezingDrizzle'.tr;
       case 61:
-        return "Pluie légère";
+        return 'lightRain'.tr;
       case 63:
-        return "Pluie";
+        return 'rainWeather'.tr;
       case 65:
-        return "Pluie forte";
+        return 'heavyRain'.tr;
       case 66:
-        return "Pluie verglaçante légère";
+        return 'lightFreezingRain'.tr;
       case 67:
-        return "Pluie verglaçante";
+        return 'freezingRain'.tr;
       case 71:
-        return "Neige faible";
+        return 'slightSnow'.tr;
       case 73:
-        return "Neige";
+        return 'snowWeather'.tr;
       case 75:
-        return "Neige forte";
+        return 'heavySnow'.tr;
       case 77:
-        return "Granules de neige";
+        return 'snowGrains'.tr;
       case 80:
-        return "Averses légères";
+        return 'lightShowers'.tr;
       case 81:
-        return "Averses";
+        return 'showersWeather'.tr;
       case 82:
-        return "Averses fortes";
+        return 'heavyShowers'.tr;
       case 85:
-        return "Averses de neige légères";
+        return 'lightSnowShowers'.tr;
       case 86:
-        return "Averses de neige fortes";
+        return 'heavySnowShowers'.tr;
       case 95:
-        return "Orage";
+        return 'thunderstormWeather'.tr;
       case 96:
-        return "Orage et grêle légère";
+        return 'thunderstormLightHail'.tr;
       case 99:
-        return "Orage et grêle forte";
+        return 'thunderstormHeavyHail'.tr;
       default:
-        return "Conditions variables";
+        return 'variableConditions'.tr;
     }
   }
 }
@@ -7184,7 +7501,7 @@ class LeaderboardEntry {
     while (total >= totalForLevel + lameNeeded && currentLevel < 50) {
       totalForLevel += lameNeeded;
       currentLevel++;
-      lameNeeded *= 2;
+      lameNeeded = (lameNeeded * 1.20).round();
     }
     return currentLevel;
   }
@@ -7279,7 +7596,7 @@ class Challenge {
   factory Challenge.fromMap(String id, Map<String, dynamic> data) {
     return Challenge(
       id: id,
-      title: data['title'] as String? ?? 'Défi sans titre',
+      title: data['title'] as String? ?? 'untitledChallenge'.tr,
       rewardText: data['reward_text'] as String? ?? 'Récompense standard',
       rewardLame:
           UserProfile._parseFirestoreInt(data['reward_lame'], 0, 'reward_lame'),
@@ -7364,7 +7681,7 @@ class Challenge {
 
     return Challenge(
       id: challengeId,
-      title: challengeData['title'] as String? ?? 'Défi sans titre',
+      title: challengeData['title'] as String? ?? 'untitledChallenge'.tr,
       rewardText:
           challengeData['reward_text'] as String? ?? 'Récompense standard',
       rewardLame: UserProfile._parseFirestoreInt(
@@ -7510,25 +7827,25 @@ class Challenge {
   String get dynamicChallengeDescription {
     switch (type) {
       case ChallengeType.visitMultiple:
-        return "Rends-toi ${visitCount ?? totalSteps} fois à ce lieu.";
+        return "${'challengeGoTimesPrefix'.tr} ${visitCount ?? totalSteps} ${'challengeGoTimesSuffix'.tr}";
       case ChallengeType.localPoiVisit:
         String visitText = "";
         if (visitCount != null && visitCount! > 1) {
-          visitText = "Rends-toi $visitCount fois ";
+          visitText = "${'challengeGoTimesPrefix'.tr} $visitCount ${'challengeTimesPrefix'.tr} ";
         } else {
-          visitText = "Rends-toi ";
+          visitText = "${'challengeGoToPrefix'.tr} ";
         }
         if (stayDurationSeconds != null && stayDurationSeconds! > 0) {
           final minutes = (stayDurationSeconds! / 60).round();
-          visitText += "à ce lieu et restes-y $minutes minute(s).";
+          visitText += "${'challengeAndStayForMinutes'.tr}".replaceAll('@min', minutes.toString());
         } else {
-          visitText += "à ce lieu.";
+          visitText += 'challengeToThisPlace'.tr;
         }
         return visitText;
       case ChallengeType.purchaseScanProof:
-        return "Rends-toi à un magasin ${storeOptions?.join(', ')} et scanne une preuve d'achat.";
+        return "${'challengeGoStoreAndScanProof'.tr}".replaceAll('@stores', storeOptions?.join(', ') ?? '');
       case ChallengeType.partnerStoreVisit:
-        return "Rends-toi au magasin partenaire et scanne une preuve d'achat.";
+        return 'challengeGoPartnerStoreAndScanProof'.tr;
       default:
         return rewardText;
     }
@@ -7964,8 +8281,14 @@ void onBackgroundServiceStart(ServiceInstance service) async {
         speedKmh = 0.0;
       }
 
-      final String modeStr =
-          (await SecureBgStorage.getString('bg_travel_mode')) ?? 'walking';
+      final String rawBgMode =
+          ((await SecureBgStorage.getString('bg_travel_mode')) ?? 'walking')
+              .toLowerCase();
+      final String modeStr = rawBgMode.contains('transit')
+          ? 'transit'
+          : (rawBgMode.contains('bicycling') || rawBgMode.contains('cycling')
+              ? 'bicycling'
+              : 'walking');
 
       // --- CORRECTION 1 : Facteur de dénivelé intelligent ---
       final double elevFactor =
@@ -7986,10 +8309,15 @@ void onBackgroundServiceStart(ServiceInstance service) async {
                   .reduce((a, b) => a + b) /
               bgRecentSpeeds.length;
 
-          if (variance < 0.2 && mean > 7.0) {
+          if (variance < 0.005 && mean > 7.0) {
+            // Seule une variance quasi-nulle (< 0.005) traduit une émulation artificielle/robot
             await _safeServiceInvoke(
                 service, 'cheat_detected', {'reason': 'robot_variance'});
             return;
+          } else if (variance < 0.08 && mean > 7.0) {
+            // Allure régulière d'un coureur : simple avertissement informatif non-bloquant
+            _showBackgroundWarning("Allure très régulière 🏃",
+                'steadyCadence'.tr);
           }
         }
       }
@@ -8008,8 +8336,8 @@ void onBackgroundServiceStart(ServiceInstance service) async {
           } else if (speedKmh > MAX_WALK_SPEED_KMH) {
             // CORRECTION 2 : Absence de Pop-up -> Notification + Pause
             if (speedKmh <= WARNING_SPEED_THRESHOLD_KMH) {
-              _showBackgroundWarning("Vitesse élevée 🚲",
-                  "Vous roulez vite ! Ouvrez l'application pour confirmer votre mode de transport.");
+              _showBackgroundWarning('highSpeedWarning'.tr,
+                  'youDriveFastConfirmTransport'.tr);
               return;
             }
 
@@ -8138,16 +8466,21 @@ void onBackgroundServiceStart(ServiceInstance service) async {
       }
 
       // --- 🏁 DÉTECTION D'ARRIVÉE EN ARRIÈRE-PLAN ---
+      final int? bgStartMs = await SecureBgStorage.getInt('bg_nav_start_time');
+      final int bgElapsedSec = bgStartMs != null
+          ? ((DateTime.now().millisecondsSinceEpoch - bgStartMs) / 1000).round()
+          : 999;
+
       final double? destLat =
           await SecureBgStorage.getDouble('bg_destination_lat');
       final double? destLng =
           await SecureBgStorage.getDouble('bg_destination_lng');
 
-      if (destLat != null && destLng != null) {
+      if (destLat != null && destLng != null && bgElapsedSec >= 15) {
         double distToDest = Geolocator.distanceBetween(
             position.latitude, position.longitude, destLat, destLng);
 
-        // Seuil de 40m (cohérent avec le premier plan)
+        // Seuil de 40m (avec garde des 15 premières secondes comme au premier plan)
         if (distToDest < 40.0) {
           print('[BG] 🏁 Arrivée détectée en arrière-plan !');
 
@@ -8394,7 +8727,49 @@ void main() async {
     debugPrint("❌ Erreur Firebase / App Check : $e");
   }
 
-  // 4. Initialiser la locale (fr_FR)
+  // =========================================================================
+  // 🟢 INITIALISATION REVENUECAT :
+  // =========================================================================
+  try {
+    // Active les logs uniquement en mode debug
+    if (kDebugMode) {
+      await Purchases.setLogLevel(LogLevel.debug);
+    }
+
+    PurchasesConfiguration configuration;
+    if (Platform.isAndroid) {
+      // Clé publique Android RevenueCat (goog_...) ou lue depuis .env
+      final String androidKey =
+          dotenv.env['REVENUECAT_ANDROID_KEY'] ?? "goog_VOTRE_CLE_ICI";
+      configuration = PurchasesConfiguration(androidKey);
+    } else {
+      // Clé publique iOS RevenueCat (appl_...) ou lue depuis .env
+      final String iosKey =
+          dotenv.env['REVENUECAT_IOS_KEY'] ?? "appl_VOTRE_CLE_IOS_ICI";
+      configuration = PurchasesConfiguration(iosKey);
+    }
+
+    // Lie l'utilisateur actuel s'il est déjà connecté
+    final currentUser = FirebaseAuth.instance.currentUser;
+    if (currentUser != null) {
+      configuration.appUserID = currentUser.uid;
+    }
+
+    await Purchases.configure(configuration);
+    debugPrint("✅ RevenueCat configuré avec succès !");
+  } catch (e) {
+    debugPrint("❌ Erreur initialisation RevenueCat : $e");
+  }
+  // =========================================================================
+
+  // 4. Initialiser Google Mobile Ads (AdMob)
+  try {
+    await AdMobService.initialize();
+  } catch (e) {
+    debugPrint("⚠️ Erreur initialisation AdMob : $e");
+  }
+
+  // 5. Initialiser la locale (fr_FR)
   await initializeDateFormatting('fr_FR', null);
 
   // =========================================================================
@@ -8409,7 +8784,26 @@ void main() async {
     try {
       // Étape A : Vérifier la langue du système d'exploitation
       final systemLocale = ui.PlatformDispatcher.instance.locale;
-      final supportedLangs = ['fr', 'en', 'es', 'de', 'it', 'pt'];
+      final supportedLangs = [
+        'en',
+        'fr',
+        'es',
+        'de',
+        'it',
+        'pt',
+        'nl',
+        'pl',
+        'uk',
+        'sv',
+        'da',
+        'no',
+        'fi',
+        'cs',
+        'hu',
+        'ro',
+        'el',
+        'tr'
+      ];
 
       if (supportedLangs.contains(systemLocale.languageCode)) {
         initialLocale = systemLocale;
@@ -8417,20 +8811,15 @@ void main() async {
         debugPrint(
             "🌍 Langue du système détectée et appliquée : ${systemLocale.languageCode}");
       } else {
-        // Étape B : Fallback sur l'adresse IP si la langue du système n'est pas supportée
+        // Étape B : Fallback sur l'adresse IP (HTTPS uniquement via IpGeoService)
         debugPrint(
             "⚠️ Langue système non supportée (${systemLocale.languageCode}), tentative via IP...");
-        final response = await http
-            .get(Uri.parse('http://ip-api.com/json?fields=countryCode'))
-            .timeout(const Duration(seconds: 5));
+        final countryCode = await IpGeoService.getCountryCode(fallback: 'US');
+        {
 
-        if (response.statusCode == 200) {
-          final data = json.decode(response.body);
-          final countryCode = data['countryCode'] as String?;
-
-          String inferredLang = 'fr'; // Défaut
+          String inferredLang = 'en'; // Défaut international
           if (countryCode != null) {
-            if (['FR', 'BE', 'CH', 'CA', 'LU', 'MC', 'SN', 'CI', 'CM']
+            if (['FR', 'BE', 'LU', 'MC', 'SN', 'CI', 'CM']
                 .contains(countryCode)) {
               inferredLang = 'fr';
             } else if (['US', 'GB', 'IE', 'AU', 'NZ', 'ZA']
@@ -8439,12 +8828,36 @@ void main() async {
             } else if (['ES', 'MX', 'AR', 'CO', 'PE', 'CL', 'VE']
                 .contains(countryCode)) {
               inferredLang = 'es';
-            } else if (['DE', 'AT'].contains(countryCode)) {
+            } else if (['DE', 'AT', 'CH'].contains(countryCode)) {
               inferredLang = 'de';
-            } else if (['IT', 'VA'].contains(countryCode)) {
+            } else if (['IT', 'VA', 'SM'].contains(countryCode)) {
               inferredLang = 'it';
             } else if (['PT', 'BR'].contains(countryCode)) {
               inferredLang = 'pt';
+            } else if (['NL'].contains(countryCode)) {
+              inferredLang = 'nl';
+            } else if (['PL'].contains(countryCode)) {
+              inferredLang = 'pl';
+            } else if (['UA'].contains(countryCode)) {
+              inferredLang = 'uk';
+            } else if (['SE'].contains(countryCode)) {
+              inferredLang = 'sv';
+            } else if (['DK'].contains(countryCode)) {
+              inferredLang = 'da';
+            } else if (['NO'].contains(countryCode)) {
+              inferredLang = 'no';
+            } else if (['FI'].contains(countryCode)) {
+              inferredLang = 'fi';
+            } else if (['CZ', 'SK'].contains(countryCode)) {
+              inferredLang = 'cs';
+            } else if (['HU'].contains(countryCode)) {
+              inferredLang = 'hu';
+            } else if (['RO', 'MD'].contains(countryCode)) {
+              inferredLang = 'ro';
+            } else if (['GR', 'CY'].contains(countryCode)) {
+              inferredLang = 'el';
+            } else if (['TR'].contains(countryCode)) {
+              inferredLang = 'tr';
             }
           }
           initialLocale = Locale(inferredLang);
@@ -8484,6 +8897,266 @@ void main() async {
   runApp(EcoNavApp(initialLocale: initialLocale));
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// 🔒 SÉCURITÉ GLOBALE : CONTRÔLE DE VERSION & MODE MAINTENANCE
+// ═════════════════════════════════════════════════════════════════════════════
+
+const int CURRENT_APP_BUILD_NUMBER = 1;
+const String CURRENT_APP_VERSION_NAME = "1.0.0";
+
+// URLs officielles des Stores
+const String ANDROID_STORE_URL =
+    "https://play.google.com/store/apps/details?id=com.parrel.walkmoney";
+const String IOS_STORE_URL =
+    "https://apps.apple.com/app/idXXXXXXXXX"; // Remplacer par votre ID App Store réel si applicable
+
+/// Widget enveloppe de sécurité globale (Force Update & Soft Update & Maintenance)
+class ForceUpdateGate extends StatefulWidget {
+  final Widget child;
+  const ForceUpdateGate({super.key, required this.child});
+
+  @override
+  State<ForceUpdateGate> createState() => _ForceUpdateGateState();
+}
+
+class _ForceUpdateGateState extends State<ForceUpdateGate> {
+  bool _hasShownSoftDialog = false;
+
+  void _showSoftUpdateDialog(BuildContext context, String message,
+      String storeUrl, String newVersion) {
+    if (_hasShownSoftDialog) return;
+    _hasShownSoftDialog = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      showDialog(
+        context: context,
+        barrierDismissible: true,
+        builder: (ctx) => AlertDialog(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: Row(
+            children: [
+              const Icon(Icons.system_update_rounded, color: primaryGreen),
+              const SizedBox(width: 10),
+              Expanded(child: Text('updateAvailable'.tr)),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                message.isNotEmpty
+                    ? message
+                    : "${'softUpdateMessageDefault'.tr} ($newVersion)",
+                style: const TextStyle(fontSize: 14, height: 1.4),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text('later'.tr),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: primaryGreen),
+              onPressed: () async {
+                Navigator.pop(ctx);
+                final uri = Uri.parse(storeUrl);
+                if (await canLaunchUrl(uri)) {
+                  await launchUrl(uri, mode: LaunchMode.externalApplication);
+                }
+              },
+              child: Text('updateAction'.tr),
+            ),
+          ],
+        ),
+      );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<DocumentSnapshot>(
+      stream: FirebaseFirestore.instance
+          .collection('config')
+          .doc('app_version')
+          .snapshots(),
+      builder: (context, snapshot) {
+        if (!snapshot.hasData || !snapshot.data!.exists) {
+          return widget.child;
+        }
+
+        final data = snapshot.data!.data() as Map<String, dynamic>? ?? {};
+        final int minRequiredBuildNumber =
+            (data['minRequiredBuildNumber'] as num?)?.toInt() ?? 1;
+        final int latestBuildNumber =
+            (data['latestBuildNumber'] as num?)?.toInt() ?? minRequiredBuildNumber;
+        final bool isMaintenance = data['isMaintenance'] == true;
+        final String updateMessage = data['updateMessage'] ??
+            (isMaintenance
+                ? 'maintenanceMessageDefault'.tr
+                : 'forceUpdateMessageDefault'.tr);
+
+        // Détection automatique du bon Store (iOS vs Android)
+        final String defaultStoreUrl =
+            Platform.isIOS ? IOS_STORE_URL : ANDROID_STORE_URL;
+        final String storeUrl = (Platform.isIOS
+                ? data['storeUrlIos']
+                : data['storeUrlAndroid']) ??
+            data['storeUrl'] ??
+            defaultStoreUrl;
+        final String minVersionName =
+            data['minRequiredVersionName'] ?? 'latestVersionLabel'.tr;
+        final String latestVersionName =
+            data['latestVersionName'] ?? minVersionName;
+
+        // 1. CAS BLOQUANT : Version obsolète ou maintenance activée (Écran complet infranchissable)
+        if (CURRENT_APP_BUILD_NUMBER < minRequiredBuildNumber || isMaintenance) {
+          return ForceUpdateScreen(
+            message: updateMessage,
+            storeUrl: storeUrl,
+            isMaintenance: isMaintenance,
+            minVersion: minVersionName,
+          );
+        }
+
+        // 2. CAS RECOMMANDÉ : Mise à jour disponible mais non obligatoire (Popup alert souple)
+        if (CURRENT_APP_BUILD_NUMBER < latestBuildNumber) {
+          _showSoftUpdateDialog(
+              context, updateMessage, storeUrl, latestVersionName);
+        }
+
+        return widget.child;
+      },
+    );
+  }
+}
+
+/// Écran de blocage total infranchissable (Hard Update & Maintenance)
+class ForceUpdateScreen extends StatelessWidget {
+  final String message;
+  final String storeUrl;
+  final bool isMaintenance;
+  final String minVersion;
+
+  const ForceUpdateScreen({
+    super.key,
+    required this.message,
+    required this.storeUrl,
+    required this.isMaintenance,
+    required this.minVersion,
+  });
+
+  Future<void> _openStore() async {
+    final uri = Uri.parse(storeUrl);
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false, // Empêche tout retour physique ou gestuel
+      child: Scaffold(
+        backgroundColor: Colors.white,
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 28.0),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(24),
+                  decoration: BoxDecoration(
+                    color: (isMaintenance ? Colors.orange : primaryGreen)
+                        .withOpacity(0.12),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    isMaintenance
+                        ? Icons.construction_rounded
+                        : Icons.system_update_rounded,
+                    size: 72,
+                    color: isMaintenance ? Colors.orange : primaryGreen,
+                  ),
+                ),
+                const SizedBox(height: 28),
+                Text(
+                  isMaintenance ? 'maintenanceInProgress'.tr : 'updateRequired'.tr,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.bold,
+                    color: textDark,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  message,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    height: 1.4,
+                    color: Colors.black87,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                if (!isMaintenance)
+                  Chip(
+                    label: Text("${'minVersionRequired'.tr} : $minVersion",
+                        style: const TextStyle(
+                            color: primaryGreen, fontWeight: FontWeight.bold)),
+                    backgroundColor: primaryGreen.withOpacity(0.1),
+                    side: BorderSide.none,
+                  ),
+                const SizedBox(height: 36),
+                if (!isMaintenance)
+                  SizedBox(
+                    width: double.infinity,
+                    height: 52,
+                    child: ElevatedButton.icon(
+                      onPressed: _openStore,
+                      icon: const Icon(
+                        Icons.download_rounded,
+                        color: Colors.white,
+                      ),
+                      label: Text(
+                        'updateNowAction'.tr,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: primaryGreen,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        elevation: 4,
+                      ),
+                    ),
+                  )
+                else
+                  Text(
+                    'thankYouForPatience'.tr,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.grey[600],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class EcoNavApp extends StatelessWidget {
   final Locale initialLocale;
 
@@ -8496,6 +9169,8 @@ class EcoNavApp extends StatelessWidget {
       translations: AppTranslations(),
       locale: initialLocale,
       fallbackLocale: const Locale('fr', 'FR'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
       theme: ThemeData(
         primaryColor: primaryGreen,
         scaffoldBackgroundColor: defisScreenBackground,
@@ -8567,6 +9242,8 @@ class EcoNavApp extends StatelessWidget {
         ),
         useMaterial3: true,
       ),
+      builder: (context, child) =>
+          ForceUpdateGate(child: child ?? const SizedBox.shrink()),
       home: const OnboardingGuard(),
       debugShowCheckedModeBanner: false,
     );
@@ -8617,21 +9294,19 @@ class LeaderboardController extends GetxController {
         }
       }
 
-      final response = await http.get(Uri.parse('http://ip-api.com/json'));
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        final country = data['country'];
-        if (country != null) {
-          await _firestore
-              .collection('users')
-              .doc(userId)
-              .update({'country': country});
-          userCountry.value = country;
-          isLoadingCountry.value = false;
-        }
-      } else {
-        throw Exception('Failed to load country from IP');
+      final country = await IpGeoService.getCountryName(fallback: 'Monde');
+      if (country != 'Monde') {
+        await _firestore
+            .collection('users')
+            .doc(userId)
+            .update({'country': country});
+        await _firestore
+            .collection('public_profiles')
+            .doc(userId)
+            .set({'country': country}, SetOptions(merge: true));
       }
+      userCountry.value = country;
+      isLoadingCountry.value = false;
     } catch (e) {
       print("Erreur de détection du pays: $e");
       userCountry.value = 'Monde';
@@ -8665,6 +9340,233 @@ class LeaderboardController extends GetxController {
   }
 }
 
+/// Nettoie et formate les messages d'erreur (Firebase Functions, Auth, etc.)
+/// en supprimant les balises techniques, codes et stack traces (#0, etc.)
+String cleanErrorMessage(dynamic error, {String? fallback}) {
+  if (error == null) return fallback ?? 'errorOccurred'.tr;
+
+  // 1. FirebaseFunctionsException
+  if (error is FirebaseFunctionsException) {
+    if (error.message != null && error.message!.trim().isNotEmpty) {
+      String msg = error.message!.trim();
+      if (msg.contains('#0')) msg = msg.split('#0').first.trim();
+      return msg;
+    }
+    switch (error.code) {
+      case 'failed-precondition':
+        return 'actionImpossibleVerifyEmail'.tr;
+      case 'permission-denied':
+        return 'actionNotAuthorized'.tr;
+      case 'resource-exhausted':
+        return 'rateLimitReachedWait'.tr;
+      case 'already-exists':
+        return 'alreadyExists'.tr;
+      case 'not-found':
+        return 'itemNotFound'.tr;
+      case 'unauthenticated':
+        return 'reconnectToContinue'.tr;
+      default:
+        return "${'serverError'.tr} (${error.code}).";
+    }
+  }
+
+  // 2. FirebaseAuthException
+  if (error is FirebaseAuthException) {
+    if (error.message != null && error.message!.trim().isNotEmpty) {
+      String msg = error.message!.trim();
+      if (msg.contains('#0')) msg = msg.split('#0').first.trim();
+      return msg;
+    }
+    switch (error.code) {
+      case 'too-many-requests':
+        return 'tooManyAttemptsWait'.tr;
+      case 'network-request-failed':
+        return 'networkErrorCheckConnection'.tr;
+      default:
+        return error.code;
+    }
+  }
+
+  // 3. Exception générale ou chaîne
+  String raw = error.toString().trim();
+
+  // Nettoyage de la stack trace
+  if (raw.contains('#0')) {
+    raw = raw.split('#0').first.trim();
+  }
+
+  // Nettoyage des balises de code [firebase_functions/...] ou [cloud_firestore/...]
+  raw = raw.replaceAll(RegExp(r'\[.*?\]'), '').trim();
+
+  // Nettoyage des préfixes Dart
+  if (raw.startsWith('Exception:')) {
+    raw = raw.substring('Exception:'.length).trim();
+  }
+  if (raw.startsWith('Error:')) {
+    raw = raw.substring('Error:'.length).trim();
+  }
+
+  return raw.isNotEmpty ? raw : (fallback ?? 'errorOccurred'.tr);
+}
+
+Map<String, dynamic> calculateUserLevel(int totalLame) {
+  int currentLevel = 1;
+  int lameNeeded = 500; // Pour le niveau 2
+  int totalLameForCurrentLevel = 0;
+
+  while (totalLame >= totalLameForCurrentLevel + lameNeeded &&
+      currentLevel < 50) {
+    totalLameForCurrentLevel += lameNeeded;
+    currentLevel++;
+    lameNeeded = (lameNeeded * 1.20).round(); // +20% à chaque niveau
+  }
+
+  int lameForNextLevel = totalLameForCurrentLevel + lameNeeded;
+  double progressToNextLevel = 0.0;
+  if (currentLevel < 50) {
+    int lameInCurrentLevel = totalLame - totalLameForCurrentLevel;
+    progressToNextLevel = lameInCurrentLevel / lameNeeded;
+    progressToNextLevel = progressToNextLevel.clamp(0.0, 1.0);
+  }
+
+  return {
+    'currentLevel': currentLevel,
+    'lameForCurrentLevel': totalLameForCurrentLevel,
+    'lameForNextLevel': lameForNextLevel,
+    'progressToNextLevel': progressToNextLevel,
+  };
+}
+
+void showLevelsRewardsDialog(BuildContext context) {
+  showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (ctx) => Container(
+      height: MediaQuery.of(context).size.height * 0.8,
+      decoration: const BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('levelRewards'.tr,
+                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.bold, color: primaryGreen)),
+                    const SizedBox(height: 4),
+                    Text(
+                      'levelsVipSubtitle'.tr,
+                      style: const TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
+                  ],
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, color: Colors.grey),
+                  onPressed: () => Navigator.pop(ctx),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: ListView.builder(
+              itemCount: 50,
+              itemBuilder: (ctx, index) {
+                int level = index + 1;
+                double multiplier = 1.0 + (level * 0.01);
+                String rewardText =
+                    "${'gainMultiplierColon'.tr} x${multiplier.toStringAsFixed(2)}";
+                bool isVipLevel = level == 30;
+                bool isMax = level == 50;
+
+                Color badgeBg = isMax
+                    ? accentGold
+                    : (isVipLevel ? Colors.blue : primaryGreen.withOpacity(0.15));
+                Color badgeTextColor = (isMax || isVipLevel) ? Colors.white : primaryGreen;
+
+                return ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: badgeBg,
+                    child: isVipLevel
+                        ? const Icon(Icons.military_tech, color: Colors.white, size: 20)
+                        : (isMax
+                            ? const Icon(Icons.star, color: Colors.white, size: 20)
+                            : Text('$level',
+                                style: TextStyle(
+                                    color: badgeTextColor,
+                                    fontWeight: FontWeight.bold))),
+                  ),
+                  title: Row(
+                    children: [
+                      Text("${'level'.tr} $level",
+                          style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: isMax
+                                  ? accentGold
+                                  : (isVipLevel ? Colors.blue.shade800 : textDark))),
+                      if (isVipLevel) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: Colors.blue,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            'freeVipBadge'.tr,
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ],
+                      if (isMax) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: accentGold,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            'maxLevelBadge'.tr,
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  subtitle: Text(
+                      isMax
+                          ? "$rewardText\n👑 Niveau Maximum Débloqué !"
+                          : (isVipLevel
+                              ? "$rewardText\n🌟 Statut VIP & Premium gratuit débloqué à vie !"
+                              : rewardText),
+                      style: TextStyle(
+                          color: isMax
+                              ? accentGold
+                              : (isVipLevel ? Colors.blue.shade700 : Colors.grey.shade700))),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 class LeaderboardScreen extends StatelessWidget {
   const LeaderboardScreen({Key? key}) : super(key: key);
 
@@ -8673,8 +9575,10 @@ class LeaderboardScreen extends StatelessWidget {
     final controller = Get.put(LeaderboardController());
 
     return Obx(() {
+      // ⚠️ La collection 'users' est privée (règles Firestore) : le classement
+      // lit uniquement les profils publics anonymisés.
       Query<Map<String, dynamic>> query = _firestore
-          .collection('users')
+          .collection('public_profiles')
           .orderBy('total_lame_earned', descending: true)
           .limit(100);
 
@@ -8710,16 +9614,16 @@ class LeaderboardScreen extends StatelessWidget {
                   'country': Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 20),
                     child: Text(controller.isLoadingCountry.value
-                        ? 'Mon Pays'
+                        ? 'leaderboardNational'.tr
                         : controller.userCountry.value),
                   ),
-                  'world': const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 20),
-                    child: Text('Monde'),
+                  'world': Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    child: Text('leaderboardGlobal'.tr),
                   ),
                   'friends': Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 20),
-                    child: Text('Amis (${controller.friendIds.length})'),
+                    child: Text("${'friends'.tr} (${controller.friendIds.length})"),
                   ),
                 },
               ),
@@ -8728,7 +9632,7 @@ class LeaderboardScreen extends StatelessWidget {
               child: (controller.selectedFilter.value == 'friends' &&
                       controller.friendIds.isEmpty)
                   ? Center(
-                      child: Text("Vous n'avez pas encore d'amis.",
+                      child: Text('noFriendsYet'.tr,
                           style: Theme.of(context).textTheme.bodyLarge))
                   : (controller.selectedFilter.value == 'world')
                       ? _buildAggregatedLeaderboard(context)
@@ -8745,7 +9649,7 @@ class LeaderboardScreen extends StatelessWidget {
                             }
                             if (snapshot.hasError) {
                               return Center(
-                                  child: Text('Erreur: ${snapshot.error}',
+                                  child: Text("${'error'.tr}: ${snapshot.error}",
                                       style:
                                           const TextStyle(color: Colors.red)));
                             }
@@ -8879,7 +9783,7 @@ class LeaderboardScreen extends StatelessWidget {
 
           if (entriesList.isEmpty) {
             return Center(
-                child: Text('Aucun joueur dans ce classement.',
+                child: Text('noPlayersInLeaderboard'.tr,
                     style: Theme.of(context).textTheme.bodyLarge));
           }
 
@@ -8959,73 +9863,21 @@ class LeaderboardScreen extends StatelessWidget {
         }
 
         return Center(
-            child: Text('Aucun joueur dans ce classement.',
+            child: Text('noPlayersInLeaderboard'.tr,
                 style: Theme.of(context).textTheme.bodyLarge));
       },
     );
   }
 
-  void _showLevelsRewardsDialog(BuildContext context) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => Container(
-        height: MediaQuery.of(context).size.height * 0.8,
-        decoration: const BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.all(20),
-              child: Text("Récompenses de Niveaux",
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.bold, color: primaryGreen)),
-            ),
-            Expanded(
-              child: ListView.builder(
-                itemCount: 100,
-                itemBuilder: (ctx, index) {
-                  int level = index + 1;
-                  double multiplier = 1.0 + (level * 0.01);
-                  String rewardText =
-                      "Multiplicateur de Lames : x${multiplier.toStringAsFixed(2)}";
-                  bool isMax = level == 100;
-                  return ListTile(
-                    leading: CircleAvatar(
-                      backgroundColor:
-                          isMax ? accentGold : primaryGreen.withOpacity(0.2),
-                      child: Text('$level',
-                          style: TextStyle(
-                              color: isMax ? Colors.white : primaryGreen,
-                              fontWeight: FontWeight.bold)),
-                    ),
-                    title: Text("Niveau $level",
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: isMax ? accentGold : textDark)),
-                    subtitle: Text(
-                        isMax
-                            ? "$rewardText\n🌟 Abonnement Premium Gratuit Débloqué !"
-                            : rewardText,
-                        style:
-                            TextStyle(color: isMax ? accentGold : Colors.grey)),
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  void _showLevelsRewardsDialog(BuildContext context) => showLevelsRewardsDialog(context);
+
 
   void _showUserProfileDialog(
       BuildContext context, UserProfile userProfile, LeaderboardEntry entry) {
     final currentUserId = FirebaseAuth.instance.currentUser?.uid;
     final isOwnProfile = currentUserId == userProfile.id;
-    final isFriend = userProfile.friendIds.contains(currentUserId);
+    final lbController = Get.find<LeaderboardController>();
+    final isFriend = lbController.friendIds.contains(userProfile.id);
 
     showModalBottomSheet(
       context: context,
@@ -9095,7 +9947,7 @@ class LeaderboardScreen extends StatelessWidget {
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
-                                      Text('Niveau ${entry.userLevel}',
+                                      Text("${'level'.tr} ${entry.userLevel}",
                                           style: const TextStyle(
                                               fontSize: 14,
                                               color: Colors.white,
@@ -9133,7 +9985,7 @@ class LeaderboardScreen extends StatelessWidget {
                       ),
                       const SizedBox(height: 25),
                       if (userProfile.unlockedBadges.isNotEmpty) ...[
-                        const Text('Badges débloqués',
+                        Text('unlockedBadges'.tr,
                             style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.bold,
@@ -9176,7 +10028,7 @@ class LeaderboardScreen extends StatelessWidget {
                       Row(mainAxisAlignment: MainAxisAlignment.end, children: [
                         TextButton(
                             onPressed: () => Navigator.pop(ctx),
-                            child: const Text('Fermer',
+                            child: Text('close'.tr,
                                 style: TextStyle(color: Colors.grey))),
                         if (!isOwnProfile) ...[
                           const SizedBox(width: 10),
@@ -9187,28 +10039,29 @@ class LeaderboardScreen extends StatelessWidget {
                                   foregroundColor: Colors.red,
                                   elevation: 0),
                               icon: const Icon(Icons.person_remove),
-                              label: const Text('Retirer'),
+                              label: Text('removeFriendAction'.tr),
                               onPressed: () async {
-                                await _firestore
-                                    .collection('users')
-                                    .doc(currentUserId)
-                                    .update({
-                                  'friend_ids':
-                                      FieldValue.arrayRemove([userProfile.id]),
-                                });
-                                await _firestore
-                                    .collection('users')
-                                    .doc(userProfile.id)
-                                    .update({
-                                  'friend_ids':
-                                      FieldValue.arrayRemove([currentUserId!]),
-                                });
-                                Navigator.pop(ctx);
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                        content: Text(
-                                            '${userProfile.username} retiré'),
-                                        backgroundColor: Colors.green));
+                                try {
+                                  await FirebaseFunctions.instance
+                                      .httpsCallable('removeFriend')
+                                      .call({'friendId': userProfile.id});
+                                  await lbController.fetchFriendIds();
+                                  if (ctx.mounted) Navigator.pop(ctx);
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(
+                                            content: Text(
+                                                '${userProfile.username} ${"friendRemoved".tr}'),
+                                            backgroundColor: Colors.green));
+                                  }
+                                } catch (e) {
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(
+                                            content: Text('${"error".tr}: $e'),
+                                            backgroundColor: Colors.red));
+                                  }
+                                }
                               },
                             )
                           else if (hasSentRequest)
@@ -9218,28 +10071,9 @@ class LeaderboardScreen extends StatelessWidget {
                                   foregroundColor: Colors.orange,
                                   elevation: 0),
                               icon: const Icon(Icons.hourglass_top),
-                              label: const Text('En attente'),
-                              onPressed: () async {
-                                await _firestore
-                                    .collection('users')
-                                    .doc(currentUserId)
-                                    .update({
-                                  'friend_requests_sent':
-                                      FieldValue.arrayRemove([userProfile.id]),
-                                });
-                                await _firestore
-                                    .collection('users')
-                                    .doc(userProfile.id)
-                                    .update({
-                                  'friend_requests_received':
-                                      FieldValue.arrayRemove([currentUserId!]),
-                                });
-                                setState(() {});
+                              label: Text('pending'.tr),
+                              onPressed: () {
                                 Navigator.pop(ctx);
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                        content: Text('✅ Demande annulée'),
-                                        backgroundColor: Colors.green));
                               },
                             )
                           else if (hasReceivedRequest)
@@ -9251,34 +10085,29 @@ class LeaderboardScreen extends StatelessWidget {
                                       foregroundColor: Colors.white,
                                       elevation: 0),
                                   icon: const Icon(Icons.person_add_alt_1),
-                                  label: const Text('Accepter'),
+                                  label: Text('acceptFriendRequest'.tr),
                                   onPressed: () async {
-                                    await _firestore
-                                        .collection('users')
-                                        .doc(currentUserId)
-                                        .update({
-                                      'friend_ids': FieldValue.arrayUnion(
-                                          [userProfile.id]),
-                                      'friend_requests_received':
-                                          FieldValue.arrayRemove(
-                                              [userProfile.id]),
-                                    });
-                                    await _firestore
-                                        .collection('users')
-                                        .doc(userProfile.id)
-                                        .update({
-                                      'friend_ids': FieldValue.arrayUnion(
-                                          [currentUserId!]),
-                                      'friend_requests_sent':
-                                          FieldValue.arrayRemove(
-                                              [currentUserId]),
-                                    });
-                                    Navigator.pop(ctx);
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(
-                                            content: Text(
-                                                '${userProfile.username} ajouté'),
-                                            backgroundColor: Colors.green));
+                                    try {
+                                      await FirebaseFunctions.instance
+                                          .httpsCallable('acceptFriendRequest')
+                                          .call({'friendId': userProfile.id});
+                                      await lbController.fetchFriendIds();
+                                      if (ctx.mounted) Navigator.pop(ctx);
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(
+                                                content: Text(
+                                                    '${userProfile.username} ${"friendAdded".tr}'),
+                                                backgroundColor: Colors.green));
+                                      }
+                                    } catch (e) {
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(
+                                                content: Text('${"error".tr}: $e'),
+                                                backgroundColor: Colors.red));
+                                      }
+                                    }
                                   },
                                 ),
                                 const SizedBox(width: 8),
@@ -9289,27 +10118,25 @@ class LeaderboardScreen extends StatelessWidget {
                                       elevation: 0),
                                   child: const Icon(Icons.close),
                                   onPressed: () async {
-                                    await _firestore
-                                        .collection('users')
-                                        .doc(currentUserId)
-                                        .update({
-                                      'friend_requests_received':
-                                          FieldValue.arrayRemove(
-                                              [userProfile.id]),
-                                    });
-                                    await _firestore
-                                        .collection('users')
-                                        .doc(userProfile.id)
-                                        .update({
-                                      'friend_requests_sent':
-                                          FieldValue.arrayRemove(
-                                              [currentUserId!]),
-                                    });
-                                    Navigator.pop(ctx);
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(
-                                            content: Text('Demande refusée'),
-                                            backgroundColor: Colors.green));
+                                    try {
+                                      await FirebaseFunctions.instance
+                                          .httpsCallable('rejectFriendRequest')
+                                          .call({'friendId': userProfile.id});
+                                      if (ctx.mounted) Navigator.pop(ctx);
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(
+                                                content: Text('requestRejected'.tr),
+                                                backgroundColor: Colors.green));
+                                      }
+                                    } catch (e) {
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(
+                                                content: Text('${"error".tr}: $e'),
+                                                backgroundColor: Colors.red));
+                                      }
+                                    }
                                   },
                                 ),
                               ],
@@ -9321,28 +10148,27 @@ class LeaderboardScreen extends StatelessWidget {
                                   foregroundColor: Colors.white,
                                   elevation: 0),
                               icon: const Icon(Icons.person_add),
-                              label: const Text('Ajouter'),
+                              label: Text('addFriendAction'.tr),
                               onPressed: () async {
-                                await _firestore
-                                    .collection('users')
-                                    .doc(currentUserId)
-                                    .update({
-                                  'friend_requests_sent':
-                                      FieldValue.arrayUnion([userProfile.id]),
-                                });
-                                await _firestore
-                                    .collection('users')
-                                    .doc(userProfile.id)
-                                    .update({
-                                  'friend_requests_received':
-                                      FieldValue.arrayUnion([currentUserId!]),
-                                });
-                                setState(() {});
-                                Navigator.pop(ctx);
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                        content: Text('✅ Demande envoyée!'),
-                                        backgroundColor: Colors.green));
+                                try {
+                                  await FirebaseFunctions.instance
+                                      .httpsCallable('sendFriendRequest')
+                                      .call({'friendId': userProfile.id});
+                                  if (ctx.mounted) Navigator.pop(ctx);
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(
+                                            content: Text("✅ ${'requestSent'.tr}"),
+                                            backgroundColor: Colors.green));
+                                  }
+                                } catch (e) {
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(
+                                            content: Text('${"error".tr}: $e'),
+                                            backgroundColor: Colors.red));
+                                  }
+                                }
                               },
                             ),
                         ],
@@ -9442,6 +10268,8 @@ class _MainScreenControllerState extends State<MainScreenController>
   final TextEditingController _originController = TextEditingController();
   String? get _currentUserId => _firebaseAuth.currentUser?.uid;
 
+  StreamSubscription? _userReturnedHomeSub;
+
   @override
   void initState() {
     super.initState();
@@ -9462,12 +10290,10 @@ class _MainScreenControllerState extends State<MainScreenController>
     _requestNotificationPermissions();
     _fetchWeather();
 
-    // Charger les validations en attente depuis SharedPreferences (persistance entre sessions)
-    _loadPendingValidations();
-
     // Écouter le service background pour le retour domicile
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-      FlutterBackgroundService().on('user_returned_home').listen((event) {
+      _userReturnedHomeSub =
+          FlutterBackgroundService().on('user_returned_home').listen((event) {
         if (mounted) {
           setState(() {
             // Vider les validations non-premium (le service a déjà nettoyé les prefs)
@@ -9481,6 +10307,7 @@ class _MainScreenControllerState extends State<MainScreenController>
 
   @override
   void dispose() {
+    _userReturnedHomeSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _destinationController.dispose();
     _originController.dispose();
@@ -9584,6 +10411,23 @@ class _MainScreenControllerState extends State<MainScreenController>
 // Remplacez votre fonction existante par celle-ci
 // -----------------------------------------------------------
 
+  bool _hasSyncedBadgesOnStart = false;
+
+  void _triggerInitialBadgeSync() {
+    if (_hasSyncedBadgesOnStart || _currentUserId == null) return;
+    _hasSyncedBadgesOnStart = true;
+    FirebaseFunctions.instanceFor(region: 'us-central1')
+        .httpsCallable('syncUserBadgesAndStats')
+        .call()
+        .then((res) {
+      if (mounted) {
+        _fetchUserProfileData();
+      }
+    }).catchError((e) {
+      debugPrint("Initial badge sync: $e");
+    });
+  }
+
   Future<void> _fetchUserProfileData() async {
     if (_currentUserId == null) return;
     try {
@@ -9603,6 +10447,9 @@ class _MainScreenControllerState extends State<MainScreenController>
         if (mounted) {
           setState(() => _userProfile = updatedProfile);
         }
+
+        // Synchroniser et rattraper les badges rétroactivement depuis le serveur
+        _triggerInitialBadgeSync();
       } else {
         // Création nouveau profil (code existant...)
         fb_auth.User? currentUserAuth = _firebaseAuth.currentUser;
@@ -9650,10 +10497,24 @@ class _MainScreenControllerState extends State<MainScreenController>
   }
 
   Future<void> _fetchWeather({latlong.LatLng? location}) async {
-    final double lat = location?.latitude ?? 45.75;
-    final double lon = location?.longitude ?? 4.85;
-    final String cityNameForDisplay =
-        location != null ? "Adresse définie" : "Lyon";
+    double lat = location?.latitude ?? 45.75;
+    double lon = location?.longitude ?? 4.85;
+    String cityNameForDisplay = location != null ? "Adresse définie" : "Lyon";
+
+    if (location == null) {
+      try {
+        final perm = await Geolocator.checkPermission();
+        if (perm == LocationPermission.always ||
+            perm == LocationPermission.whileInUse) {
+          final pos = await Geolocator.getLastKnownPosition() ??
+              await Geolocator.getCurrentPosition()
+                  .timeout(const Duration(seconds: 4));
+          lat = pos.latitude;
+          lon = pos.longitude;
+          cityNameForDisplay = "Position actuelle";
+        }
+      } catch (_) {}
+    }
 
     if (lat.isNaN || lat.isInfinite || lon.isNaN || lon.isInfinite) {
       print(
@@ -9684,6 +10545,7 @@ class _MainScreenControllerState extends State<MainScreenController>
 
   Future<void> _fetchInitialData() async {
     await _fetchUserProfileData();
+    await _loadPendingValidations();
     if (_userProfile?.homeAddressCoordinates != null) {
       _fetchWeather(location: _userProfile!.homeAddressCoordinates!);
     } else {
@@ -9695,6 +10557,13 @@ class _MainScreenControllerState extends State<MainScreenController>
       {bool isNewUser = false}) async {
     fb_auth.User? currentUserAuth = _firebaseAuth.currentUser;
     if (currentUserAuth == null) return profile;
+
+    // Ne réclame la récompense quotidienne que si l'e-mail est vérifié (exigé par les Cloud Functions)
+    if (currentUserAuth.email != null && !currentUserAuth.emailVerified) {
+      print(
+          'emailNotVerifiedDailyReward'.tr);
+      return profile;
+    }
 
     DateTime now = DateTime.now();
     UserProfile tempUpdatedProfile = profile;
@@ -9796,12 +10665,12 @@ class _MainScreenControllerState extends State<MainScreenController>
       lastAdPointDecayTime: () => Timestamp.fromDate(now),
     );
 
-    // Persister la décroissance dans user_stats
+    // Persister la décroissance via le serveur (écriture directe interdite par les règles)
     try {
-      _firestore.collection('user_stats').doc(_currentUserId).set({
-        'ad_points': currentPoints,
-        'last_ad_point_decay_time': Timestamp.fromDate(now),
-      }, SetOptions(merge: true));
+      await FirebaseFunctions.instance
+          .httpsCallable('syncAdPointDecay')
+          .call()
+          .timeout(const Duration(seconds: 8));
     } catch (e) {
       debugPrint("Erreur persistance décroissance ad points: $e");
     }
@@ -9829,7 +10698,7 @@ class _MainScreenControllerState extends State<MainScreenController>
   }
 
   // MODIFIÉ: Centralisation de l'ajout de points ET de l'historique
-  void _addLame(
+  Future<void> _addLame(
     int amountToAdd, {
     String? source,
     bool isSpecialBonus = false,
@@ -9839,6 +10708,8 @@ class _MainScreenControllerState extends State<MainScreenController>
     String? challengeId,
     String? tripId,
     Map<String, dynamic>? tripMetadata,
+    Map<String, dynamic>? userLocation,
+    Map<String, dynamic>? poiLocation,
   }) async {
     if (_userProfile == null || _currentUserId == null || amountToAdd <= 0) {
       return;
@@ -9849,8 +10720,8 @@ class _MainScreenControllerState extends State<MainScreenController>
     if (user == null) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text("Session expirée. Veuillez vous reconnecter."),
+          SnackBar(
+          content: Text('sessionExpiredReconnect'.tr),
             backgroundColor: Colors.red,
           ),
         );
@@ -9866,8 +10737,8 @@ class _MainScreenControllerState extends State<MainScreenController>
       debugPrint("⚠️ Échec critique du rafraîchissement du token : $e");
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text("Erreur de connexion. Veuillez vous reconnecter."),
+          SnackBar(
+          content: Text('connectionErrorReconnect'.tr),
             backgroundColor: Colors.red,
           ),
         );
@@ -9883,12 +10754,15 @@ class _MainScreenControllerState extends State<MainScreenController>
         'amountToAdd': amountToAdd,
         'source': sourceText,
         'isSpecialBonus': isSpecialBonus || amountToAdd > 500,
+        'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
       };
       if (distanceMeters != null) payload['distanceMeters'] = distanceMeters;
       if (durationSeconds != null) payload['durationSeconds'] = durationSeconds;
       if (travelMode != null) payload['travelMode'] = travelMode;
       if (challengeId != null) payload['challengeId'] = challengeId;
       if (tripId != null) payload['tripId'] = tripId;
+      if (userLocation != null) payload['userLocation'] = userLocation;
+      if (poiLocation != null) payload['poiLocation'] = poiLocation;
       if (tripMetadata != null) {
         payload['avgSpeedKmh'] = tripMetadata['avgSpeedKmh'];
         payload['cheatDetected'] = tripMetadata['cheatDetected'];
@@ -9897,10 +10771,39 @@ class _MainScreenControllerState extends State<MainScreenController>
         payload['endLocation'] = tripMetadata['endLocation'];
       }
 
-      await callable.call(payload);
+      final HttpsCallableResult result = await callable.call(payload);
+      final resData = result.data as Map<dynamic, dynamic>?;
 
       // Synchroniser le profil directement depuis Firestore (source de vérité)
       await _fetchUserProfileData();
+
+      // Célébration des nouveaux badges débloqués par le serveur
+      if (resData != null && resData['newlyUnlockedBadges'] != null) {
+        final List<dynamic> badges =
+            resData['newlyUnlockedBadges'] as List<dynamic>;
+        for (var badgeId in badges) {
+          final achievement = Achievement.all.firstWhere(
+            (a) => a.id == badgeId,
+            orElse: () => Achievement(
+              id: badgeId.toString(),
+              title: 'newAchievement'.tr,
+              description: '',
+              icon: '🏅',
+              requirement: '',
+            ),
+          );
+          if (mounted) {
+            Get.snackbar(
+              "${'newBadge'.tr} ! ${achievement.icon}",
+              "${'congratulationsUnlockedBadge'.tr} '${achievement.title}' !",
+              backgroundColor: Colors.amber,
+              colorText: Colors.black,
+              duration: const Duration(seconds: 5),
+              snackPosition: SnackPosition.TOP,
+            );
+          }
+        }
+      }
 
       // Vérifier si l'utilisateur atteint le niveau 30 (Premium gratuit)
       final newTotalLame = _userProfile?.totalLameEarned ?? 0;
@@ -9910,9 +10813,9 @@ class _MainScreenControllerState extends State<MainScreenController>
       if (newLevel >= 30 && (_userProfile?.isVip ?? false)) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                  "🎉 Félicitations ! Vous avez débloqué le Premium gratuit (Niveau 30+) !"),
+            SnackBar(
+          content: Text(
+                  'premiumFreeUnlockedLevel30'.tr),
               backgroundColor: accentGold,
               duration: Duration(seconds: 5),
             ),
@@ -9923,16 +10826,25 @@ class _MainScreenControllerState extends State<MainScreenController>
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("+$amountToAdd Lames ! (Source: $sourceText)"),
+            content: Text("+$amountToAdd ${'lames'.tr} ! ($sourceText)"),
             backgroundColor: Colors.green,
           ),
         );
+        if (tripId != null || challengeId != null) {
+          Future.delayed(const Duration(milliseconds: 900), () {
+            if (mounted) maybeShowAppRatingDialog(context);
+          });
+        }
       }
     } catch (e) {
       print("Error updating Lame points and history: $e");
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("Erreur sauvegarde Lames: $e")),
+          SnackBar(
+            content: Text(cleanErrorMessage(e,
+                fallback: "Erreur lors de la sauvegarde des Lames")),
+            backgroundColor: Colors.red,
+          ),
         );
       }
     }
@@ -9948,7 +10860,7 @@ class _MainScreenControllerState extends State<MainScreenController>
         currentLevel < 50) {
       totalLameForCurrentLevel += lameNeeded;
       currentLevel++;
-      lameNeeded *= 2; // Double à chaque niveau
+      lameNeeded = (lameNeeded * 1.20).round(); // +20% à chaque niveau
     }
 
     // Calculer les Lame nécessaires pour le niveau suivant
@@ -9985,7 +10897,8 @@ class _MainScreenControllerState extends State<MainScreenController>
         builder: (context, scrollController) => ProfileBottomSheet(
           userProfile: _userProfile!,
           onOpenShop: _openShop,
-          scrollController: scrollController, // Passe le contrôleur !
+          scrollController: scrollController,
+          onProfileModified: _fetchUserProfileData,
         ),
       ),
     );
@@ -10053,7 +10966,7 @@ class _MainScreenControllerState extends State<MainScreenController>
       });
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text("Achat réussi ! -${cost} Lame Points."),
+          content: Text("${'purchaseSuccessful'.tr} -${cost} Lame Points."),
           backgroundColor: Colors.green,
         ));
       }
@@ -10065,7 +10978,8 @@ class _MainScreenControllerState extends State<MainScreenController>
       print("Error processing shop purchase: $e");
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text("Erreur lors de l'achat: $e"),
+          content: Text(cleanErrorMessage(e,
+              fallback: 'errorStorePurchase'.tr)),
           backgroundColor: Colors.red,
         ));
       }
@@ -10077,19 +10991,51 @@ class _MainScreenControllerState extends State<MainScreenController>
     if (_userProfile == null || _currentUserId == null) return;
     try {
       final userChallengeData = challenge.toUserChallengeMap(_currentUserId!);
+      // Les règles Firestore interdisent au client d'écrire 'rewardClaimed' :
+      // le serveur (validateTrip) le positionne lors du crédit des Lames.
+      final bool isClaiming = challenge.status == ChallengeStatus.rewardClaimed;
+      if (isClaiming) {
+        userChallengeData['status'] = 'completedPendingReward';
+        userChallengeData.remove('reward_already_credited');
+      }
       final userChallengeDocRef = _firestore
           .collection('user_challenges')
           .doc('${_currentUserId}_${challenge.id}');
-      await userChallengeDocRef.set(userChallengeData, SetOptions(merge: true));
+      final bool isSuperDefiBonusDoc = challenge.title.contains("BONUS FINAL");
+      if (!(isClaiming && isSuperDefiBonusDoc)) {
+        await userChallengeDocRef.set(userChallengeData, SetOptions(merge: true));
+      }
 
       if (challenge.status == ChallengeStatus.rewardClaimed) {
         final bool isSuperDefiBonus = challenge.title.contains("BONUS FINAL");
 
-        _addLame(
+        Map<String, dynamic>? userLoc;
+        Map<String, dynamic>? poiLoc;
+        if (challenge.latitude != null && challenge.longitude != null) {
+          poiLoc = {
+            'latitude': challenge.latitude,
+            'longitude': challenge.longitude,
+          };
+          try {
+            final pos = await Geolocator.getLastKnownPosition() ??
+                await Geolocator.getCurrentPosition()
+                    .timeout(const Duration(seconds: 3));
+            userLoc = {
+              'latitude': pos.latitude,
+              'longitude': pos.longitude,
+            };
+          } catch (_) {
+            userLoc = poiLoc;
+          }
+        }
+
+        await _addLame(
           rewardAmount,
           source: "Défi: ${challenge.title}",
           challengeId: isSuperDefiBonus ? null : challenge.id,
           isSpecialBonus: isSuperDefiBonus,
+          userLocation: userLoc,
+          poiLocation: poiLoc,
         );
       }
       if (mounted) setState(() {});
@@ -10097,7 +11043,7 @@ class _MainScreenControllerState extends State<MainScreenController>
       print("Error updating user_challenge: $e");
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text("Erreur sauvegarde défi: $e")));
+            SnackBar(content: Text("${'errorSavingChallenge'.tr}: $e")));
       }
     }
   }
@@ -10180,12 +11126,12 @@ class _MainScreenControllerState extends State<MainScreenController>
                 IconButton(
                   icon: const Icon(Icons.account_circle_rounded,
                       color: primaryGreen),
-                  tooltip: "Mon Profil",
+                  tooltip: 'myProfile'.tr,
                   onPressed: _openProfile,
                 ),
                 IconButton(
                   icon: const Icon(Icons.logout, color: textGrey),
-                  tooltip: "Déconnexion",
+                  tooltip: 'logout'.tr,
                   onPressed: () async {
                     await _firebaseAuth.signOut();
                   },
@@ -10200,7 +11146,7 @@ class _MainScreenControllerState extends State<MainScreenController>
             userProfile: _userProfile!,
             weatherData: _currentWeatherData,
             currentWeatherTextForHome:
-                _currentWeatherData?.toSummaryString() ?? "Chargement météo...",
+                _currentWeatherData?.toSummaryString() ?? 'loadingWeather'.tr,
             addLamePoints: _addLame,
             onFetchWeatherWithLocation: (location) =>
                 _fetchWeather(location: location),
@@ -10239,8 +11185,8 @@ class _MainScreenControllerState extends State<MainScreenController>
               weatherData: _currentWeatherData,
             )
           else
-            const Center(
-                child: Text("Utilisateur non connecté pour voir les défis.")),
+            Center(
+                child: Text('mustBeConnected'.tr)),
           StoresScreen(
             ecoStores: _ecoStores,
             onStartTrip: _handleStartStoreTrip,
@@ -10258,14 +11204,17 @@ class _MainScreenControllerState extends State<MainScreenController>
           if (index == 0) {}
         },
         type: BottomNavigationBarType.fixed,
-        items: const [
-          BottomNavigationBarItem(icon: Icon(Icons.home_filled), label: 'Home'),
+        items: [
           BottomNavigationBarItem(
-              icon: Icon(Icons.leaderboard_rounded), label: 'Classement'),
+              icon: const Icon(Icons.home_filled), label: 'home'.tr),
           BottomNavigationBarItem(
-              icon: Icon(Icons.extension_rounded), label: 'Défis'),
+              icon: const Icon(Icons.leaderboard_rounded),
+              label: 'leaderboard'.tr),
           BottomNavigationBarItem(
-              icon: Icon(Icons.storefront_rounded), label: 'Magasins'),
+              icon: const Icon(Icons.extension_rounded),
+              label: 'challenges'.tr),
+          BottomNavigationBarItem(
+              icon: const Icon(Icons.storefront_rounded), label: 'stores'.tr),
         ],
       ),
     );
@@ -10298,7 +11247,7 @@ class LameHistorySheet extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
       child: Column(
         children: [
-          Text("Historique des Lames",
+          Text('lameHistory'.tr,
               style: Theme.of(context).textTheme.headlineMedium),
           const SizedBox(height: 16),
           Expanded(
@@ -10310,11 +11259,11 @@ class LameHistorySheet extends StatelessWidget {
                       child: CircularProgressIndicator(color: primaryGreen));
                 }
                 if (snapshot.hasError) {
-                  return Center(child: Text("Erreur: ${snapshot.error}"));
+                  return Center(child: Text("${'error'.tr}: ${snapshot.error}"));
                 }
                 if (!snapshot.hasData || snapshot.data!.isEmpty) {
-                  return const Center(
-                      child: Text("Aucun historique de gain pour le moment."));
+                  return Center(
+                      child: Text('noLameHistoryYet'.tr));
                 }
 
                 final historyDocs = snapshot.data!;
@@ -10326,11 +11275,14 @@ class LameHistorySheet extends StatelessWidget {
                   itemBuilder: (context, index) {
                     final data =
                         historyDocs[index].data() as Map<String, dynamic>;
-                    final amount = data['amount'] as int? ?? 0;
+                    final amount = (data['amount'] as num?)?.toInt() ??
+                        (data['points'] as num?)?.toInt() ??
+                        0;
                     final source =
                         data['source'] as String? ?? 'Source inconnue';
                     final timestamp =
-                        (data['timestamp'] as Timestamp?)?.toDate();
+                        (data['timestamp'] as Timestamp?)?.toDate() ??
+                            (data['created_at'] as Timestamp?)?.toDate();
 
                     return ListTile(
                       leading: CircleAvatar(
@@ -10389,6 +11341,7 @@ class _ChallengeTimerHeaderState extends State<ChallengeTimerHeader> {
   Timer? _timer;
   String _displayString = "--j --h --m --s";
 
+
   @override
   void initState() {
     super.initState();
@@ -10439,7 +11392,7 @@ class _ChallengeTimerHeaderState extends State<ChallengeTimerHeader> {
     int hours = d.inHours.remainder(24);
     int minutes = d.inMinutes.remainder(60);
     int seconds = d.inSeconds.remainder(60);
-    return "${days}j ${hours}h ${minutes}m ${seconds}s";
+    return "${days}${'dayLetter'.tr} ${hours}h ${minutes}m ${seconds}s";
   }
 
   @override
@@ -10454,8 +11407,8 @@ class _ChallengeTimerHeaderState extends State<ChallengeTimerHeader> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text(
-              "PROCHAINS DÉFIS :",
+            Text(
+              'nextChallengesColon'.tr,
               style: TextStyle(
                   color: Colors.white70,
                   fontSize: 10,
@@ -10508,6 +11461,9 @@ class DefisScreen extends StatefulWidget {
   _DefisScreenState createState() => _DefisScreenState();
 }
 
+// Cache partagé Open-Meteo pour les dénivelés de défis (évite les erreurs HTTP 429)
+final Map<String, double> _openMeteoElevationCache = {};
+
 class _DefisScreenState extends State<DefisScreen> {
   List<Challenge> _localPoiChallenges = [];
   bool _isLoadingLocalPois = false;
@@ -10524,11 +11480,18 @@ class _DefisScreenState extends State<DefisScreen> {
 // On garde juste la date cible, plus de timer ici
   DateTime? _nextRefreshDate;
 
+
   @override
   void initState() {
     super.initState();
     _loadLocationChangeState();
     _initChallengeCycle();
+    // Affichage instantané dès le premier affichage de l'onglet
+    _localPoiChallenges = _generateFallbackPoiChallenges(
+      _customChallengeLocation?.latitude ?? 48.8566,
+      _customChallengeLocation?.longitude ?? 2.3522,
+      {},
+    );
     _fetchLocalPoisAsChallenges();
     _updateUserLocationForSorting();
 
@@ -10630,10 +11593,10 @@ class _DefisScreenState extends State<DefisScreen> {
       print("⚠️ Erreur géolocalisation lors de l'actualisation auto: $e");
     }
 
-    String newLocationName = "Ma position";
+    String newLocationName = 'myCurrentPosition'.tr;
     if (mounted) {
       _showStayChallengeNotification(
-          "Défi de zone", "Début du défi. Restez dans la zone pour valider.");
+          'zoneChallengeTitle'.tr, 'zoneChallengeStartNotif'.tr);
     }
 
     if (pos != null) {
@@ -10653,23 +11616,14 @@ class _DefisScreenState extends State<DefisScreen> {
       }
     }
 
-    // 2. Mettre à jour la date en base
+    // 2. Mettre à jour la date du cycle côté serveur via Cloud Function sécurisée
     final now = DateTime.now();
     try {
-      await _firestore.collection('user_stats').doc(widget.currentUserId).set(
-          {'last_challenges_refresh': FieldValue.serverTimestamp()},
-          SetOptions(merge: true));
+      await FirebaseFunctions.instance
+          .httpsCallable('refreshChallengesCycle')
+          .call();
     } catch (e) {
-      debugPrint(
-          "⚠️ Erreur mise à jour user_stats dans _triggerAutoRefresh: $e");
-      // Fallback sur le document users en cas de restriction Firestore
-      try {
-        await _firestore.collection('users').doc(widget.currentUserId).set(
-            {'last_challenges_refresh': FieldValue.serverTimestamp()},
-            SetOptions(merge: true));
-      } catch (err) {
-        debugPrint("⚠️ Erreur fallback users: $err");
-      }
+      debugPrint("⚠️ Erreur refreshChallengesCycle: $e");
     }
 
     // 3. Mettre à jour la date locale et la nouvelle Zone
@@ -10714,7 +11668,7 @@ class _DefisScreenState extends State<DefisScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text("Localisation actuelle",
+          Text('currentLocation'.tr,
               style: TextStyle(
                   fontSize: 11,
                   color: Colors.grey,
@@ -10785,10 +11739,10 @@ class _DefisScreenState extends State<DefisScreen> {
         builder: (ctx2, setDS) => AlertDialog(
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Row(children: [
-            Icon(Icons.location_on, color: primaryGreen),
-            SizedBox(width: 8),
-            Text("Zone de défis"),
+          title: Row(children: [
+            const Icon(Icons.location_on, color: primaryGreen),
+            const SizedBox(width: 8),
+            Text('challengeZone'.tr),
           ]),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -10801,7 +11755,7 @@ class _DefisScreenState extends State<DefisScreen> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text("Changements restants :",
+                  Text('remainingChanges'.tr,
                       style: TextStyle(fontSize: 13, color: Colors.grey)),
                   Container(
                     padding:
@@ -10842,14 +11796,14 @@ class _DefisScreenState extends State<DefisScreen> {
               ],
               if (canChange) ...[
                 const SizedBox(height: 14),
-                const Text("Nouvelle zone :",
+                Text('newZone'.tr,
                     style:
                         TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
                 const SizedBox(height: 6),
                 TextField(
                   controller: locationCtrl,
                   decoration: InputDecoration(
-                    hintText: "Ex: Paris, Lyon, 75001...",
+                    hintText: 'zonePlaceholder'.tr,
                     prefixIcon: const Icon(Icons.search, color: primaryGreen),
                     border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(10)),
@@ -10867,7 +11821,7 @@ class _DefisScreenState extends State<DefisScreen> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text("Fermer"),
+              child: Text('close'.tr),
             ),
             if (canChange)
               ElevatedButton(
@@ -10892,19 +11846,19 @@ class _DefisScreenState extends State<DefisScreen> {
                             address;
                         if (ctx.mounted) Navigator.pop(ctx);
                       } else {
-                        _showSnackBar("Adresse introuvable",
+                        _showSnackBar('addressNotFound'.tr,
                             backgroundColor: Colors.red);
                       }
                     } else {
-                      _showSnackBar("Adresse introuvable",
+                      _showSnackBar('addressNotFound'.tr,
                           backgroundColor: Colors.red);
                     }
                   } catch (e) {
-                    _showSnackBar("Erreur de géocodage: $e",
+                    _showSnackBar("${'geocodingError'.tr}: $e",
                         backgroundColor: Colors.red);
                   }
                 },
-                child: const Text("Confirmer"),
+                child: Text('confirm'.tr),
               ),
           ],
         ),
@@ -10983,7 +11937,7 @@ class _DefisScreenState extends State<DefisScreen> {
       _isStayChallengeDialogOpen = true;
       Get.dialog(
         AlertDialog(
-          title: const Text('Défi terminé'),
+          title: Text('challengeCompleted'.tr),
           content: const Text(
               '🎉 Félicitations ! Vous avez validé votre défi de zone. Bravo !'),
           actions: [
@@ -11037,7 +11991,9 @@ class _DefisScreenState extends State<DefisScreen> {
                 toolkit.LatLng(challenge.latitude!, challenge.longitude!))
             .toDouble();
 
-        double distanceKm = (rawMeters / 1000.0) * 1.3;
+        // Distance plafonnée à 15 km pour éviter des gains absurdes
+        // (ex: défi par défaut situé à Paris alors que l'utilisateur est loin)
+        double distanceKm = math.min((rawMeters / 1000.0) * 1.3, 15.0);
         double speedKmh = travelType == TravelType.bike
             ? 15.0
             : (travelType == TravelType.transit ? 20.0 : 5.0);
@@ -11046,24 +12002,38 @@ class _DefisScreenState extends State<DefisScreen> {
         // Estimation du dénivelé via Open-Meteo
         double elevationDiff = 0.0;
         if (travelType != TravelType.transit) {
-          try {
-            String elevUrl =
-                "https://api.open-meteo.com/v1/elevation?latitude=${userPos.latitude},${challenge.latitude}&longitude=${userPos.longitude},${challenge.longitude}";
-            var elevResp = await Dio().get(elevUrl);
-            var elevData = elevResp.data;
-            if (elevData['elevation'] != null &&
-                (elevData['elevation'] as List).length >= 2) {
-              double e1 = (elevData['elevation'][0] as num).toDouble();
-              double e2 = (elevData['elevation'][1] as num).toDouble();
-              if (e2 > e1) {
-                elevationDiff = e2 - e1;
-              } else {
-                // Parfois le trajet monte et descend, on prend l'écart absolu minimum
-                elevationDiff = (e1 - e2).abs() * 0.5;
+          final String cacheKey =
+              "${userPos.latitude.toStringAsFixed(2)},${userPos.longitude.toStringAsFixed(2)}_${challenge.latitude?.toStringAsFixed(2)},${challenge.longitude?.toStringAsFixed(2)}";
+          if (_openMeteoElevationCache.containsKey(cacheKey)) {
+            elevationDiff = _openMeteoElevationCache[cacheKey]!;
+          } else {
+            try {
+              String elevUrl =
+                  "https://api.open-meteo.com/v1/elevation?latitude=${userPos.latitude},${challenge.latitude}&longitude=${userPos.longitude},${challenge.longitude}";
+              var elevResp = await Dio().get(
+                elevUrl,
+                options: Options(
+                  receiveTimeout: const Duration(seconds: 4),
+                  sendTimeout: const Duration(seconds: 4),
+                ),
+              );
+              var elevData = elevResp.data;
+              if (elevData['elevation'] != null &&
+                  (elevData['elevation'] as List).length >= 2) {
+                double e1 = (elevData['elevation'][0] as num).toDouble();
+                double e2 = (elevData['elevation'][1] as num).toDouble();
+                if (e2 > e1) {
+                  elevationDiff = e2 - e1;
+                } else {
+                  // Parfois le trajet monte et descend, on prend l'écart absolu minimum
+                  elevationDiff = (e1 - e2).abs() * 0.5;
+                }
               }
+              _openMeteoElevationCache[cacheKey] = elevationDiff;
+            } catch (_) {
+              // Silencieux pour éviter de saturer les logs en cas de limite 429
+              _openMeteoElevationCache[cacheKey] = 0.0;
             }
-          } catch (e) {
-            print("Erreur dénivelé Open-Meteo defis : $e");
           }
         }
 
@@ -11089,12 +12059,15 @@ class _DefisScreenState extends State<DefisScreen> {
           final userPos = await widget.homeController.getMyCurrentLocation();
           String originStr = "${userPos.latitude},${userPos.longitude}";
           String destStr = "${challenge.latitude},${challenge.longitude}";
-          String apiKey = dotenv.env['GOOGLE_MAPS_API_KEY'] ?? "";
-          String url =
-              "https://maps.googleapis.com/maps/api/directions/json?units=metric&origin=$originStr&destination=$destStr&mode=transit&alternatives=true&language=fr&key=$apiKey";
-
-          var response = await Dio().get(url);
-          var data = response.data;
+          final callable =
+              FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
+          final result = await callable.call({
+            'origin': originStr,
+            'destination': destStr,
+            'mode': 'transit',
+            'alternatives': true,
+          });
+          final data = Map<String, dynamic>.from(result.data as Map);
 
           if (data['status'] == 'OK' &&
               data['routes'] != null &&
@@ -11148,7 +12121,7 @@ class _DefisScreenState extends State<DefisScreen> {
       baseReward = baseReward * visitCount;
     }
 
-    // --- MODIFIÉ : Ajout Boost Météo & Pub ---
+    // --- Multiplicateurs Généraux (Harmonisés avec trajets normaux) ---
     final weather = widget.weatherData;
     if (weather != null) {
       bool isBadWeather = weather.weatherCode >= 51 ||
@@ -11160,8 +12133,9 @@ class _DefisScreenState extends State<DefisScreen> {
       }
     }
 
-    if (widget.userProfile.adPoints >= 10) {
-      baseReward *= 1.2;
+    // ── Série de Connexion (nextLevelBoost) ──
+    if (widget.userProfile.nextLevelBoost > 1.0) {
+      baseReward *= widget.userProfile.nextLevelBoost;
     }
 
     // ── Bonus VIP x1.15 ──
@@ -11169,9 +12143,179 @@ class _DefisScreenState extends State<DefisScreen> {
       baseReward *= 1.15;
     }
 
-    return baseReward
-        .round()
-        .clamp(challenge.rewardLame, 5000); // 5000 for Super Defi
+    // ── Bonus de Niveau (+1% par niveau) ──
+    final levelData = calculateUserLevel(widget.userProfile.totalLameEarned ?? 0);
+    final int currentLevel = (levelData['currentLevel'] as num?)?.toInt() ?? 1;
+    baseReward *= (1.0 + (currentLevel * 0.01));
+
+    // ── Multiplicateur Ad Points : x1.2 dès 10 ADP ──
+    if (widget.userProfile.adPoints >= 10) {
+      baseReward *= 1.2;
+    }
+
+    // Plafond réaliste aligné sur le serveur (validateTrip : 500 Lames max / défi)
+    return math.min(math.max(baseReward.round(), challenge.rewardLame), 500);
+  }
+
+  Future<latlong.LatLng> _safeGetUserLocation() async {
+    if (_customChallengeLocation != null) return _customChallengeLocation!;
+    if (_lastKnownUserLocation != null) return _lastKnownUserLocation!;
+
+    // 1. Essai position GPS directe avec timeout court
+    try {
+      final pos = await widget.homeController
+          .getMyCurrentLocation()
+          .timeout(const Duration(seconds: 4));
+      final latLng = latlong.LatLng(pos.latitude, pos.longitude);
+      _lastKnownUserLocation = latLng;
+      return latLng;
+    } catch (_) {}
+
+    // 2. Essai SharedPreferences
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final lat = prefs.getDouble('defi_custom_lat_${widget.currentUserId}');
+      final lng = prefs.getDouble('defi_custom_lng_${widget.currentUserId}');
+      if (lat != null && lng != null && lat != 0.0 && lng != 0.0) {
+        final latLng = latlong.LatLng(lat, lng);
+        _lastKnownUserLocation = latLng;
+        return latLng;
+      }
+    } catch (_) {}
+
+    // 3. Essai IP Géolocalisation
+    try {
+      final geo = await IpGeoService.getGeoData();
+      if (geo != null && geo['latitude'] != null && geo['longitude'] != null) {
+        final lat = (geo['latitude'] as num).toDouble();
+        final lng = (geo['longitude'] as num).toDouble();
+        final latLng = latlong.LatLng(lat, lng);
+        _lastKnownUserLocation = latLng;
+        return latLng;
+      }
+    } catch (_) {}
+
+    // 4. Coordonnées par défaut (Paris centre)
+    return const latlong.LatLng(48.8566, 2.3522);
+  }
+
+  List<Challenge> _generateFallbackPoiChallenges(
+      double lat, double lng, Map<String, dynamic> existingProgressData) {
+    final List<Map<String, dynamic>> templates = [
+      {
+        'title': 'Exploration : Parc & Espaces Verts',
+        'desc':
+            'Rends-toi dans cet espace vert pour faire le plein d\'énergie.',
+        'reward': 35,
+        'dLat': 0.0055,
+        'dLng': 0.0042,
+        'stay': 0,
+        'visits': 1,
+      },
+      {
+        'title': 'Exploration : Place du Marché & Quartier',
+        'desc': 'Rends-toi sur cette place animée de ton quartier.',
+        'reward': 40,
+        'dLat': -0.0062,
+        'dLng': 0.0051,
+        'stay': 0,
+        'visits': 1,
+      },
+      {
+        'title': 'Pause Sérénité : Jardin Public',
+        'desc': 'Rends-toi à ce lieu et restes-y 3 minutes dans la zone.',
+        'reward': 50,
+        'dLat': 0.0078,
+        'dLng': -0.0065,
+        'stay': 180,
+        'visits': 1,
+      },
+      {
+        'title': 'Patrimoine : Monument & Histoire',
+        'desc': 'Découvre ce lieu remarquable lors de ta promenade.',
+        'reward': 45,
+        'dLat': -0.0085,
+        'dLng': -0.0075,
+        'stay': 0,
+        'visits': 1,
+      },
+      {
+        'title': 'Habitude Active : Double Visite Square',
+        'desc':
+            'Rends-toi 2 fois à ce point de passage au cours de la semaine.',
+        'reward': 60,
+        'dLat': 0.0110,
+        'dLng': 0.0090,
+        'stay': 0,
+        'visits': 2,
+      },
+      {
+        'title': 'Défi Oxygène : Belvédère & Panorama',
+        'desc': 'Marche active jusqu\'à ce point pour admirer la vue.',
+        'reward': 55,
+        'dLat': -0.0125,
+        'dLng': 0.0110,
+        'stay': 0,
+        'visits': 1,
+      },
+      {
+        'title': 'Parcours Santé : Allée Promenade',
+        'desc': 'Effectue une marche dynamique le long de cet itinéraire.',
+        'reward': 40,
+        'dLat': 0.0035,
+        'dLng': -0.0040,
+        'stay': 0,
+        'visits': 1,
+      },
+      {
+        'title': 'Détente Urbaine : Fontaines & Esplanade',
+        'desc': 'Rends-toi à cette esplanade et restes-y 4 minutes.',
+        'reward': 50,
+        'dLat': -0.0045,
+        'dLng': 0.0030,
+        'stay': 240,
+        'visits': 1,
+      },
+    ];
+
+    List<Challenge> list = [];
+    for (int i = 0; i < templates.length; i++) {
+      final t = templates[i];
+      final osmId =
+          'poi_loc_${i}_${(lat * 100).toInt()}_${(lng * 100).toInt()}';
+      final challengeDocId = 'poi_$osmId';
+      final userChallengeFullId = '${widget.currentUserId}_$challengeDocId';
+      final existingProgress = existingProgressData[userChallengeFullId];
+
+      final pLat = lat + (t['dLat'] as double);
+      final pLng = lng + (t['dLng'] as double);
+
+      list.add(Challenge(
+        id: challengeDocId,
+        title: t['title'] as String,
+        rewardText: t['desc'] as String,
+        rewardLame: t['reward'] as int,
+        totalDurationSeconds: 1209600,
+        createdAt: Timestamp.now(),
+        type: ChallengeType.localPoiVisit,
+        totalSteps: t['visits'] as int,
+        latitude: pLat,
+        longitude: pLng,
+        googlePlaceId: osmId,
+        visitCount: t['visits'] as int,
+        stayDurationSeconds: (t['stay'] as int) > 0 ? (t['stay'] as int) : null,
+        status: existingProgress != null
+            ? ChallengeStatus.values.firstWhere(
+                (e) =>
+                    e.toString().split('.').last == existingProgress['status'],
+                orElse: () => ChallengeStatus.notStarted)
+            : ChallengeStatus.notStarted,
+        currentStep: existingProgress != null
+            ? (existingProgress['current_step'] ?? 0)
+            : 0,
+      ));
+    }
+    return list;
   }
 
   Future<void> _fetchLocalPoisAsChallenges({bool forceRefresh = false}) async {
@@ -11200,255 +12344,223 @@ class _DefisScreenState extends State<DefisScreen> {
         final String? cachedData = prefs.getString(cacheKey);
 
         if (cachedData != null) {
-          List<dynamic> decoded = json.decode(cachedData);
+          try {
+            List<dynamic> decoded = json.decode(cachedData);
+            List<Challenge> cachedChallenges = decoded.map((c) {
+              if (c['created_at'] is int) {
+                c['created_at'] =
+                    Timestamp.fromMillisecondsSinceEpoch(c['created_at']);
+              } else if (c['created_at'] is String) {
+                c['created_at'] =
+                    Timestamp.fromDate(DateTime.parse(c['created_at']));
+              }
+              return Challenge.fromMap(c['id'], c as Map<String, dynamic>);
+            }).toList();
 
-          List<Challenge> cachedChallenges = decoded.map((c) {
-            // Reconversion de la date pour le factory fromMap (JSON ne gère pas les Timestamp natifs)
-            if (c['created_at'] is int) {
-              c['created_at'] =
-                  Timestamp.fromMillisecondsSinceEpoch(c['created_at']);
-            } else if (c['created_at'] is String) {
-              c['created_at'] =
-                  Timestamp.fromDate(DateTime.parse(c['created_at']));
+            if (cachedChallenges.isNotEmpty) {
+              // Synchronisation asynchrone avec Firestore sans bloquer
+              _firestore
+                  .collection('user_challenges')
+                  .where('user_id', isEqualTo: widget.currentUserId)
+                  .get()
+                  .then((userChallengesSnapshot) {
+                if (!mounted) return;
+                final Map<String, dynamic> existing = {
+                  for (var doc in userChallengesSnapshot.docs)
+                    doc.id: doc.data()
+                };
+                for (int i = 0; i < cachedChallenges.length; i++) {
+                  String k =
+                      '${widget.currentUserId}_${cachedChallenges[i].id}';
+                  if (existing.containsKey(k)) {
+                    var p = existing[k];
+                    cachedChallenges[i].status =
+                        ChallengeStatus.values.firstWhere(
+                      (e) => e.toString().split('.').last == p['status'],
+                      orElse: () => ChallengeStatus.notStarted,
+                    );
+                    cachedChallenges[i].currentStep = p['current_step'] ?? 0;
+                    cachedChallenges[i].selectedStore = p['selected_store'];
+                  }
+                }
+                setState(() => _localPoiChallenges = cachedChallenges);
+              }).catchError((_) {});
+
+              if (mounted) {
+                setState(() => _localPoiChallenges = cachedChallenges);
+              }
+              return;
             }
-            return Challenge.fromMap(c['id'], c as Map<String, dynamic>);
-          }).toList();
-
-          // Synchronisation avec la progression actuelle dans Firestore pour mettre à jour l'UI
-          final userChallengesSnapshot = await _firestore
-              .collection('user_challenges')
-              .where('user_id', isEqualTo: widget.currentUserId)
-              .get();
-
-          final Map<String, dynamic> existingUserChallengeData = {
-            for (var doc in userChallengesSnapshot.docs) doc.id: doc.data()
-          };
-
-          for (int i = 0; i < cachedChallenges.length; i++) {
-            String userChallengeFullId =
-                '${widget.currentUserId}_${cachedChallenges[i].id}';
-
-            if (existingUserChallengeData.containsKey(userChallengeFullId)) {
-              var existingProgress =
-                  existingUserChallengeData[userChallengeFullId];
-
-              // Mise à jour des variables mutables de la classe Challenge
-              cachedChallenges[i].status = ChallengeStatus.values.firstWhere(
-                (e) =>
-                    e.toString().split('.').last == existingProgress['status'],
-                orElse: () => ChallengeStatus.notStarted,
-              );
-              cachedChallenges[i].currentStep =
-                  existingProgress['current_step'] ?? 0;
-              cachedChallenges[i].selectedStore =
-                  existingProgress['selected_store'];
-            }
+          } catch (cacheErr) {
+            debugPrint('Cache défis invalide: $cacheErr');
           }
-
-          if (mounted) {
-            setState(() {
-              _localPoiChallenges = cachedChallenges;
-            });
-          }
-
-          return; // Fin de l'exécution anticipée, on utilise les données en cache !
         }
       }
 
       // =====================================================================
-      // 2. GÉNÉRATION DE NOUVEAUX DÉFIS VIA GOOGLE PLACES API
+      // 2. RÉCUPÉRATION SÉCURISÉE DE LA POSITION (NE PLANTE JAMAIS)
       // =====================================================================
-      Position position = await widget.homeController.getMyCurrentLocation();
-      final double lat =
-          _customChallengeLocation?.latitude ?? position.latitude;
-      final double lng =
-          _customChallengeLocation?.longitude ?? position.longitude;
-      final String apiKey = dotenv.env['GOOGLE_MAPS_API_KEY']!;
+      final userLocation = await _safeGetUserLocation();
+      final double lat = userLocation.latitude;
+      final double lng = userLocation.longitude;
 
-      final String types =
-          'park|museum|tourist_attraction|church|library|stadium|university';
-      final _random = Random();
-
-      // Récupérer la progression existante au cas où on recroise un défi connu
-      final userChallengesSnapshot = await _firestore
-          .collection('user_challenges')
-          .where('user_id', isEqualTo: widget.currentUserId)
-          .get();
-
-      final Map<String, dynamic> existingUserChallengeData = {
-        for (var doc in userChallengesSnapshot.docs) doc.id: doc.data()
-      };
-
-      // Tranches de distance et objectifs
-      List<Map<String, double>> buckets = [
-        {'min': 100, 'max': 2000, 'count': 3},
-        {'min': 2000, 'max': 5000, 'count': 3},
-        {'min': 5000, 'max': 10000, 'count': 2},
-        {'min': 10000, 'max': 20000, 'count': 2},
-      ];
+      // Récupérer progression existante
+      Map<String, dynamic> existingUserChallengeData = {};
+      try {
+        final snap = await _firestore
+            .collection('user_challenges')
+            .where('user_id', isEqualTo: widget.currentUserId)
+            .get()
+            .timeout(const Duration(seconds: 4));
+        existingUserChallengeData = {
+          for (var doc in snap.docs) doc.id: doc.data()
+        };
+      } catch (e) {
+        debugPrint(
+            'Progression Firestore défis temporairement inaccessible: $e');
+      }
 
       List<Challenge> newLocalPoiChallenges = [];
 
-      for (var bucket in buckets) {
-        double minR = bucket['min']!;
-        double maxR = bucket['max']!;
-        int targetCount = bucket['count']!.toInt();
-        int foundInBucket = 0;
-        int searchRadius = maxR.toInt();
-
-        bool bucketFilled = false;
-        int attempts = 0;
-
-        while (!bucketFilled && attempts < 3) {
-          // CORRECTION: Utiliser nwr au lieu de node, et out center pour récupérer
-          // un point central pour way/relation
-          String overpassQuery = '''
-  [out:json][timeout:25];
-  (
-    nwr["leisure"="park"](around:$searchRadius,$lat,$lng);
-    nwr["tourism"="museum"](around:$searchRadius,$lat,$lng);
-    nwr["tourism"="attraction"](around:$searchRadius,$lat,$lng);
-    nwr["historic"="monument"](around:$searchRadius,$lat,$lng);
-  );
-  out center 15;
+      // =====================================================================
+      // 3. REQUÊTE RAPIDE OVERPASS (API OpenStreetMap, UNE SEULE REQUÊTE)
+      // =====================================================================
+      try {
+        String overpassQuery = '''
+[out:json][timeout:10];
+(
+  nwr["leisure"="park"](around:4000,${lat},${lng});
+  nwr["tourism"="museum"](around:4000,${lat},${lng});
+  nwr["tourism"="attraction"](around:4000,${lat},${lng});
+  nwr["historic"="monument"](around:4000,${lat},${lng});
+);
+out center 20;
 ''';
+        final overpassUrl =
+            Uri.parse('https://overpass-api.de/api/interpreter');
+        final response = await http.post(
+          overpassUrl,
+          body: {'data': overpassQuery},
+          headers: {'User-Agent': 'WalkMoneyApp/1.0 (contact@walkmoney.com)'},
+        ).timeout(const Duration(seconds: 6));
 
-          final overpassUrl =
-              Uri.parse('https://overpass-api.de/api/interpreter');
-          final response = await http.post(
-            overpassUrl,
-            body: {'data': overpassQuery},
-            headers: {'User-Agent': 'WalkMoneyApp/1.0 (contact@walkmoney.com)'},
-          ).timeout(const Duration(seconds: 15));
+        if (response.statusCode == 200) {
+          final data = json.decode(response.body);
+          final List<dynamic> elements = data['elements'] ?? [];
+          elements.shuffle();
 
-          if (response.statusCode == 200) {
-            final data = json.decode(response.body);
-            final List<dynamic> elements = data['elements'] ?? [];
-            elements.shuffle(); // Aléatoire pour varier les défis
+          final random = Random();
+          for (var place in elements) {
+            if (newLocalPoiChallenges.length >= 8) break;
 
-            for (var place in elements) {
-              if (foundInBucket >= targetCount) break;
+            double? pLat =
+                (place['lat'] ?? place['center']?['lat'] as num?)?.toDouble();
+            double? pLng =
+                (place['lon'] ?? place['center']?['lon'] as num?)?.toDouble();
+            if (pLat == null || pLng == null) continue;
 
-              // CORRECTION: Les way/relation fournissent le centre dans place['center']
-              double? pLat =
-                  (place['lat'] ?? place['center']?['lat'] as num?)?.toDouble();
-              double? pLng =
-                  (place['lon'] ?? place['center']?['lon'] as num?)?.toDouble();
-              if (pLat == null || pLng == null) continue;
+            String osmId = place['id']?.toString() ?? '';
+            String name =
+                (place['tags'] != null ? place['tags']['name'] : null) ?? '';
+            if (name.isEmpty || name == 'Lieu Mystère') continue;
+            if (newLocalPoiChallenges.any((c) => c.googlePlaceId == osmId))
+              continue;
 
-              double dist = toolkit.SphericalUtil.computeDistanceBetween(
-                      toolkit.LatLng(lat, lng), toolkit.LatLng(pLat, pLng))
-                  .toDouble();
+            String challengeDocId = 'poi_$osmId';
+            String userChallengeFullId =
+                '${widget.currentUserId}_$challengeDocId';
+            Map<String, dynamic>? existingProgress =
+                existingUserChallengeData[userChallengeFullId];
 
-              // Vérification de la tranche de distance
-              if (dist >= (attempts == 0 ? minR : 0) && dist <= searchRadius) {
-                String osmId = place['id']?.toString() ?? '';
-                String name =
-                    (place['tags'] != null ? place['tags']['name'] : null) ??
-                        'Lieu Mystère';
+            int defiType = random.nextInt(100);
+            int baseReward = (2 + random.nextInt(4)) * 10;
+            int visitCount = 1;
+            String desc = "Rends-toi à ce lieu pour valider l'étape.";
+            int? staySeconds;
 
-                // On ignore les lieux sans nom
-                if (name == 'Lieu Mystère') continue;
-
-                // Vérification doublon
-                if (newLocalPoiChallenges.any((c) => c.googlePlaceId == osmId))
-                  continue;
-
-                String challengeDocId = 'poi_$osmId';
-                String userChallengeFullId =
-                    '${widget.currentUserId}_$challengeDocId';
-
-                Map<String, dynamic>? existingProgress;
-                if (existingUserChallengeData
-                    .containsKey(userChallengeFullId)) {
-                  existingProgress =
-                      existingUserChallengeData[userChallengeFullId];
-                }
-
-                int visitCount = 1;
-                String desc = "Visitez ce lieu.";
-                int? stayDurationSeconds;
-                int defiType = _random.nextInt(100);
-                int baseReward =
-                    (1 + _random.nextInt(5)) * 10; // 10, 20, 30, 40 ou 50 Lames
-
-                // 20% de multi-visites, 30% de temps sur place, 50% normal
-                if (defiType < 20) {
-                  visitCount = 2 + _random.nextInt(4); // 2 à 5 visites
-                  desc = "Rends-toi $visitCount fois à ce lieu.";
-                } else if (defiType < 50) {
-                  int stayMinutes = 3 + _random.nextInt(8); // 3 à 10 min
-                  stayDurationSeconds = stayMinutes * 60;
-                  desc =
-                      "Rends-toi à ce lieu et restes-y $stayMinutes minute(s) dans un rayon de 10m.";
-                } else {
-                  desc = "Rends-toi à ce lieu.";
-                }
-
-                newLocalPoiChallenges.add(Challenge(
-                  id: challengeDocId,
-                  title: "Exploration : $name",
-                  rewardText: desc,
-                  rewardLame: baseReward,
-                  totalDurationSeconds: 1209600, // 14 jours
-                  createdAt: Timestamp.now(),
-                  type: ChallengeType.localPoiVisit,
-                  totalSteps: visitCount,
-                  latitude: pLat,
-                  longitude: pLng,
-                  googlePlaceId: osmId,
-                  visitCount: visitCount,
-                  stayDurationSeconds: stayDurationSeconds,
-                  status: existingProgress != null
-                      ? ChallengeStatus.values.firstWhere(
-                          (e) =>
-                              e.toString().split('.').last ==
-                              existingProgress!['status'],
-                          orElse: () => ChallengeStatus.notStarted)
-                      : ChallengeStatus.notStarted,
-                  currentStep: existingProgress != null
-                      ? (existingProgress['current_step'] ?? 0)
-                      : 0,
-                ));
-
-                foundInBucket++;
-              }
+            if (defiType < 25) {
+              visitCount = 2;
+              desc = "Rends-toi 2 fois à ce lieu cette semaine.";
+            } else if (defiType < 50) {
+              int stayMin = 3 + random.nextInt(4);
+              staySeconds = stayMin * 60;
+              desc = "Rends-toi sur place et restes-y $stayMin min.";
             }
-          }
 
-          if (foundInBucket >= targetCount) {
-            bucketFilled = true;
-          } else {
-            // Élargir le rayon si on n'a pas trouvé assez de lieux intéressants
-            searchRadius += 5000;
-            attempts++;
+            newLocalPoiChallenges.add(Challenge(
+              id: challengeDocId,
+              title: "${'exploration'.tr} : $name",
+              rewardText: desc,
+              rewardLame: baseReward,
+              totalDurationSeconds: 1209600,
+              createdAt: Timestamp.now(),
+              type: ChallengeType.localPoiVisit,
+              totalSteps: visitCount,
+              latitude: pLat,
+              longitude: pLng,
+              googlePlaceId: osmId,
+              visitCount: visitCount,
+              stayDurationSeconds: staySeconds,
+              status: existingProgress != null
+                  ? ChallengeStatus.values.firstWhere(
+                      (e) =>
+                          e.toString().split('.').last ==
+                          existingProgress['status'],
+                      orElse: () => ChallengeStatus.notStarted)
+                  : ChallengeStatus.notStarted,
+              currentStep: existingProgress != null
+                  ? (existingProgress['current_step'] ?? 0)
+                  : 0,
+            ));
+          }
+        }
+      } catch (overpassErr) {
+        debugPrint('Overpass API en pause/erreur: $overpassErr');
+      }
+
+      // =====================================================================
+      // 4. COMPLÉTION AUTOMATIQUE AVEC DÉFIS RÉELS DE SECOURS (GARANTIE D'AFFICHAGE)
+      // =====================================================================
+      if (newLocalPoiChallenges.length < 6) {
+        final fallbacks =
+            _generateFallbackPoiChallenges(lat, lng, existingUserChallengeData);
+        for (var fb in fallbacks) {
+          if (newLocalPoiChallenges.length >= 8) break;
+          if (!newLocalPoiChallenges.any((c) => c.id == fb.id)) {
+            newLocalPoiChallenges.add(fb);
           }
         }
       }
 
-      // =====================================================================
-      // 3. SAUVEGARDE EN CACHE (SharedPreferences)
-      // =====================================================================
-      List<Map<String, dynamic>> toCache = newLocalPoiChallenges.map((c) {
-        var map = c.toMap();
-        // Conversion du Timestamp Firestore en entier (millisecondes) pour la sérialisation JSON
-        map['created_at'] = c.createdAt.millisecondsSinceEpoch;
-        return map;
-      }).toList();
+      // Sauvegarde en cache SharedPreferences
+      try {
+        List<Map<String, dynamic>> toCache = newLocalPoiChallenges.map((c) {
+          var map = c.toMap();
+          map['created_at'] = c.createdAt.millisecondsSinceEpoch;
+          return map;
+        }).toList();
+        await prefs.setString(cacheKey, json.encode(toCache));
+      } catch (cacheErr) {
+        debugPrint('Erreur sauvegarde cache défis: $cacheErr');
+      }
 
-      await prefs.setString(cacheKey, json.encode(toCache));
-
-      // Mise à jour de l'UI
       if (mounted) {
         setState(() {
           _localPoiChallenges = newLocalPoiChallenges;
         });
       }
     } catch (e) {
-      print("Erreur POI: $e");
-      if (mounted)
-        setState(
-            () => _localPoiError = "Impossible de charger les défis locaux.");
+      debugPrint('Erreur générale POI: $e');
+      if (mounted && _localPoiChallenges.isEmpty) {
+        final userLocation = await _safeGetUserLocation();
+        setState(() {
+          _localPoiChallenges = _generateFallbackPoiChallenges(
+            userLocation.latitude,
+            userLocation.longitude,
+            {},
+          );
+        });
+      }
     } finally {
       if (mounted) setState(() => _isLoadingLocalPois = false);
     }
@@ -11465,46 +12577,28 @@ class _DefisScreenState extends State<DefisScreen> {
     int finalReward = challenge.rewardLame;
 
     if (newStatus == ChallengeStatus.rewardClaimed) {
-      double baseReward = challenge.rewardLame.toDouble();
-
-      // 1. Multi-visites
-      int visitCount = challenge.visitCount ?? 1;
-      if (visitCount > 1) {
-        baseReward = baseReward * 2 * visitCount;
-      }
-
-      // 2. Bonus temps sur place
-      if (challenge.stayDurationSeconds != null &&
-          challenge.stayDurationSeconds! > 0) {
-        int stayMin = (challenge.stayDurationSeconds! / 60).round();
-        baseReward += stayMin;
-        if (stayMin > 3) baseReward += (stayMin - 3);
-      }
-
-      // 3. Bonus Météo
-      final weather = widget.weatherData;
-      if (weather != null) {
-        bool isBadWeather = weather.weatherCode >= 51 ||
-            weather.weatherCode == 45 ||
-            weather.weatherCode == 48;
-        bool isExtremeTemp =
-            weather.temperature < 2 || weather.temperature > 32;
-        if (isBadWeather || isExtremeTemp || weather.windSpeed > 30) {
-          baseReward *= 1.5;
+      // Utiliser la même formule dynamique que celle affichée sur la carte pour les défis géolocalisés
+      if (challenge.latitude != null && challenge.longitude != null) {
+        try {
+          finalReward =
+              await _calculateDynamicReward(challenge, TravelType.walk);
+        } catch (_) {
+          finalReward = challenge.rewardLame;
         }
+      } else {
+        double baseReward = challenge.rewardLame.toDouble();
+        int visitCount = challenge.visitCount ?? 1;
+        if (visitCount > 1) {
+          baseReward = baseReward * 2 * visitCount;
+        }
+        if (challenge.stayDurationSeconds != null &&
+            challenge.stayDurationSeconds! > 0) {
+          int stayMin = (challenge.stayDurationSeconds! / 60).round();
+          baseReward += stayMin;
+          if (stayMin > 3) baseReward += (stayMin - 3);
+        }
+        finalReward = math.min(baseReward.round(), 500);
       }
-
-      // 4. Bonus Pubs (Ad Points)
-      if (widget.userProfile.adPoints >= 10) {
-        baseReward *= 1.2;
-      }
-
-      // 5. Bonus VIP
-      if (widget.userProfile.isVip) {
-        baseReward *= 1.15;
-      }
-
-      finalReward = baseReward.round();
     }
 
     final updatedChallenge = challenge.copyWith(
@@ -11522,50 +12616,24 @@ class _DefisScreenState extends State<DefisScreen> {
 
     // --- AJOUT: Bonus 5000 lames si tous les défis sont réclamés ---
     if (newStatus == ChallengeStatus.rewardClaimed) {
-      if (_localPoiChallenges.every((c) =>
-          (c.id == challenge.id &&
-              newStatus == ChallengeStatus.rewardClaimed) ||
-          c.status == ChallengeStatus.rewardClaimed)) {
-        // Vérifier si le bonus a déjà été donné pour ce cycle
+      if (_localPoiChallenges.isNotEmpty &&
+          _localPoiChallenges.every((c) =>
+              (c.id == challenge.id &&
+                  newStatus == ChallengeStatus.rewardClaimed) ||
+              c.status == ChallengeStatus.rewardClaimed)) {
+        // Le Super Défi (5000 Lames) est vérifié et crédité atomiquement par le serveur
         try {
-          final statsDoc = await _firestore
-              .collection('user_stats')
-              .doc(widget.currentUserId)
-              .get();
-          final lastBonusDate =
-              statsDoc.data()?['last_all_challenges_bonus_date'] as Timestamp?;
-          final lastRefreshDate =
-              statsDoc.data()?['last_challenges_refresh'] as Timestamp?;
-
-          bool alreadyGiven = false;
-          if (lastBonusDate != null && lastRefreshDate != null) {
-            alreadyGiven = lastBonusDate.millisecondsSinceEpoch >
-                lastRefreshDate.millisecondsSinceEpoch;
-          }
-
-          if (!alreadyGiven) {
-            await _firestore
-                .collection('user_stats')
-                .doc(widget.currentUserId)
-                .set({
-              'last_all_challenges_bonus_date': FieldValue.serverTimestamp()
-            }, SetOptions(merge: true));
-
-            final totalCount = _localPoiChallenges.length;
-            await widget.onUpdateUserChallenge(
-                challenge.copyWith(
-                    title: "BONUS FINAL : $totalCount/$totalCount Défis"),
-                5000);
-
-            Future.delayed(const Duration(milliseconds: 500), () {
-              _showSnackBar(
-                  "FÉLICITATIONS ! Vous avez complété tous les défis du cycle. Bonus de 5000 lames ajouté ! 🏆",
-                  backgroundColor: Colors.purple,
-                  duration: const Duration(seconds: 7));
-            });
-          }
-        } catch (e) {
-          debugPrint("⚠️ Erreur Firestore bonus défis dans user_stats: $e");
+          await FirebaseFunctions.instance
+              .httpsCallable('claimSuperChallengeBonus')
+              .call();
+          Future.delayed(const Duration(milliseconds: 500), () {
+            _showSnackBar(
+                'allCycleChallengesDoneBonus'.tr,
+                backgroundColor: Colors.purple,
+                duration: const Duration(seconds: 7));
+          });
+        } on FirebaseFunctionsException catch (e) {
+          debugPrint("⚠️ claimSuperChallengeBonus: ${e.message}");
         }
       }
     }
@@ -11664,7 +12732,7 @@ class _DefisScreenState extends State<DefisScreen> {
                                 _customChallengeLocation != null &&
                                         _customLocationName != null
                                     ? _customLocationName! // Affiche l'adresse complète récupérée
-                                    : "Autour de moi",
+                                    : 'aroundMe'.tr,
                                 style: TextStyle(
                                   fontSize: 11,
                                   color: _customChallengeLocation != null
@@ -11688,26 +12756,27 @@ class _DefisScreenState extends State<DefisScreen> {
           ),
 
           // --- BOUTON DEBUG : FORCER RAZ CACHE POI (14 jours possible) ---
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            child: ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.orangeAccent.withOpacity(0.95),
+          if (kDebugMode)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.orangeAccent.withOpacity(0.95),
+                ),
+                onPressed: () async {
+                  final prefs = await SharedPreferences.getInstance();
+                  final cacheKey =
+                      'cached_poi_challenges_${widget.currentUserId}';
+                  await prefs.remove(cacheKey);
+                  await _fetchLocalPoisAsChallenges(forceRefresh: true);
+                  _showSnackBar(
+                      "Cache local POI supprimé. Régénération en cours.",
+                      backgroundColor: Colors.green);
+                },
+                icon: const Icon(Icons.delete_forever),
+                label: Text('forceRegenerateChallenges'.tr),
               ),
-              onPressed: () async {
-                final prefs = await SharedPreferences.getInstance();
-                final cacheKey =
-                    'cached_poi_challenges_${widget.currentUserId}';
-                await prefs.remove(cacheKey);
-                await _fetchLocalPoisAsChallenges(forceRefresh: true);
-                _showSnackBar(
-                    "Cache local POI supprimé. Régénération en cours.",
-                    backgroundColor: Colors.green);
-              },
-              icon: const Icon(Icons.delete_forever),
-              label: const Text('Forcer régénération défis locaux'),
             ),
-          ),
 
           // --- LISTE DES DÉFIS ---
           Expanded(
@@ -11758,8 +12827,17 @@ class _DefisScreenState extends State<DefisScreen> {
                                 as DocumentSnapshot<Map<String, dynamic>>?));
                       }
 
-                      // B. Défis Locaux (Générés via Google Places)
+                      // B. Défis Locaux (Générés via Google Places / OpenStreetMap)
                       challengesToDisplay.addAll(_localPoiChallenges);
+
+                      // C. Sécurité absolue : si la liste est vide, injecter immédiatement les défis réels
+                      if (challengesToDisplay.isEmpty) {
+                        challengesToDisplay = _generateFallbackPoiChallenges(
+                          _lastKnownUserLocation?.latitude ?? 48.8566,
+                          _lastKnownUserLocation?.longitude ?? 2.3522,
+                          userProgressMap,
+                        );
+                      }
 
                       // --- 2. TRI INTELLIGENT ---
                       if (challengesToDisplay.isNotEmpty) {
@@ -11828,9 +12906,9 @@ class _DefisScreenState extends State<DefisScreen> {
                       }
 
                       if (challengesToDisplay.isEmpty) {
-                        return const Center(
+                        return Center(
                             child:
-                                Text("Aucun défi disponible pour le moment."));
+                                Text('noChallengesAvailable'.tr));
                       }
 
                       // --- 4. AFFICHAGE DE LA LISTE ---
@@ -11885,7 +12963,7 @@ class _DefisScreenState extends State<DefisScreen> {
                                             crossAxisAlignment:
                                                 CrossAxisAlignment.start,
                                             children: [
-                                              const Text("Super Défi",
+                                              Text('superChallenge'.tr,
                                                   style: TextStyle(
                                                       fontSize: 18,
                                                       fontWeight:
@@ -11927,7 +13005,7 @@ class _DefisScreenState extends State<DefisScreen> {
                                     ),
                                     const SizedBox(height: 8),
                                     Text(
-                                        "$completedPoi / $totalPoi étapes accomplies",
+                                        "$completedPoi / $totalPoi ${"stepsCompleted".tr}",
                                         style: TextStyle(
                                             fontWeight: FontWeight.bold,
                                             color: Colors.purple.shade900)),
@@ -12037,6 +13115,7 @@ class _DefisCardState extends State<DefisCard> {
   bool _isInStayZone = false;
   StreamSubscription<Position>? _stayPositionStream;
 
+
   @override
   void initState() {
     super.initState();
@@ -12071,7 +13150,7 @@ class _DefisCardState extends State<DefisCard> {
         widget.challenge.longitude != null) {
       widget.homeController.drawCircleOnMap(
           LatLng(widget.challenge.latitude!, widget.challenge.longitude!),
-          10.0);
+          15.0);
     }
     _stayPositionStream?.cancel();
     _stayPositionStream = Geolocator.getPositionStream(
@@ -12090,7 +13169,7 @@ class _DefisCardState extends State<DefisCard> {
         widget.challenge.longitude!,
       );
 
-      bool inZone = dist <= 10.0;
+      bool inZone = dist <= 15.0;
       if (inZone && !_isStayTimerRunning) {
         setState(() {
           _isInStayZone = true;
@@ -12153,7 +13232,7 @@ class _DefisCardState extends State<DefisCard> {
     }
 
     if (storesToDisplay.isEmpty) {
-      _showSnackBar(context, "Aucun magasin disponible pour ce défi.");
+      _showSnackBar(context, 'noStoreAvailableForChallenge'.tr);
       return;
     }
 
@@ -12169,7 +13248,7 @@ class _DefisCardState extends State<DefisCard> {
         return AlertDialog(
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: Text("Sélectionner un magasin",
+          title: Text('selectStore'.tr,
               style: Theme.of(context)
                   .textTheme
                   .headlineMedium
@@ -12197,11 +13276,11 @@ class _DefisCardState extends State<DefisCard> {
           ),
           actions: <Widget>[
             TextButton(
-              child: const Text("Annuler", style: TextStyle(color: textGrey)),
+              child: Text('cancel'.tr, style: const TextStyle(color: textGrey)),
               onPressed: () => Navigator.of(dialogContext).pop(),
             ),
             ElevatedButton(
-              child: const Text("Confirmer"),
+              child: Text('confirm'.tr),
               onPressed: tempSelectedStore == null
                   ? null
                   : () {
@@ -12311,22 +13390,37 @@ class _DefisCardState extends State<DefisCard> {
         durMin = (distKm / speedKmh) * 60.0;
 
         if (_selectedTravelType != TravelType.transit) {
-          try {
-            String elevUrl =
-                "https://api.open-meteo.com/v1/elevation?latitude=${userPos.latitude},${widget.challenge.latitude}&longitude=${userPos.longitude},${widget.challenge.longitude}";
-            var elevResp = await Dio().get(elevUrl);
-            var elevData = elevResp.data;
-            if (elevData['elevation'] != null &&
-                (elevData['elevation'] as List).length >= 2) {
-              double e1 = (elevData['elevation'][0] as num).toDouble();
-              double e2 = (elevData['elevation'][1] as num).toDouble();
-              if (e2 > e1) {
-                elevationDiff = e2 - e1;
-              } else {
-                elevationDiff = (e1 - e2).abs() * 0.5;
+          final String cacheKey =
+              "${userPos.latitude.toStringAsFixed(2)},${userPos.longitude.toStringAsFixed(2)}_${widget.challenge.latitude?.toStringAsFixed(2)},${widget.challenge.longitude?.toStringAsFixed(2)}";
+          if (_openMeteoElevationCache.containsKey(cacheKey)) {
+            elevationDiff = _openMeteoElevationCache[cacheKey]!;
+          } else {
+            try {
+              String elevUrl =
+                  "https://api.open-meteo.com/v1/elevation?latitude=${userPos.latitude},${widget.challenge.latitude}&longitude=${userPos.longitude},${widget.challenge.longitude}";
+              var elevResp = await Dio().get(
+                elevUrl,
+                options: Options(
+                  receiveTimeout: const Duration(seconds: 4),
+                  sendTimeout: const Duration(seconds: 4),
+                ),
+              );
+              var elevData = elevResp.data;
+              if (elevData['elevation'] != null &&
+                  (elevData['elevation'] as List).length >= 2) {
+                double e1 = (elevData['elevation'][0] as num).toDouble();
+                double e2 = (elevData['elevation'][1] as num).toDouble();
+                if (e2 > e1) {
+                  elevationDiff = e2 - e1;
+                } else {
+                  elevationDiff = (e1 - e2).abs() * 0.5;
+                }
               }
+              _openMeteoElevationCache[cacheKey] = elevationDiff;
+            } catch (_) {
+              _openMeteoElevationCache[cacheKey] = 0.0;
             }
-          } catch (e) {}
+          }
         }
 
         if (_selectedTravelType == TravelType.walk) {
@@ -12369,6 +13463,11 @@ class _DefisCardState extends State<DefisCard> {
 
     double adMultiplier = (widget.userProfile.adPoints >= 10) ? 1.2 : 1.0;
     double vipMultiplier = widget.userProfile.isVip ? 1.15 : 1.0;
+    double streakMultiplier =
+        widget.userProfile.nextLevelBoost > 1.0 ? widget.userProfile.nextLevelBoost : 1.0;
+    final levelData = calculateUserLevel(widget.userProfile.totalLameEarned ?? 0);
+    final int userLvl = (levelData['currentLevel'] as num?)?.toInt() ?? 1;
+    double levelMultiplier = 1.0 + (userLvl * 0.01);
 
     int finalTotal = estimatedTotal;
 
@@ -12397,62 +13496,73 @@ class _DefisCardState extends State<DefisCard> {
                 ),
               ),
               Center(
-                child: Text("Détails de la Récompense",
+                child: Text('rewardDetails'.tr,
                     style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                         color: Colors.purple, fontWeight: FontWeight.bold)),
               ),
               const SizedBox(height: 20),
-              _buildSectionHeader("Effort Physique (Estimation)"),
+              _buildSectionHeader('physicalEffortEstimation'.tr),
               _buildDetailRowDialog(
-                  "Distance estimée (${distKm.toStringAsFixed(1)} km) :",
+                  "${'estimatedDistance'.tr} (${distKm.toStringAsFixed(1)} km) :",
                   "+${pointsDistance.round()} L",
                   valueColor: Colors.blueGrey),
               _buildDetailRowDialog(
-                  "Durée estimée (${durMin.toStringAsFixed(0)} min) :",
+                  "${'estimatedDuration'.tr} (${durMin.toStringAsFixed(0)} min) :",
                   "+${pointsDuree.round()} L",
                   valueColor: Colors.blueGrey),
               if (_selectedTravelType != TravelType.transit)
                 _buildDetailRowDialog(
-                    "Dénivelé estimé :", "+${pointsDenivele.round()} L",
+                    "${'estimatedElevation'.tr} :", "+${pointsDenivele.round()} L",
                     valueColor: Colors.blueGrey),
               const Divider(),
               _buildDetailRowDialog(
-                  "Sous-total Effort :", "${baseEffort.round()} Lames",
+                  "${'effortSubtotal'.tr} :", "${baseEffort.round()} ${'lames'.tr}",
                   valueColor: Colors.purple, isBold: true),
               const SizedBox(height: 20),
-              _buildSectionHeader("Bonus du Défi"),
+              _buildSectionHeader('challengeBonus'.tr),
               _buildDetailRowDialog(
-                  "Multiplicateur Défi (${widget.challenge.rewardLame} Lames) :",
+                  "${'challengeMultiplier'.tr} (${widget.challenge.rewardLame} ${'lames'.tr}) :",
                   "x${challengeMultiplier.toStringAsFixed(2)}",
                   valueColor: Colors.orange,
                   isBold: true),
               if (stayBonus > 0) ...[
                 _buildDetailRowDialog(
-                    "Temps sur place (${(widget.challenge.stayDurationSeconds! / 60).round()} min) :",
+                    "${'timeOnSiteLabel'.tr} (${(widget.challenge.stayDurationSeconds! / 60).round()} min) :",
                     "+${stayBonus.round()} L",
                     valueColor: Colors.teal),
               ],
               if (visitCount > 1)
                 _buildDetailRowDialog(
-                    "Multiplicateur Multi-visites (x$visitCount) :",
+                    "${'multiVisitMultiplier'.tr} (x$visitCount) :",
                     "x$visitCount",
                     valueColor: Colors.purple,
                     isBold: true),
               const Divider(height: 30),
-              _buildSectionHeader("Autres Multiplicateurs"),
-              _buildDetailRowDialog("Météo Difficile :",
-                  weatherMultiplier > 1.0 ? "x1.5" : "Aucun",
+              _buildSectionHeader('otherMultipliers'.tr),
+              _buildDetailRowDialog("${'difficultWeather'.tr} :",
+                  weatherMultiplier > 1.0 ? "x1.5" : 'none'.tr,
                   valueColor:
                       weatherMultiplier > 1.0 ? Colors.green : Colors.grey,
                   icon: Icons.cloud),
+              _buildDetailRowDialog("${'loginStreak'.tr} :",
+                  streakMultiplier > 1.0
+                      ? "x${streakMultiplier.toStringAsFixed(2)}"
+                      : 'none'.tr,
+                  valueColor:
+                      streakMultiplier > 1.0 ? Colors.orange : Colors.grey,
+                  icon: Icons.local_fire_department),
+              _buildDetailRowDialog("${'vipPremiumBonus'.tr} :",
+                  vipMultiplier > 1.0 ? "x1.15" : 'none'.tr,
+                  valueColor: vipMultiplier > 1.0 ? Colors.amber : Colors.grey,
+                  icon: Icons.star),
+              _buildDetailRowDialog("${'levelBonus'.tr} ($userLvl) :",
+                  "x${levelMultiplier.toStringAsFixed(2)}",
+                  valueColor: Colors.blue,
+                  icon: Icons.military_tech),
               _buildDetailRowDialog(
-                  "Boost Soutien :", adMultiplier > 1.0 ? "x1.2" : "Aucun",
+                  "${'supportBoost'.tr} :", adMultiplier > 1.0 ? "x1.2" : 'none'.tr,
                   valueColor: adMultiplier > 1.0 ? Colors.purple : Colors.grey,
                   icon: Icons.bolt),
-              _buildDetailRowDialog("Bonus Premium VIP :",
-                  vipMultiplier > 1.0 ? "x1.15" : "Aucun",
-                  valueColor: vipMultiplier > 1.0 ? Colors.orange : Colors.grey,
-                  icon: Icons.star),
               const Divider(height: 30),
               Container(
                 padding: const EdgeInsets.all(15),
@@ -12462,12 +13572,12 @@ class _DefisCardState extends State<DefisCard> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text("GAIN TOTAL ESTIMÉ",
+                    Text('totalEstimatedGain'.tr,
                         style: TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.bold,
                             color: Colors.black87)),
-                    Text("$finalTotal Lames",
+                    Text("$finalTotal ${'lames'.tr}",
                         style: const TextStyle(
                             fontSize: 22,
                             fontWeight: FontWeight.bold,
@@ -12554,7 +13664,7 @@ class _DefisCardState extends State<DefisCard> {
                   newStep: 0);
             }
           },
-          child: const Text("Commencer le trajet"),
+          child: Text('startTrip'.tr),
         ),
       ));
     } else if (displayStatus == ChallengeStatus.inProgress &&
@@ -12573,7 +13683,7 @@ class _DefisCardState extends State<DefisCard> {
           buttons.add(Expanded(
             child: ElevatedButton.icon(
               icon: const Icon(Icons.my_location, size: 16),
-              label: const Text("Je suis sur place"),
+              label: Text('iAmHere'.tr),
               style: ElevatedButton.styleFrom(backgroundColor: Colors.teal),
               onPressed: _startStayTracking,
             ),
@@ -12620,10 +13730,10 @@ class _DefisCardState extends State<DefisCard> {
                     widget.challenge.id;
 
         if (isNavigationActiveForThisChallenge) {
-          buttonText = "Navigation en cours...";
+          buttonText = 'navigatingProgress'.tr;
           enableButton = false;
         } else if (isLocalPoiChallenge || isPartnerStoreChallenge) {
-          buttonText = "Reprendre la navigation";
+          buttonText = 'resumeNavigation'.tr;
           action = () async {
             int reward = await widget.calculateDynamicReward(
                 widget.challenge, _selectedTravelType);
@@ -12632,11 +13742,15 @@ class _DefisCardState extends State<DefisCard> {
           };
         } else {
           buttonText =
-              "Valider Étape (${widget.challenge.currentStep}/${widget.challenge.visitCount ?? widget.challenge.totalSteps})";
+              "${'validateStep'.tr} (${widget.challenge.currentStep}/${widget.challenge.visitCount ?? widget.challenge.totalSteps})";
           action = () {
             int nextStep = widget.challenge.currentStep + 1;
-            widget.onAction(widget.challenge, ChallengeStatus.inProgress,
-                newStep: nextStep);
+            int totalSteps =
+                widget.challenge.visitCount ?? widget.challenge.totalSteps;
+            ChallengeStatus nextStatus = nextStep >= totalSteps
+                ? ChallengeStatus.completedPendingReward
+                : ChallengeStatus.inProgress;
+            widget.onAction(widget.challenge, nextStatus, newStep: nextStep);
           };
         }
         buttons.add(Expanded(
@@ -12649,7 +13763,7 @@ class _DefisCardState extends State<DefisCard> {
       buttons.add(Expanded(
           child: ElevatedButton(
               onPressed: () => _showStoreSelectionDialog(context),
-              child: const Text("Choisir magasin"))));
+              child: Text('chooseStore'.tr))));
     } else if (displayStatus == ChallengeStatus.proofSubmissionNeeded) {
 // Bouton géré ailleurs ou non nécessaire ici
     } else if (displayStatus == ChallengeStatus.completedPendingReward) {
@@ -12672,7 +13786,7 @@ class _DefisCardState extends State<DefisCard> {
                       height: 20,
                       width: 20,
                       child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Text("Récupérer récompense"))));
+                  : Text('claimReward'.tr))));
       if (widget.challenge.proofImageIdentifier != null &&
           widget.challenge.proofImageIdentifier!.startsWith('http')) {
         buttons.add(const SizedBox(width: 8));
@@ -12684,19 +13798,19 @@ class _DefisCardState extends State<DefisCard> {
                   if (uri != null && await canLaunchUrl(uri)) {
                     await launchUrl(uri);
                   } else {
-                    _showSnackBar(context, 'Impossible d\'ouvrir l\'image.');
+                    _showSnackBar(context, 'cannotOpenImage'.tr);
                   }
                 },
                 style: OutlinedButton.styleFrom(
                     backgroundColor: defisSecondaryButton.withOpacity(0.5)),
-                child: const Text("Voir Preuve"))));
+                child: Text('seeProof'.tr))));
       }
     } else if (displayStatus == ChallengeStatus.rewardClaimed) {
       buttons.add(Expanded(
           child: ElevatedButton(
               onPressed: null,
               style: ElevatedButton.styleFrom(backgroundColor: Colors.grey),
-              child: const Text("Récompense obtenue"))));
+              child: Text('rewardClaimed'.tr))));
     } else if (displayStatus == ChallengeStatus.expired) {
       buttons.add(Expanded(
           child: ElevatedButton(
@@ -12704,7 +13818,7 @@ class _DefisCardState extends State<DefisCard> {
               style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.grey[400],
                   foregroundColor: Colors.black54),
-              child: const Text("Défi Expiré"))));
+              child: Text('challengeExpired'.tr))));
     }
 
     String statusText = "Non commencé";
@@ -12813,19 +13927,19 @@ class _DefisCardState extends State<DefisCard> {
                       Wrap(spacing: 6, children: [
                         if ((widget.challenge.visitCount ?? 1) > 1)
                           _buildDefiTag(
-                            "× ${widget.challenge.visitCount} visites",
+                            "× ${widget.challenge.visitCount} ${'visitsCount'.tr}",
                             Colors.blue,
                             Icons.repeat,
                           ),
                         if ((widget.challenge.stayDurationSeconds ?? 0) > 0)
                           _buildDefiTag(
-                            "${((widget.challenge.stayDurationSeconds ?? 0) / 60).round()} min sur place",
+                            "${((widget.challenge.stayDurationSeconds ?? 0) / 60).round()} ${"minOnSite".tr}",
                             Colors.teal,
                             Icons.timer,
                           ),
                         if ((widget.challenge.visitCount ?? 1) > 1)
                           _buildDefiTag(
-                            "Double Lames",
+                            'doubleLames'.tr,
                             Colors.purple,
                             Icons.bolt,
                           ),
@@ -12861,7 +13975,7 @@ class _DefisCardState extends State<DefisCard> {
                     // Texte avantage défi
                     String advantageText = "";
                     if (isMultiVisit && gainValue != null) {
-                      advantageText = "x$visitCount visites";
+                      advantageText = "x$visitCount ${'visitsCount'.tr}";
                     } else if (isStayChallenge) {
                       int mins =
                           ((widget.challenge.stayDurationSeconds ?? 0) / 60)
@@ -12983,13 +14097,13 @@ class _DefisCardState extends State<DefisCard> {
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: [
                       _buildTravelTypeChip(
-                          Icons.directions_walk, TravelType.walk, "Pied"),
+                          Icons.directions_walk, TravelType.walk, 'walk'.tr),
                       const SizedBox(width: 8), // Espacement manuel si besoin
                       _buildTravelTypeChip(
-                          Icons.directions_bike, TravelType.bike, "Vélo"),
+                          Icons.directions_bike, TravelType.bike, 'bike'.tr),
                       const SizedBox(width: 8),
                       _buildTravelTypeChip(
-                          Icons.directions_bus, TravelType.transit, "Transit"),
+                          Icons.directions_bus, TravelType.transit, 'transit'.tr),
                     ],
                   ),
                 ),
@@ -13189,6 +14303,202 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   int? _challengeEstimatedReward;
   final List<Worker> _workers = [];
 
+  // --- Vérification E-mail & Anti-Spam ---
+  bool _isEmailBannerDismissed = false;
+  int _emailResendCountdown = 0;
+  Timer? _emailResendTimer;
+  bool _isCheckingEmailStatus = false;
+
+  Future<void> _checkEmailVerificationStatus() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+    setState(() => _isCheckingEmailStatus = true);
+    try {
+      await user.reload();
+      final refreshedUser = FirebaseAuth.instance.currentUser;
+      if (refreshedUser != null && refreshedUser.emailVerified) {
+        if (mounted) {
+          setState(() {
+            _isCheckingEmailStatus = false;
+          });
+          _showSnackBar('emailVerifiedSuccess'.tr,
+              backgroundColor: primaryGreen);
+        }
+      } else {
+        if (mounted) {
+          setState(() => _isCheckingEmailStatus = false);
+          _showSnackBar(
+              "L'e-mail n'est pas encore validé. Pensez à cliquer sur le lien reçu (vérifiez aussi vos courriers indésirables).",
+              backgroundColor: Colors.orange);
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isCheckingEmailStatus = false);
+        _showSnackBar(
+            cleanErrorMessage(e, fallback: "Erreur lors de la vérification."),
+            backgroundColor: Colors.red);
+      }
+    }
+  }
+
+  Future<void> _resendVerificationEmail() async {
+    if (_emailResendCountdown > 0) return;
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+
+    try {
+      await user.sendEmailVerification();
+      setState(() {
+        _emailResendCountdown = 60; // 60s cooldown anti-spam
+      });
+      _emailResendTimer?.cancel();
+      _emailResendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        setState(() {
+          if (_emailResendCountdown > 1) {
+            _emailResendCountdown--;
+          } else {
+            _emailResendCountdown = 0;
+            timer.cancel();
+          }
+        });
+      });
+      if (mounted) {
+        _showSnackBar(
+            "E-mail de confirmation envoyé à ${user.email} ! Pensez à vérifier vos spams.",
+            backgroundColor: primaryGreen,
+            duration: const Duration(seconds: 4));
+      }
+    } catch (e) {
+      if (mounted) {
+        _showSnackBar(
+            cleanErrorMessage(e, fallback: "Erreur lors de l'envoi de l'e-mail."),
+            backgroundColor: Colors.red);
+      }
+    }
+  }
+
+  Widget _buildEmailVerificationBanner() {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null || user.emailVerified || _isEmailBannerDismissed) {
+      return const SizedBox.shrink();
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8.0, top: 2.0),
+      padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 8.0),
+      decoration: BoxDecoration(
+        color: Colors.amber.shade50,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.amber.shade400, width: 1.0),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.amber.withOpacity(0.08),
+            blurRadius: 4,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.mark_email_unread_rounded,
+                  color: Colors.amber.shade900, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'verifyEmailSecureGains'.tr,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.amber.shade900,
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: () {
+                  setState(() => _isEmailBannerDismissed = true);
+                },
+                borderRadius: BorderRadius.circular(12),
+                child: Padding(
+                  padding: const EdgeInsets.all(2.0),
+                  child: Icon(Icons.close, size: 16, color: Colors.amber.shade700),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            "Un e-mail de confirmation est requis pour réclamer vos récompenses et vos Lames.",
+            style: TextStyle(fontSize: 11, color: Colors.brown.shade700),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton.icon(
+                onPressed: _isCheckingEmailStatus ? null : _checkEmailVerificationStatus,
+                icon: _isCheckingEmailStatus
+                    ? const SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: primaryGreen),
+                      )
+                    : const Icon(Icons.check_circle_outline, size: 14, color: primaryGreen),
+                label: const Text(
+                  "J'ai vérifié",
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    color: primaryGreen,
+                  ),
+                ),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton.icon(
+                onPressed: _emailResendCountdown > 0 ? null : _resendVerificationEmail,
+                icon: const Icon(Icons.send_rounded, size: 12, color: Colors.white),
+                label: Text(
+                  _emailResendCountdown > 0
+                      ? "Attendre ${_emailResendCountdown}s"
+                      : "Renvoyer l'e-mail",
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _emailResendCountdown > 0 ? Colors.grey : Colors.amber.shade800,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+
   @override
   void initState() {
     super.initState();
@@ -13241,12 +14551,21 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     _workers.add(ever(homeController.arrived, _handleArrival));
 
     // --- RECALCUL AUTOMATIQUE DES GAINS ---
-    _workers.add(ever(homeController.activeRouteRawDistanceMeters,
-        (_) => _updateGainAndRouteData()));
-    _workers.add(ever(homeController.activeRouteRawDurationSeconds,
-        (_) => _updateGainAndRouteData()));
-    _workers.add(
-        ever(homeController.elevationGain, (_) => _updateGainAndRouteData()));
+    _workers.add(ever(homeController.activeRouteRawDistanceMeters, (_) {
+      if (homeController.mapStatus.value != Constants.onDestination) {
+        _updateGainAndRouteData();
+      }
+    }));
+    _workers.add(ever(homeController.activeRouteRawDurationSeconds, (_) {
+      if (homeController.mapStatus.value != Constants.onDestination) {
+        _updateGainAndRouteData();
+      }
+    }));
+    _workers.add(ever(homeController.elevationGain, (_) {
+      if (homeController.mapStatus.value != Constants.onDestination) {
+        _updateGainAndRouteData();
+      }
+    }));
 
     // Nettoyage quand on efface la destination
     _workers.add(ever(homeController.destination, (String dest) {
@@ -13255,7 +14574,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         setState(() {
           _calculatedBaseGain = 0;
           _activeChallenge = null;
+          _activeStoreTrip = null;
         });
+        navigationController.onStoreDestinationReached = null;
+        homeController.isNavigatingToStore.value = false;
       }
     }));
 
@@ -13361,7 +14683,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       setState(() {
         _destinationController.text = destination;
         _selectedTravelType = selectedMode;
+        _activeStoreTrip = null;
       });
+      navigationController.onStoreDestinationReached = null;
+      homeController.isNavigatingToStore.value = false;
 
       final place = await PhotonService().geocode(destination);
       if (place != null) {
@@ -13388,7 +14713,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     } catch (e) {
       if (mounted)
         ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text("Erreur: $e"), backgroundColor: Colors.red));
+            SnackBar(content: Text("${'error'.tr}: $e"), backgroundColor: Colors.red));
     }
   }
 
@@ -13418,7 +14743,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         } else {
           // L'API a échoué, on annule la restauration pour ne pas bloquer l'UI
           homeController.clearDestination();
-          _showSnackBar("Impossible de restaurer l'itinéraire.",
+          _showSnackBar('cannotRestoreRoute'.tr,
               backgroundColor: Colors.red);
         }
       }
@@ -13434,7 +14759,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           homeController.showTransitOptions.value = true;
         } else {
           homeController.clearDestination();
-          _showSnackBar("Délai expiré lors de la restauration de l'itinéraire.",
+          _showSnackBar('routeRestoreTimeout'.tr,
               backgroundColor: Colors.red);
         }
       }
@@ -13444,6 +14769,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   @override
   void didUpdateWidget(MainHomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.ecoStores.length != widget.ecoStores.length &&
+        widget.ecoStores.isNotEmpty) {
+      setState(() {});
+    }
     // Gestion des mises à jour venant du parent (ex: changement d'onglet vers Home avec un trajet)
     if (widget.pendingStoreTrip != null &&
         oldWidget.pendingStoreTrip != widget.pendingStoreTrip) {
@@ -13457,6 +14786,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
   @override
   void dispose() {
+    _emailResendTimer?.cancel();
     for (final worker in _workers) {
       worker.dispose();
     }
@@ -13478,7 +14808,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   void _generateDailyStoreSuggestions() async {
     if (widget.ecoStores.isEmpty) return;
 
-    Position userPos = await homeController.getMyCurrentLocation();
+    Position userPos;
+    try {
+      userPos = await homeController.getMyCurrentLocation();
+    } catch (e) {
+      debugPrint("ℹ️ Position non disponible pour les suggestions de magasins: $e");
+      return;
+    }
     List<EcoStore> candidates = [];
     final random = Random();
 
@@ -13552,7 +14888,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     navigationController.activeWorkCommuteType = null;
 
     // Callback récompense magasin : afficher popup avec bouton Valider ticket
-    navigationController.setOnStoreDestinationReachedCallback(() {
+    navigationController.setOnStoreDestinationReachedCallback(() async {
       int finalPoints = homeController.activeRouteEstimatedGain.value;
       final store = tripData.store;
       final completedAt = DateTime.now();
@@ -13561,6 +14897,35 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         _activeStoreTrip = null;
         _destinationController.clear();
       });
+
+      // 🛡️ Vérification géographique de sécurité : l'utilisateur est-il réellement proche du magasin ?
+      // Si la position est à plus de 150m des coordonnées du magasin, ce n'est PAS ce magasin !
+      double distToStore = 9999.0;
+      try {
+        final pos = await Geolocator.getCurrentPosition();
+        distToStore = Geolocator.distanceBetween(
+          pos.latitude,
+          pos.longitude,
+          store.coordinates.latitude,
+          store.coordinates.longitude,
+        );
+      } catch (e) {
+        debugPrint("Erreur vérification proximité magasin: $e");
+      }
+
+      if (distToStore > 150.0) {
+        debugPrint(
+            "⚠️ Détection magasin ignorée (distance: ${distToStore.toStringAsFixed(0)}m > 150m)");
+        (widget.addLamePoints as dynamic)(
+          finalPoints,
+          source: "Trajet terminé",
+          tripId: navigationController.lastCompletedTripId,
+          distanceMeters: homeController.activeRouteRawDistanceMeters.value,
+          durationSeconds: homeController.activeRouteRawDurationSeconds.value,
+          travelMode: homeController.currentTravelMode.value.toString(),
+        );
+        return;
+      }
 
       // Notifier le parent qu'un trajet magasin est terminé (pour afficher Valider dans l'onglet Magasins)
       widget.onStoreTripCompleted?.call(store.id, completedAt);
@@ -13573,10 +14938,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           builder: (ctx) => AlertDialog(
             shape:
                 RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-            title: const Column(children: [
-              Icon(Icons.storefront, size: 45, color: Color(0xFF388E3C)),
-              SizedBox(height: 8),
-              Text("Vous êtes arrivé(e) !",
+            title: Column(children: [
+              const Icon(Icons.storefront, size: 45, color: Color(0xFF388E3C)),
+              const SizedBox(height: 8),
+              Text('youHaveArrived'.tr,
                   style: TextStyle(fontWeight: FontWeight.bold)),
             ]),
             content: Column(
@@ -13595,7 +14960,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                     children: [
                       const Icon(Icons.eco_rounded, color: Colors.green),
                       const SizedBox(width: 8),
-                      Text("+$finalPoints Lames gagnées !",
+                      Text("+$finalPoints ${'lamesAdded'.tr}",
                           style: const TextStyle(
                               fontSize: 18,
                               fontWeight: FontWeight.bold,
@@ -13627,11 +14992,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         homeController.currentTravelMode.value.toString(),
                   );
                 },
-                child: const Text("Continuer sans valider"),
+                child: Text('continueWithoutValidating'.tr),
               ),
               ElevatedButton.icon(
                 icon: const Icon(Icons.receipt),
-                label: const Text("Valider mon achat"),
+                label: Text('validatePurchase'.tr),
                 style: ElevatedButton.styleFrom(
                     backgroundColor: primaryGreen,
                     foregroundColor: Colors.white),
@@ -13681,7 +15046,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted)
-        _showSnackBar("Itinéraire vers ${tripData.store.name} calculé !",
+        _showSnackBar("${'routeTo'.tr} ${tripData.store.name} ${'calculated'.tr} !",
             backgroundColor: primaryGreen);
     });
   }
@@ -13694,7 +15059,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     if (challenge.latitude == null || challenge.longitude == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted)
-          _showSnackBar("Ce défi n'a pas de destination géographique valide.",
+          _showSnackBar('challengeNoValidDest'.tr,
               backgroundColor: Colors.orange);
       });
       return;
@@ -13717,6 +15082,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
       navigationController.activeChallenge = challenge;
       navigationController.onStoreDestinationReached = null;
+      homeController.isNavigatingToStore.value = false;
 
       final travelMode = _selectedTravelType == TravelType.walk
           ? TravelMode.walking
@@ -13739,7 +15105,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     setState(() {
       _placePredictions = [];
+      _activeStoreTrip = null;
     });
+    navigationController.onStoreDestinationReached = null;
+    homeController.isNavigatingToStore.value = false;
 
     FocusScope.of(context).unfocus();
 
@@ -13816,7 +15185,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       if (homeController.transitRouteOptions.isEmpty) return 0;
       final route = homeController.transitRouteOptions.first;
       final leg = route['legs'][0];
-      return _calculateGainForTransitOption(leg);
+      // Base seule : les multiplicateurs sont appliqués ensuite par
+      // _calculateTotalLameGain (sinon météo/VIP/pubs seraient comptés 2 fois).
+      return _calculateGainForTransitOption(leg, isBaseOnly: true);
     }
 
     double meters = homeController.activeRouteRawDistanceMeters.value;
@@ -13890,7 +15261,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         currentLevel < 50) {
       totalLameForCurrentLevel += lameNeeded;
       currentLevel++;
-      lameNeeded *= 2; // Double à chaque niveau
+      lameNeeded = (lameNeeded * 1.20).round(); // +20% à chaque niveau
     }
 
     // Calculer les Lame nécessaires pour le niveau suivant
@@ -13992,6 +15363,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       if (widget.userProfile.nextLevelBoost > 1.0)
         totalPoints *= widget.userProfile.nextLevelBoost;
       if (widget.userProfile.isVip) totalPoints *= 1.15;
+      // Bonus de niveau (identique à _calculateTotalLameGain)
+      final levelData =
+          _calculateUserLevel(widget.userProfile.totalLameEarned ?? 0);
+      totalPoints *= 1.0 + ((levelData['currentLevel'] as int) * 0.01);
       if (widget.userProfile.adPoints >= 10) totalPoints *= 1.2;
 
       int finalGain = totalPoints.round();
@@ -14078,7 +15453,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     final lng = double.tryParse(prediction['lng']?.toString() ?? '0') ?? 0;
 
     if (lat == 0 || lng == 0) {
-      _showSnackBar("Coordonnées invalides pour le lieu sélectionné.",
+      _showSnackBar('invalidCoordinatesLocation'.tr,
           backgroundColor: Colors.red);
       return;
     }
@@ -14220,7 +15595,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   void _searchTransitRoute() async {
     if (homeController.destinationCoordinates.latitude == 0 &&
         homeController.destinationCoordinates.longitude == 0) {
-      _showSnackBar("Veuillez d'abord sélectionner une destination.",
+      _showSnackBar('pleaseSelectDestinationFirst'.tr,
           backgroundColor: Colors.orange);
       return;
     }
@@ -14263,56 +15638,64 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   Future<void> _watchAd() async {
     if (!mounted) return;
     if (widget.userProfile.adPoints >= 50) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text("Vous avez atteint le maximum de 50 Ad Points!"),
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('adPointsMaxReached'.tr),
           backgroundColor: Colors.orange));
       return;
     }
 
-    int oldAdPoints = widget.userProfile.adPoints;
+    AdMobService.showRewardedAdWithFallback(
+      context: context,
+      onRewardGranted: () async {
+        int oldAdPoints = widget.userProfile.adPoints;
 
-    try {
-      final callable = FirebaseFunctions.instance.httpsCallable('addAdPoint');
-      final result = await callable.call();
-      final data = result.data as Map<String, dynamic>?;
-      int newAdPoints =
-          (data?['newAdPoints'] as num?)?.toInt() ?? (oldAdPoints + 1);
-      bool justUnlockedBoost = oldAdPoints < 10 && newAdPoints >= 10;
+        try {
+          final callable =
+              FirebaseFunctions.instance.httpsCallable('addAdPoint');
+          final result = await callable.call({'clientBuildNumber': CURRENT_APP_BUILD_NUMBER});
+          final data = result.data as Map<String, dynamic>?;
+          int newAdPoints =
+              (data?['newAdPoints'] as num?)?.toInt() ?? (oldAdPoints + 1);
+          bool justUnlockedBoost = oldAdPoints < 10 && newAdPoints >= 10;
 
-      widget.onProfileModified();
-      if (mounted) {
-        if (justUnlockedBoost) {
-          // Notification spéciale quand on atteint 10 ADP
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Row(
-              children: const [
-                Icon(Icons.bolt_rounded, color: Colors.amber),
-                SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    "🎉 10 Ad Points atteints ! Multiplicateur x1.2 activé sur tous vos trajets !",
-                    style: TextStyle(fontWeight: FontWeight.bold),
-                  ),
+          await widget.onProfileModified();
+          if (mounted) {
+            if (justUnlockedBoost) {
+              // Notification spéciale quand on atteint 10 ADP
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Row(
+                  children: [
+                    const Icon(Icons.bolt_rounded, color: Colors.amber),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'adPoints10Reached'.tr,
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-            backgroundColor: accentGold,
-            duration: const Duration(seconds: 5),
-          ));
-        } else {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(
-                "+1 AD Point ! Vous en avez $newAdPoints/50.${newAdPoints < 10 ? ' (${10 - newAdPoints} avant le multiplicateur x1.2)' : ' ⚡ x1.2 actif !'}"),
-            backgroundColor: primaryGreen,
-          ));
+                backgroundColor: accentGold,
+                duration: const Duration(seconds: 5),
+              ));
+            } else {
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text(
+                    "${'adPointAddedMsg'.trParams({'count': '$newAdPoints'})}${newAdPoints < 10 ? ' ${'beforeMultiplierActiveNotice'.trParams({'count': '${10 - newAdPoints}'})}' : ' ⚡ ${'multiplierActive'.tr}'}"),
+                backgroundColor: primaryGreen,
+              ));
+            }
+          }
+        } catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text(cleanErrorMessage(e,
+                    fallback: "Erreur lors de la visualisation de la publicité")),
+                backgroundColor: Colors.red));
+          }
         }
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text("Erreur: $e"), backgroundColor: Colors.red));
-      }
-    }
+      },
+    );
   }
 
   // --- HELPERS UI ---
@@ -14347,7 +15730,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     ScaffoldMessenger.of(context).removeCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(message),
+        content: Text(cleanErrorMessage(message)),
         backgroundColor: backgroundColor,
         duration: duration,
       ),
@@ -14392,14 +15775,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     double durMin = homeController.activeRouteRawDurationSeconds.value / 60.0;
     double elevationMeters = homeController.elevationGain.value;
 
-    String modeLabel = "Marche";
+    String modeLabel = 'walkingMode'.tr;
     IconData modeIcon = Icons.directions_walk;
 
     if (_selectedTravelType == TravelType.bike) {
-      modeLabel = "Vélo";
+      modeLabel = 'bike'.tr;
       modeIcon = Icons.directions_bike;
     } else if (_selectedTravelType == TravelType.transit) {
-      modeLabel = "Transport";
+      modeLabel = 'transitMode'.tr;
       modeIcon = Icons.directions_bus;
     }
 
@@ -14451,7 +15834,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                           borderRadius: BorderRadius.circular(2))),
                 ),
                 Center(
-                  child: Text("Détails de la Récompense",
+                  child: Text('rewardDetails'.tr,
                       style: Theme.of(context)
                           .textTheme
                           .headlineSmall
@@ -14460,46 +15843,46 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                               fontWeight: FontWeight.bold)),
                 ),
                 const SizedBox(height: 20),
-                _buildSectionHeader("Effort Physique"),
+                _buildSectionHeader('physicalEffort'.tr),
                 _buildDetailRowDialog(
-                    "Distance réelle (${distKm.toStringAsFixed(1)} km) :",
+                    "${'actualDistance'.tr} (${distKm.toStringAsFixed(1)} km) :",
                     "+${pointsDistance.round()} L",
                     valueColor: Colors.blueGrey),
                 _buildDetailRowDialog(
-                    "Temps estimé (${durMin.toStringAsFixed(0)} min) :",
+                    "${'estimatedTime'.tr} (${durMin.toStringAsFixed(0)} min) :",
                     "+${pointsDuree.round()} L",
                     valueColor: Colors.blueGrey),
                 _buildDetailRowDialog(
-                    "Dénivelé positif :", "+${pointsDenivele.round()} L",
+                    "${'elevationGain'.tr} :", "+${pointsDenivele.round()} L",
                     valueColor: Colors.blueGrey),
                 const Divider(),
                 _buildDetailRowDialog(
-                    "Sous-total Effort :", "$baseEffortTotal Lames",
+                    "${'effortSubtotal'.tr} :", "$baseEffortTotal ${'lames'.tr}",
                     valueColor: primaryGreen, isBold: true),
                 const SizedBox(height: 20),
-                _buildSectionHeader("Vos Bonus Actifs (Multiplicateurs)"),
-                _buildDetailRowDialog("Météo Difficile :",
-                    _isWeatherBoostApplicable() ? "x1.5" : "Aucun",
+                _buildSectionHeader('activeBonusesMultipliers'.tr),
+                _buildDetailRowDialog("${'difficultWeather'.tr} :",
+                    _isWeatherBoostApplicable() ? "x1.5" : 'none'.tr,
                     valueColor: _isWeatherBoostApplicable()
                         ? Colors.green
                         : Colors.grey,
                     icon: Icons.cloud),
                 _buildDetailRowDialog(
-                    "Série Connexion :",
+                    "${'loginStreak'.tr} :",
                     widget.userProfile.nextLevelBoost > 1.0
                         ? "x${widget.userProfile.nextLevelBoost.toStringAsFixed(2)}"
-                        : "Aucun",
+                        : 'none'.tr,
                     valueColor: widget.userProfile.nextLevelBoost > 1.0
                         ? Colors.orange
                         : Colors.grey,
                     icon: Icons.local_fire_department),
-                _buildDetailRowDialog("Membre VIP :",
-                    widget.userProfile.isVip ? "x1.15" : "Aucun",
+                _buildDetailRowDialog("${'vipMember'.tr} :",
+                    widget.userProfile.isVip ? "x1.15" : 'none'.tr,
                     valueColor:
                         widget.userProfile.isVip ? accentGold : Colors.grey,
                     icon: Icons.star),
-                _buildDetailRowDialog("Boost Soutien :",
-                    widget.userProfile.adPoints >= 10 ? "x1.2" : "Aucun",
+                _buildDetailRowDialog("${'supportBoost'.tr} :",
+                    widget.userProfile.adPoints >= 10 ? "x1.2" : 'none'.tr,
                     valueColor: widget.userProfile.adPoints >= 10
                         ? Colors.purple
                         : Colors.grey,
@@ -14513,12 +15896,12 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      const Text("GAIN TOTAL ESTIMÉ",
+                      Text('totalEstimatedGain'.tr,
                           style: TextStyle(
                               fontSize: 16,
                               fontWeight: FontWeight.bold,
                               color: Colors.black87)),
-                      Text("+$totalFinalGain Lames",
+                      Text("+$totalFinalGain ${'lames'.tr}",
                           style: const TextStyle(
                               fontSize: 18,
                               fontWeight: FontWeight.bold,
@@ -14588,7 +15971,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                               borderRadius: BorderRadius.circular(2))),
                     ),
                     Center(
-                      child: Text("Détails de la Récompense",
+                      child: Text('rewardDetails'.tr,
                           style: Theme.of(context)
                               .textTheme
                               .headlineSmall
@@ -14597,43 +15980,43 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                   fontWeight: FontWeight.bold)),
                     ),
                     const SizedBox(height: 20),
-                    _buildSectionHeader("Effort Transport"),
+                    _buildSectionHeader('transitEffort'.tr),
                     _buildDetailRowDialog(
-                        "Temps estimé (${durationMinutes.toStringAsFixed(0)} min) :",
+                        "${'estimatedTime'.tr} (${durationMinutes.toStringAsFixed(0)} min) :",
                         "+${pointsDuree.round()} L",
                         valueColor: Colors.blueGrey),
-                    _buildDetailRowDialog("Correspondances ($transitCount) :",
+                    _buildDetailRowDialog("${'connections'.tr} ($transitCount) :",
                         "+${pointsTransit.round()} L",
                         valueColor: Colors.blueGrey,
                         icon: Icons.directions_bus),
                     const Divider(),
                     _buildDetailRowDialog(
-                        "Sous-total Effort :", "$baseEffortTotal Lames",
+                        "${'effortSubtotal'.tr} :", "$baseEffortTotal ${'lames'.tr}",
                         valueColor: primaryGreen, isBold: true),
                     const SizedBox(height: 20),
-                    _buildSectionHeader("Vos Bonus Actifs (Multiplicateurs)"),
-                    _buildDetailRowDialog("Météo Difficile :",
-                        _isWeatherBoostApplicable() ? "x1.5" : "Aucun",
+                    _buildSectionHeader('activeBonusesMultipliers'.tr),
+                    _buildDetailRowDialog("${'difficultWeather'.tr} :",
+                        _isWeatherBoostApplicable() ? "x1.5" : 'none'.tr,
                         valueColor: _isWeatherBoostApplicable()
                             ? Colors.green
                             : Colors.grey,
                         icon: Icons.cloud),
                     _buildDetailRowDialog(
-                        "Série Connexion :",
+                        "${'loginStreak'.tr} :",
                         widget.userProfile.nextLevelBoost > 1.0
                             ? "x${widget.userProfile.nextLevelBoost.toStringAsFixed(2)}"
-                            : "Aucun",
+                            : 'none'.tr,
                         valueColor: widget.userProfile.nextLevelBoost > 1.0
                             ? Colors.orange
                             : Colors.grey,
                         icon: Icons.local_fire_department),
-                    _buildDetailRowDialog("Membre VIP :",
-                        widget.userProfile.isVip ? "x1.15" : "Aucun",
+                    _buildDetailRowDialog("${'vipMember'.tr} :",
+                        widget.userProfile.isVip ? "x1.15" : 'none'.tr,
                         valueColor:
                             widget.userProfile.isVip ? accentGold : Colors.grey,
                         icon: Icons.star),
-                    _buildDetailRowDialog("Boost Soutien :",
-                        widget.userProfile.adPoints >= 10 ? "x1.2" : "Aucun",
+                    _buildDetailRowDialog("${'supportBoost'.tr} :",
+                        widget.userProfile.adPoints >= 10 ? "x1.2" : 'none'.tr,
                         valueColor: widget.userProfile.adPoints >= 10
                             ? Colors.purple
                             : Colors.grey,
@@ -14647,12 +16030,12 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text("GAIN TOTAL ESTIMÉ",
+                          Text('totalEstimatedGain'.tr,
                               style: TextStyle(
                                   fontSize: 16,
                                   fontWeight: FontWeight.bold,
                                   color: Colors.black87)),
-                          Text("+$totalFinalGain Lames",
+                          Text("+$totalFinalGain ${'lames'.tr}",
                               style: const TextStyle(
                                   fontSize: 18,
                                   fontWeight: FontWeight.bold,
@@ -14715,7 +16098,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Center(
-                          child: Text("📺 Vos Ad Points 📺",
+                          child: Text("📺 ${'yourAdPoints'.tr} 📺",
                               style: Theme.of(context)
                                   .textTheme
                                   .headlineSmall
@@ -14752,8 +16135,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                 children: [
                                   Text(
                                     profile.adPoints >= 10
-                                        ? "Multiplicateur x1.2 ACTIF !"
-                                        : "Multiplicateur x1.2 inactif",
+                                        ? 'adMultiplierActive'.tr
+                                        : 'adMultiplierInactive'.tr,
                                     style: TextStyle(
                                       fontWeight: FontWeight.bold,
                                       color: profile.adPoints >= 10
@@ -14764,14 +16147,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                   ),
                                   if (profile.adPoints < 10)
                                     Text(
-                                      "Encore ${10 - profile.adPoints} ADP pour activer",
+                                      "${'stillNeedAdPointsPrefix'.tr} ${10 - profile.adPoints} ${'adpToActivateSuffix'.tr}",
                                       style: const TextStyle(
                                           fontSize: 12, color: Colors.grey),
                                     )
                                   else
-                                    const Text(
-                                      "+20% sur tous vos gains de trajet",
-                                      style: TextStyle(
+                                    Text(
+                                      "+20% ${"onAllTripEarnings".tr}",
+                                      style: const TextStyle(
                                           fontSize: 12, color: Colors.grey),
                                     ),
                                 ],
@@ -14804,37 +16187,37 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
                       const SizedBox(height: 12),
                       _buildDetailRowDialog(
-                          "Ad Points actuels:", "${profile.adPoints}/50 ADP",
+                          'adPointsCurrent'.tr, "${profile.adPoints}/50 ADP",
                           icon: Icons.slow_motion_video_rounded),
                       if (profile.adPoints > 0)
                         _buildDetailRowDialog(
-                            "Prochaine perte (-$pointsLoss ADP):",
+                            'nextLossLabelWithLoss'.trParams({'loss': '$pointsLoss'}),
                             nextDecayTime,
                             icon: Icons.timer_outlined,
                             valueColor: Colors.orange[700]),
                       const SizedBox(height: 12),
                       const Divider(),
                       const SizedBox(height: 12),
-                      const Text("💡 Règles des Ad Points :",
+                      Text('adPointsRulesTitle'.tr,
                           style: TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.bold,
                               color: textDark)),
                       const SizedBox(height: 8),
-                      const Text("• Regardez une pub = +1 Ad Point (max 50)",
+                      Text('adPointsRule1'.tr,
                           style: TextStyle(fontSize: 13, color: textGrey)),
-                      const Text("• ≥ 10 ADP = multiplicateur x1.2 automatique",
+                      Text('adPointsRule2'.tr,
                           style: TextStyle(
                               fontSize: 13,
                               color: accentGold,
                               fontWeight: FontWeight.w500)),
                       const SizedBox(height: 4),
-                      const Text("• Perte toutes les 5h :",
+                      Text('adPointsRule3'.tr,
                           style: TextStyle(
                               fontSize: 13,
                               color: textGrey,
                               fontWeight: FontWeight.bold)),
-                      const Text("  - 0-9 : -1 pt   |   10-19 : -2 pts",
+                      Text('adPointsRule4'.tr,
                           style: TextStyle(fontSize: 12, color: textGrey)),
                       const Text(
                           "  - 20-29 : -3 pts   |   30-39 : -4 pts   |   40+ : -5 pts",
@@ -14844,7 +16227,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         width: double.infinity,
                         child: ElevatedButton.icon(
                           icon: const Icon(Icons.slow_motion_video_rounded),
-                          label: const Text("Regarder une Pub"),
+                          label: Text('watchAd'.tr),
                           onPressed: profile.adPoints < 50
                               ? () {
                                   Navigator.of(sheetContext).pop();
@@ -14856,7 +16239,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                       const SizedBox(height: 10),
                       Center(
                           child: TextButton(
-                              child: const Text("Fermer"),
+                              child: Text('close'.tr),
                               onPressed: () =>
                                   Navigator.of(sheetContext).pop()))
                     ]),
@@ -14966,11 +16349,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         : textGrey.withOpacity(0.7)),
                 size: 18),
             const SizedBox(width: 8),
-            Text("$joursPalier jours : ",
+            Text("$joursPalier ${'days'.tr} : ",
                 style: const TextStyle(
                     fontWeight: FontWeight.normal, fontSize: 13)),
             Text(
-                "Multiplicateur Global +${bonusPalierTotal.toStringAsFixed(2)}",
+                "${'globalMultiplier'.tr} +${bonusPalierTotal.toStringAsFixed(2)}",
                 style: TextStyle(
                     color: estAtteint
                         ? primaryGreen
@@ -15019,18 +16402,18 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Center(
-                              child: Text("🔥 Votre Série de Connexion 🔥",
+                              child: Text("🔥 ${'yourLoginStreak'.tr} 🔥",
                                   style: Theme.of(context)
                                       .textTheme
                                       .headlineSmall
                                       ?.copyWith(
                                           color: Colors.orangeAccent[700]))),
                           const SizedBox(height: 16),
-                          _buildDetailRowDialog("Série Actuelle:",
-                              "${profile.consecutiveLogins} jours",
+                          _buildDetailRowDialog('currentStreakColon'.tr,
+                              "${profile.consecutiveLogins} ${'days'.tr}",
                               icon: Icons.calendar_today_rounded),
                           _buildDetailRowDialog(
-                              "Multiplicateur Global Actuel (Série):",
+                              "${'currentGlobalMultiplierStreak'.tr} :",
                               "x${(profile.nextLevelBoost).toStringAsFixed(2)}",
                               icon: Icons.star_rate_rounded,
                               valueColor: primaryGreen),
@@ -15045,15 +16428,15 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                                   ? LOGIN_STREAK_DAYS_PER_PALIER
                                                   : 1)) &&
                                       LOGIN_STREAK_DAYS_PER_PALIER > 0
-                                  ? "🎉 Bonus de série maximum atteint ! Maintenez votre série !"
+                                  ? 'maxStreakBonusReached'.tr
                                   : (profile.consecutiveLogins == 0
-                                      ? "Connectez-vous demain pour démarrer votre série !"
+                                      ? 'loginTomorrowToStartStreak'.tr
                                       : (joursRestantsProchainPalier > 0 &&
                                               LOGIN_STREAK_DAYS_PER_PALIER >
                                                   0 &&
                                               !maxBonusAtteintViaPaliers
-                                          ? "Prochain palier dans $joursRestantsProchainPalier jour(s) :"
-                                          : "Nouveau palier atteint ou série en cours !")),
+                                          ? "${'nextTierInDaysPrefix'.tr} $joursRestantsProchainPalier ${'nextTierInDaysSuffix'.tr} :"
+                                          : 'newTierReachedOrStreakActive'.tr)),
                               style: const TextStyle(
                                   fontSize: 14,
                                   fontWeight: FontWeight.bold,
@@ -15078,12 +16461,12 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                 prochainPalierEnJours > 0)
                               Center(
                                   child: Text(
-                                      "$prochainPalierEnJours jours > Multiplicateur Global x${(1.0 + bonusDuProchainPalierReel).toStringAsFixed(2)}",
+                                      'nextTierDaysGlobalMultiplier'.trParams({'days': '$prochainPalierEnJours', 'multiplier': (1.0 + bonusDuProchainPalierReel).toStringAsFixed(2)}),
                                       style: const TextStyle(
                                           fontSize: 12, color: textGrey))),
                           ],
                           const SizedBox(height: 16),
-                          Text("Paliers de Multiplicateur Global (Série):",
+                          Text('streakTiersTitle'.tr,
                               style: Theme.of(context)
                                   .textTheme
                                   .titleMedium
@@ -15096,8 +16479,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                 ? Icons.card_giftcard_rounded
                                 : Icons.check_circle_outline_rounded),
                             label: Text(canCollect
-                                ? "Récupérer Récompense du Jour (+1 Lame)"
-                                : "Récompense du Jour Récupérée"),
+                                ? 'claimDailyRewardButton'.tr
+                                : 'dailyRewardAlreadyClaimedButton'.tr),
                             style: ElevatedButton.styleFrom(
                               minimumSize: const Size(double.infinity, 45),
                               backgroundColor:
@@ -15124,11 +16507,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                         // ✅ Succès : on met à jour le profil et on affiche le message
                                         await widget.onProfileModified();
                                         if (mounted) {
-                                          setDialogState(() {
-                                            _isClaimingReward = false;
-                                          });
+                                          if (sheetContext.mounted) {
+                                            setDialogState(() {
+                                              _isClaimingReward = false;
+                                            });
+                                          }
                                           _showSnackBar(
-                                              "Récompense récupérée (+1 Lame)!",
+                                              'dailyRewardClaimedSuccess'.tr,
                                               backgroundColor: primaryGreen);
                                         }
                                       } else {
@@ -15136,23 +16521,30 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                         // On met à jour le profil pour synchroniser la date et désactiver le bouton correctement.
                                         await widget.onProfileModified();
                                         if (mounted) {
-                                          setDialogState(() {
-                                            _isClaimingReward = false;
-                                            _hasClaimedLocally =
-                                                false; // On laisse _canCollectTodayReward() gérer l'état
-                                          });
+                                          if (sheetContext.mounted) {
+                                            setDialogState(() {
+                                              _isClaimingReward = false;
+                                              _hasClaimedLocally =
+                                                  false; // On laisse _canCollectTodayReward() gérer l'état
+                                            });
+                                          }
                                           _showSnackBar(
-                                              "Récompense déjà récupérée aujourd'hui.",
+                                              'dailyRewardAlreadyClaimedToday'.tr,
                                               backgroundColor: Colors.orange);
                                         }
                                       }
                                     } catch (e) {
                                       if (mounted) {
-                                        setDialogState(() {
-                                          _isClaimingReward = false;
-                                          _hasClaimedLocally = false;
-                                        });
-                                        _showSnackBar("Erreur: ${e.toString()}",
+                                        if (sheetContext.mounted) {
+                                          setDialogState(() {
+                                            _isClaimingReward = false;
+                                            _hasClaimedLocally = false;
+                                          });
+                                        }
+                                        _showSnackBar(
+                                            cleanErrorMessage(e,
+                                                fallback:
+                                                    'errorClaimingReward'.tr),
                                             backgroundColor: Colors.red);
                                       }
                                     }
@@ -15162,7 +16554,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                           const SizedBox(height: 10),
                           Center(
                               child: TextButton(
-                                  child: const Text("Fermer"),
+                                  child: Text('close'.tr),
                                   onPressed: () =>
                                       Navigator.of(sheetContext).pop()))
                         ]),
@@ -15180,11 +16572,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   @override
   Widget build(BuildContext context) {
     final double screenHeight = MediaQuery.of(context).size.height;
+    final bool showEmailBanner =
+        FirebaseAuth.instance.currentUser?.emailVerified == false &&
+            !_isEmailBannerDismissed;
 
     return Scaffold(
       extendBodyBehindAppBar: true,
       appBar: PreferredSize(
-        preferredSize: const Size.fromHeight(110.0),
+        preferredSize: Size.fromHeight(showEmailBanner ? 200.0 : 110.0),
         child: Obx(() {
           if (!mounted) return const SizedBox.shrink();
           return Visibility(
@@ -15225,7 +16620,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                             showDialog(
                               context: context,
                               builder: (ctx) => AlertDialog(
-                                title: const Text("Valider l'achat"),
+                                title: Text('validatePurchase'.tr),
                                 content: Text(
                                     "Pour valider votre achat chez ${store.name}, veuillez aller dans l'onglet 'Magasins'."),
                                 actions: [
@@ -15282,7 +16677,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         right: 20,
                         child: FloatingActionButton(
                           heroTag: "btn_recenter_nav",
-                          tooltip: 'Recentrer la navigation',
+                          tooltip: 'recenterNavigation'.tr,
                           backgroundColor: Colors.white,
                           child: const Icon(Icons.center_focus_strong,
                               color: Colors.blueAccent),
@@ -15312,7 +16707,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                               const TransitStatusWidget(),
                               const SizedBox(height: 8),
                               DirectionsStatusBar(onValidatePurchase: () async {
-                                Get.snackbar("Action requise",
+                                Get.snackbar('actionRequired'.tr,
                                     "Veuillez retourner à l'onglet 'Magasins'.",
                                     snackPosition: SnackPosition.BOTTOM,
                                     backgroundColor: Colors.blueAccent,
@@ -15388,49 +16783,51 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                     final showPoints =
                         homeController.showDiagnosticPoints.value;
                     return Positioned(
-                      bottom: 80,
+                      bottom: MediaQuery.of(context).padding.bottom + 115,
                       left: 20,
                       right: 20,
                       child: Row(
                         children: [
-                          // ── BOUTON TOGGLE POINTS GPS ──
-                          Expanded(
-                            flex: 2,
-                            child: ElevatedButton.icon(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: showPoints
-                                    ? Colors.blue.shade700
-                                    : Colors.grey.shade700,
-                                padding: const EdgeInsets.symmetric(
-                                    vertical: 14, horizontal: 8),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
+                          // ── BOUTON TOGGLE POINTS GPS (DEBUG UNIQUEMENT) ──
+                          if (kDebugMode) ...[
+                            Expanded(
+                              flex: 2,
+                              child: ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: showPoints
+                                      ? Colors.blue.shade700
+                                      : Colors.grey.shade700,
+                                  padding: const EdgeInsets.symmetric(
+                                      vertical: 14, horizontal: 8),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  elevation: 4,
                                 ),
-                                elevation: 4,
-                              ),
-                              icon: Icon(
-                                showPoints
-                                    ? Icons.visibility
-                                    : Icons.visibility_off,
-                                color: Colors.white,
-                                size: 20,
-                              ),
-                              label: Text(
-                                showPoints ? "Points GPS" : "Points masqués",
-                                style: const TextStyle(
+                                icon: Icon(
+                                  showPoints
+                                      ? Icons.visibility
+                                      : Icons.visibility_off,
                                   color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 11,
+                                  size: 20,
                                 ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                label: Text(
+                                  showPoints ? "Points GPS" : "Points masqués",
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 11,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                onPressed: () {
+                                  homeController.toggleDiagnosticPoints();
+                                },
                               ),
-                              onPressed: () {
-                                homeController.toggleDiagnosticPoints();
-                              },
                             ),
-                          ),
-                          const SizedBox(width: 10),
+                            const SizedBox(width: 10),
+                          ],
                           // ── BOUTON STOP NAVIGATION ──
                           Expanded(
                             flex: 3,
@@ -15503,6 +16900,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              _buildEmailVerificationBanner(),
               const SizedBox(height: 5),
               _buildTopInfoChipsRow(),
               const SizedBox(height: 10),
@@ -15534,7 +16932,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           GestureDetector(
             onTap: widget.onProfileButtonPressed,
             child: _customChip(
-              label: 'niv ${widget.userProfile.currentLevel}',
+              label: "${'levelShort'.tr} ${widget.userProfile.currentLevel}",
               backgroundColor: Colors.white,
               textColor: Colors.black,
               trailing: CircleAvatar(
@@ -15681,10 +17079,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               ] else if (showRouteSummary) ...[
                 _buildRouteSummaryUI(),
                 const SizedBox(height: 15),
-                const Padding(
-                  padding: EdgeInsets.only(left: 4.0, bottom: 4.0),
-                  child: Text("Conditions sur le trajet :",
-                      style: TextStyle(
+                Padding(
+                  padding: const EdgeInsets.only(left: 4.0, bottom: 4.0),
+                  child: Text('tripConditions'.tr,
+                      style: const TextStyle(
                           fontWeight: FontWeight.bold,
                           color: Colors.grey,
                           fontSize: 12)),
@@ -15728,7 +17126,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       },
       textInputAction: TextInputAction.search,
       decoration: InputDecoration(
-        hintText: "Où allez-vous ?",
+        hintText: 'whereAreYouGoing'.tr,
         prefixIcon: const Icon(Icons.search, color: primaryGreen),
         suffixIcon: _destinationController.text.isNotEmpty
             ? IconButton(
@@ -15789,9 +17187,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       onTap: () async {
         if (homeController.mapStatus.value == Constants.onDestination) return;
         if (_activeChallenge != null) {
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
               content:
-                  Text("Vous ne pouvez pas changer de mode pendant un défi.")));
+                  Text('cannotChangeModeDuringChallenge'.tr)));
           return;
         }
         if (_selectedTravelType == type) return;
@@ -15855,10 +17253,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
             const SizedBox(height: 4),
             Text(
               type == TravelType.walk
-                  ? "Pied"
+                  ? 'walk'.tr
                   : type == TravelType.bike
-                      ? "Vélo"
-                      : "Transit",
+                      ? 'bike'.tr
+                      : 'transit'.tr,
               style: TextStyle(
                 fontSize: 12,
                 color: isSelected ? textDark : Colors.grey[500],
@@ -15877,9 +17275,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 4.0, vertical: 8.0),
-          child: Text("Suggestions du jour",
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4.0, vertical: 8.0),
+          child: Text('suggestionsOfTheDay'.tr,
               style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
         ),
         SizedBox(
@@ -15898,12 +17296,12 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                       onTap: () {
                         widget.onShowStoresTab();
                       },
-                      child: const Center(
+                      child: Center(
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Icon(Icons.storefront, color: primaryGreen),
-                            Text("Voir plus",
+                            const Icon(Icons.storefront, color: primaryGreen),
+                            Text('seeMore'.tr,
                                 style: TextStyle(
                                     color: primaryGreen,
                                     fontWeight: FontWeight.bold)),
@@ -15972,7 +17370,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                       padding: EdgeInsets.zero),
                                   onPressed: () => widget.onStartStoreTrip(
                                       store, _selectedTravelType),
-                                  child: const Text("Y aller",
+                                  child: Text('goThere'.tr,
                                       style: TextStyle(fontSize: 12))))
                         ],
                       ),
@@ -16002,7 +17400,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               width: double.infinity,
               child: OutlinedButton.icon(
                 icon: const Icon(Icons.arrow_back, size: 18),
-                label: const Text("Choisir un autre itinéraire"),
+                label: Text('chooseAnotherRoute'.tr),
                 onPressed: () {
                   homeController.showTransitOptions.value = true;
                 },
@@ -16029,7 +17427,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                       const EdgeInsets.symmetric(horizontal: 25, vertical: 12),
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(10))),
-              child: const Text("Commencer le trajet"),
+              child: Text('startTrip'.tr),
             ),
           ],
         ),
@@ -16075,15 +17473,15 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     switch (_selectedTravelType) {
       case TravelType.walk:
         icon = Icons.directions_walk_rounded;
-        text = "À pied";
+        text = 'onFoot'.tr;
         break;
       case TravelType.bike:
         icon = Icons.directions_bike_rounded;
-        text = "À vélo";
+        text = 'byBike'.tr;
         break;
       case TravelType.transit:
         icon = Icons.directions_bus_rounded;
-        text = "Transport en commun";
+        text = 'byTransit'.tr;
         break;
     }
 
@@ -16146,11 +17544,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       String totalGainText;
 
       if (_activeStoreTrip != null) {
-        topText = "GAIN TRAJET";
+        topText = 'tripGain'.tr;
         totalGainText =
             currentTotalGain > 0 ? currentTotalGain.toString() : "-";
       } else {
-        topText = "GAIN ESTIMÉ";
+        topText = 'estimatedGain'.tr;
         totalGainText =
             currentTotalGain > 0 ? currentTotalGain.toString() : "-";
       }
@@ -16160,7 +17558,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               homeController.showTransitOptions.value);
 
       if (!hasRoute) {
-        topText = "CALCULER TRAJET";
+        topText = 'calculateTrip'.tr;
         totalGainText = "-";
       } else if (currentTotalGain == 0 && homeController.gettingRoute.value) {
         totalGainText = "...";
@@ -16267,7 +17665,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
             ),
             const Icon(Icons.emoji_events, color: Colors.purple, size: 40),
             const SizedBox(height: 10),
-            Text("Récompense du Défi",
+            Text('challengeReward'.tr,
                 style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                     color: Colors.purple, fontWeight: FontWeight.bold)),
             const SizedBox(height: 16),
@@ -16309,7 +17707,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                 children: [
                   const Icon(Icons.star, color: accentGold),
                   const SizedBox(width: 8),
-                  Text("Gain Total Estimé : $totalGain Lames",
+                  Text("${'totalEstimatedGain'.tr} : $totalGain ${'lames'.tr}",
                       style: const TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 16,
@@ -16405,7 +17803,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
             Expanded(
               child: ElevatedButton.icon(
                 icon: const Icon(Icons.search),
-                label: const Text("Voir les itinéraires"),
+                label: Text('seeRoutes'.tr),
                 onPressed: _searchTransitRoute,
                 style: ElevatedButton.styleFrom(
                     minimumSize: const Size(double.infinity, 45),
@@ -16470,7 +17868,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                       TextField(
                         controller: _originController,
                         decoration: InputDecoration(
-                          hintText: "Départ : Ma position",
+                          hintText: 'departureMyPosition'.tr,
                           isDense: true,
                           prefixIcon: const Icon(Icons.my_location, size: 18),
                           border: OutlineInputBorder(
@@ -16508,16 +17906,16 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               setState(() => _transitTimeOption = value);
             }
           },
-          children: const {
+          children: {
             TransitTimeOption.leaveNow: Padding(
                 padding: EdgeInsets.symmetric(horizontal: 8),
-                child: Text("Maintenant")),
+                child: Text('leaveNow'.tr)),
             TransitTimeOption.departAt: Padding(
                 padding: EdgeInsets.symmetric(horizontal: 8),
-                child: Text("Partir à")),
+                child: Text('departAt'.tr)),
             TransitTimeOption.arriveBy: Padding(
                 padding: EdgeInsets.symmetric(horizontal: 8),
-                child: Text("Arriver à")),
+                child: Text('arriveAt'.tr)),
           },
         ),
         if (_transitTimeOption != TransitTimeOption.leaveNow)
@@ -16556,7 +17954,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                 const Icon(Icons.emoji_events, color: Colors.purple, size: 24),
                 const SizedBox(width: 8),
-                Text("Récompense du Défi",
+                Text('challengeReward'.tr,
                     style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         color: Colors.purple, fontWeight: FontWeight.bold)),
               ]),
@@ -16589,7 +17987,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                     const Icon(Icons.star, color: accentGold),
                     const SizedBox(width: 8),
                     Text(
-                        "Gain Total Estimé : ${_challengeEstimatedReward ?? _activeChallenge!.rewardLame} Lames",
+                        "${'totalEstimatedGain'.tr} : ${_challengeEstimatedReward ?? _activeChallenge!.rewardLame} ${'lames'.tr}",
                         style: const TextStyle(
                             fontWeight: FontWeight.bold,
                             fontSize: 16,
@@ -16639,17 +18037,45 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         ),
         const SizedBox(height: 10),
         Obx(() {
-          if (homeController.transitRouteOptions.isEmpty) {
+          if (homeController.gettingRoute.value) {
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 40.0),
+              child: Center(
+                child: Column(
+                  children: [
+                    const CircularProgressIndicator(color: primaryGreen),
+                    const SizedBox(height: 16),
+                    Text('searchingRoutes'.tr,
+                        style: TextStyle(color: Colors.grey)),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          if (homeController.transitRouteOptions.isEmpty) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 30.0),
               child: Center(
                 child: Column(
                   children: [
                     Icon(Icons.directions_bus_outlined,
                         size: 50, color: Colors.grey[300]),
                     const SizedBox(height: 10),
-                    Text("Recherche d'itinéraires...",
-                        style: TextStyle(color: Colors.grey[500])),
+                    const Text(
+                      "Aucun itinéraire de transport trouvé.",
+                      style: TextStyle(color: Colors.grey, fontWeight: FontWeight.w500),
+                    ),
+                    const SizedBox(height: 12),
+                    ElevatedButton.icon(
+                      onPressed: _searchTransitRoute,
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: Text('retry'.tr),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: primaryGreen,
+                        foregroundColor: Colors.white,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -16748,7 +18174,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                 shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(8)),
                               ),
-                              child: const Text("Choisir cet itinéraire",
+                              child: Text('chooseThisRoute'.tr,
                                   style: TextStyle(fontSize: 12)),
                             ),
                           ),
@@ -16791,7 +18217,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   Widget _buildAdMinimalistIndicator() {
     final profile = widget.userProfile;
     final int decayAmount = _calculateAdPointDecay(profile.adPoints);
-    String adPointsDecayTimeString = "- $decayAmount ADP toutes les 5h";
+    String adPointsDecayTimeString = "- $decayAmount ADP ${"every5h".tr}";
 
     if (profile.adPoints > 0 && profile.lastAdPointDecayTime != null) {
       DateTime now = DateTime.now();
@@ -16800,7 +18226,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       Duration timeUntilNextDecay =
           const Duration(hours: 5) - timeSinceLastDecay;
       if (timeUntilNextDecay.isNegative) {
-        adPointsDecayTimeString = "-$decayAmount bientôt";
+        adPointsDecayTimeString = "-$decayAmount ${"soon".tr}";
       } else {
         adPointsDecayTimeString =
             "-$decayAmount dans ${timeUntilNextDecay.inHours}h${timeUntilNextDecay.inMinutes.remainder(60)}m";
@@ -16852,12 +18278,12 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
             ),
             const SizedBox(width: 3),
             if (profile.adPoints >= 10)
-              const Tooltip(
-                  message: "Multiplicateur x1.2 actif !",
+              Tooltip(
+                  message: 'multiplierActive'.tr,
                   child: Icon(Icons.bolt_rounded, color: accentGold, size: 14))
             else
               Tooltip(
-                  message: "10 ADP pour activer x1.2",
+                  message: 'tenAdpToActivate'.tr,
                   child: Icon(Icons.offline_bolt_outlined,
                       color: textGrey.withOpacity(0.5), size: 14)),
           ],
@@ -16977,14 +18403,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               ])),
           const SizedBox(width: 8),
           if (weatherBoostIsActive)
-            const Tooltip(
-              message: "Boost Météo (x1.5) actif !",
+            Tooltip(
+                  message: 'weatherBoostActive'.tr,
               child: Icon(Icons.shield_moon_rounded,
                   color: primaryGreen, size: 28),
             )
           else
             Tooltip(
-              message: "Conditions météo normales",
+              message: 'normalWeatherConditions'.tr,
               child: Icon(Icons.shield_outlined,
                   color: Colors.grey[400], size: 28),
             )
@@ -17014,8 +18440,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               children: [
                 Icon(Icons.favorite, color: Colors.red[400], size: 24),
                 const SizedBox(width: 10),
-                const Text(
-                  "Trajets favoris",
+                Text(
+                  'favoriteTrips'.tr,
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.bold,
@@ -17026,13 +18452,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                 IconButton(
                   onPressed: _showAddFavoriteRouteDialog,
                   icon: const Icon(Icons.add, color: primaryGreen),
-                  tooltip: "Ajouter un trajet favori",
+                  tooltip: 'addFavoriteTrip'.tr,
                 ),
               ],
             ),
             const SizedBox(height: 10),
             Text(
-              "Aucun trajet favori ajouté. Appuyez sur + pour en créer un !",
+              'noFavoriteTripHint'.tr,
               style: TextStyle(color: Colors.grey[600], fontSize: 14),
               textAlign: TextAlign.center,
             ),
@@ -17060,8 +18486,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
             children: [
               Icon(Icons.favorite, color: Colors.red[400], size: 24),
               const SizedBox(width: 10),
-              const Text(
-                "Trajets favoris",
+              Text(
+                'favoriteTrips'.tr,
                 style: TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.bold,
@@ -17072,7 +18498,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               IconButton(
                 onPressed: _showAddFavoriteRouteDialog,
                 icon: const Icon(Icons.add, color: primaryGreen),
-                tooltip: "Ajouter un trajet favori",
+                tooltip: 'addFavoriteTrip'.tr,
               ),
             ],
           ),
@@ -17087,7 +18513,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               child: Center(
                 child: TextButton(
                   onPressed: _showAllFavoriteRoutes,
-                  child: Text("Voir tous (${favoriteRoutes.length})"),
+                  child: Text("${'seeAll'.tr} (${favoriteRoutes.length})"),
                 ),
               ),
             ),
@@ -17097,7 +18523,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   }
 
   Widget _buildFavoriteRouteCard(Map<String, dynamic> route) {
-    String name = route['name'] ?? 'Trajet sans nom';
+    String name = route['name'] ?? 'unnamedTrip'.tr;
     String destination = route['destination'] ?? '';
 
     return Container(
@@ -17132,7 +18558,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         Icon(Icons.my_location, size: 14, color: Colors.blue),
                         const SizedBox(width: 4),
                         Text(
-                          'Position actuelle',
+                          'currentLocation'.tr,
                           style: TextStyle(
                             fontSize: 12,
                             color: Colors.blue[700],
@@ -17170,23 +18596,23 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                   }
                 },
                 itemBuilder: (context) => [
-                  const PopupMenuItem(
+                  PopupMenuItem(
                     value: 'edit',
                     child: Row(
                       children: [
-                        Icon(Icons.edit, size: 18),
-                        SizedBox(width: 8),
-                        Text('Modifier'),
+                        const Icon(Icons.edit, size: 18),
+                        const SizedBox(width: 8),
+                        Text('edit'.tr),
                       ],
                     ),
                   ),
-                  const PopupMenuItem(
+                  PopupMenuItem(
                     value: 'delete',
                     child: Row(
                       children: [
-                        Icon(Icons.delete, size: 18, color: Colors.red),
-                        SizedBox(width: 8),
-                        Text('Supprimer'),
+                        const Icon(Icons.delete, size: 18, color: Colors.red),
+                        const SizedBox(width: 8),
+                        Text('delete'.tr),
                       ],
                     ),
                   ),
@@ -17200,9 +18626,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           const Divider(height: 1),
           const SizedBox(height: 8),
           // Modes de transport
-          const Text(
-            'Choisissez votre mode de transport :',
-            style: TextStyle(
+          Text(
+            'chooseYourTravelMode'.tr,
+            style: const TextStyle(
               fontSize: 12,
               fontWeight: FontWeight.w500,
               color: textDark,
@@ -17229,8 +18655,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         Icon(Icons.directions_walk,
                             color: Colors.blue, size: 24),
                         const SizedBox(height: 4),
-                        const Text('Marche',
-                            style: TextStyle(
+                        Text('walkingMode'.tr,
+                            style: const TextStyle(
                                 fontSize: 11, fontWeight: FontWeight.w500)),
                       ],
                     ),
@@ -17256,7 +18682,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         Icon(Icons.directions_bike,
                             color: Colors.green, size: 24),
                         const SizedBox(height: 4),
-                        const Text('Vélo',
+                        Text('bike'.tr,
                             style: TextStyle(
                                 fontSize: 11, fontWeight: FontWeight.w500)),
                       ],
@@ -17283,8 +18709,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         Icon(Icons.directions_bus,
                             color: Colors.orange, size: 24),
                         const SizedBox(height: 4),
-                        const Text('Transport',
-                            style: TextStyle(
+                        Text('transitMode'.tr,
+                            style: const TextStyle(
                                 fontSize: 11, fontWeight: FontWeight.w500)),
                       ],
                     ),
@@ -17414,15 +18840,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx2, setDialogState) => AlertDialog(
-          title: const Text('Ajouter un trajet favori'),
+          title: Text('addFavoriteTrip'.tr),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextField(
                 controller: nameController,
-                decoration: const InputDecoration(
-                  labelText: 'Nom du trajet',
-                  hintText: 'Ex: Travail, Salle de sport...',
+                decoration: InputDecoration(labelText: 'tripName'.tr,
+                  hintText: 'tripNameExample'.tr,
                 ),
                 onChanged: (value) {
                   setDialogState(() => routeName = value.trim());
@@ -17442,7 +18867,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Départ : Ma position actuelle',
+                        "${'departure'.tr} : ${'myCurrentPosition'.tr}",
                         style: TextStyle(
                             color: Colors.blue[800],
                             fontWeight: FontWeight.w500),
@@ -17454,10 +18879,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               const SizedBox(height: 16),
               TextField(
                 controller: destController,
-                decoration: const InputDecoration(
-                  labelText: 'Destination',
-                  hintText: 'Adresse de destination',
-                  prefixIcon: Icon(Icons.location_on),
+                decoration: InputDecoration(
+                  labelText: 'destination'.tr,
+                  hintText: 'destinationAddress'.tr,
+                  prefixIcon: const Icon(Icons.location_on),
                 ),
                 onChanged: (value) {
                   setDialogState(() => destination = value.trim());
@@ -17468,13 +18893,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx2),
-              child: const Text('Annuler'),
+              child: Text('cancel'.tr),
             ),
             ElevatedButton(
               onPressed: routeName.isNotEmpty && destination.isNotEmpty
                   ? () => _saveFavoriteRoute(routeName, '', destination, true)
                   : null,
-              child: const Text('Ajouter'),
+              child: Text('add'.tr),
             ),
           ],
         ),
@@ -17486,17 +18911,20 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     String routeName = route['name'] ?? '';
     String destination = route['destination'] ?? '';
 
+    final TextEditingController routeNameController =
+        TextEditingController(text: routeName);
+
     showDialog(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
-          title: const Text('Modifier le trajet favori'),
+          title: Text('editFavoriteTrip'.tr),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextField(
-                decoration: const InputDecoration(labelText: 'Nom du trajet'),
-                controller: TextEditingController(text: routeName),
+                decoration: InputDecoration(labelText: 'tripName'.tr),
+                controller: routeNameController,
                 onChanged: (value) => routeName = value,
               ),
               const SizedBox(height: 16),
@@ -17514,7 +18942,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Départ : Ma position actuelle',
+                        "${'departure'.tr} : ${'myCurrentPosition'.tr}",
                         style: TextStyle(
                           color: Colors.blue[800],
                           fontWeight: FontWeight.w500,
@@ -17526,9 +18954,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               ),
               const SizedBox(height: 16),
               TextField(
-                decoration: const InputDecoration(
-                  labelText: 'Destination',
-                  prefixIcon: Icon(Icons.location_on),
+                decoration: InputDecoration(
+                  labelText: 'destination'.tr,
+                  prefixIcon: const Icon(Icons.location_on),
                 ),
                 controller: TextEditingController(text: destination),
                 onChanged: (value) => destination = value,
@@ -17538,14 +18966,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context),
-              child: const Text('Annuler'),
+              child: Text('cancel'.tr),
             ),
             ElevatedButton(
               onPressed: routeName.isNotEmpty && destination.isNotEmpty
                   ? () => _updateFavoriteRoute(
                       route, routeName, '', destination, true)
                   : null,
-              child: const Text('Modifier'),
+              child: Text('edit'.tr),
             ),
           ],
         ),
@@ -17565,8 +18993,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           children: [
             Row(
               children: [
-                const Text(
-                  'Tous les trajets favoris',
+                Text(
+                  'allFavoriteTrips'.tr,
                   style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
                 ),
                 const Spacer(),
@@ -17622,7 +19050,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Trajet favori '$name' ajouté !"),
+            content: Text("${'favoriteTrip'.tr} '$name' ${'addedExcl'.tr}"),
             backgroundColor: Colors.green,
           ),
         );
@@ -17634,7 +19062,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Erreur lors de l'ajout: $e"),
+            content: Text("${'errorDuringAdd'.tr}: $e"),
             backgroundColor: Colors.red,
           ),
         );
@@ -17677,7 +19105,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Trajet favori '$name' modifié !"),
+            content: Text("${'favoriteTrip'.tr} '$name' ${'modifiedExcl'.tr}"),
             backgroundColor: Colors.green,
           ),
         );
@@ -17689,7 +19117,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Erreur lors de la modification: $e"),
+            content: Text("${'errorDuringEdit'.tr}: $e"),
             backgroundColor: Colors.red,
           ),
         );
@@ -17701,17 +19129,17 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Supprimer le trajet favori'),
+        title: Text('deleteFavoriteTrip'.tr),
         content:
-            Text("Êtes-vous sûr de vouloir supprimer '${route['name']}' ?"),
+            Text("${'deleteFavoriteConfirm'.tr} '${route['name']}' ?"),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('Annuler'),
+            child: Text('cancel'.tr),
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Supprimer', style: TextStyle(color: Colors.red)),
+            child: Text('delete'.tr, style: const TextStyle(color: Colors.red)),
           ),
         ],
       ),
@@ -17737,7 +19165,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Trajet favori '${route['name']}' supprimé"),
+            content: Text("${'favoriteTrip'.tr} '${route['name']}' ${'deletedWord'.tr}"),
             backgroundColor: Colors.orange,
           ),
         );
@@ -17749,7 +19177,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Erreur lors de la suppression: $e"),
+            content: Text("${'errorDuringDelete'.tr}: $e"),
             backgroundColor: Colors.red,
           ),
         );
@@ -17760,13 +19188,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   String _getModeLabel(TravelType mode) {
     switch (mode) {
       case TravelType.walk:
-        return 'Marche';
+        return 'walkingMode'.tr;
       case TravelType.bike:
-        return 'Vélo';
+        return 'bike'.tr;
       case TravelType.transit:
-        return 'Transport';
+        return 'transitMode'.tr;
       default:
-        return 'Marche';
+        return 'walkingMode'.tr;
     }
   }
 
@@ -17851,12 +19279,36 @@ class _StoresScreenState extends State<StoresScreen> {
   bool _showOnlyFavorites = false;
 
   List<String> _selectedCategories = [];
+  String _getCategoryLabel(String cat) {
+    switch (cat) {
+      case 'Alimentation':
+        return 'categoryFood'.tr;
+      case 'Cosmétique':
+        return 'categoryCosmetics'.tr;
+      case 'Vêtement':
+        return 'categoryClothing'.tr;
+      case 'Grande surface':
+        return 'categorySupermarket'.tr;
+      default:
+        return cat;
+    }
+  }
+
   final List<String> _availableCategories = [
     'Alimentation',
     'Cosmétique',
     'Vêtement',
     'Grande surface'
   ];
+
+
+  @override
+  void didUpdateWidget(covariant StoresScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.ecoStores.length != widget.ecoStores.length) {
+      _applySortAndFilter();
+    }
+  }
 
   @override
   void initState() {
@@ -17952,13 +19404,13 @@ class _StoresScreenState extends State<StoresScreen> {
         return StatefulBuilder(
           builder: (context, setStateDialog) {
             return AlertDialog(
-              title: const Text("Trier par catégorie"),
+              title: Text('sortByCategory'.tr),
               content: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: _availableCategories.map((cat) {
                     return CheckboxListTile(
-                      title: Text(cat),
+                      title: Text(_getCategoryLabel(cat)),
                       value: tempSelected.contains(cat),
                       activeColor: primaryGreen,
                       onChanged: (bool? value) {
@@ -17977,7 +19429,7 @@ class _StoresScreenState extends State<StoresScreen> {
               actions: [
                 TextButton(
                   onPressed: () => Navigator.pop(context),
-                  child: const Text("Annuler"),
+                  child: Text('cancel'.tr),
                 ),
                 ElevatedButton(
                   onPressed: () {
@@ -17987,7 +19439,7 @@ class _StoresScreenState extends State<StoresScreen> {
                     _applySortAndFilter();
                     Navigator.pop(context);
                   },
-                  child: const Text("Appliquer"),
+                  child: Text('apply'.tr),
                 )
               ],
             );
@@ -18007,7 +19459,7 @@ class _StoresScreenState extends State<StoresScreen> {
           return StatefulBuilder(
             builder: (context, setStateDialog) {
               return AlertDialog(
-                title: const Text("Filtrer par distance"),
+                title: Text('filterByDistance'.tr),
                 content: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -18018,7 +19470,7 @@ class _StoresScreenState extends State<StoresScreen> {
                             activeColor: primaryGreen,
                             onChanged: (v) =>
                                 setStateDialog(() => tempUse = v!)),
-                        const Text("Limiter le rayon"),
+                        Text('limitRadius'.tr),
                       ],
                     ),
                     if (tempUse) ...[
@@ -18042,7 +19494,7 @@ class _StoresScreenState extends State<StoresScreen> {
                 actions: [
                   TextButton(
                       onPressed: () => Navigator.pop(context),
-                      child: const Text("Annuler")),
+                      child: Text('cancel'.tr)),
                   ElevatedButton(
                     onPressed: () {
                       setState(() {
@@ -18052,7 +19504,7 @@ class _StoresScreenState extends State<StoresScreen> {
                       _applySortAndFilter();
                       Navigator.pop(context);
                     },
-                    child: const Text("Appliquer"),
+                    child: Text('apply'.tr),
                   )
                 ],
               );
@@ -18098,8 +19550,8 @@ class _StoresScreenState extends State<StoresScreen> {
                         size: 16,
                         color: Colors.white),
                     label: Text(_currentSort == StoreSortOption.proximity
-                        ? "Proximité"
-                        : "Rentabilité"),
+                        ? 'proximity'.tr
+                        : 'profitability'.tr),
                     backgroundColor: primaryGreen,
                     labelStyle: const TextStyle(
                         color: Colors.white,
@@ -18119,8 +19571,8 @@ class _StoresScreenState extends State<StoresScreen> {
                     avatar: Icon(Icons.radar,
                         size: 16, color: _useRadius ? Colors.white : textDark),
                     label: Text(_useRadius
-                        ? "Rayon: ${_radiusKm.round()} km"
-                        : "Monde entier"),
+                        ? "${'radiusLabel'.tr}: ${_radiusKm.round()} km"
+                        : 'entireWorld'.tr),
                     backgroundColor: _useRadius
                         ? primaryGreen.withOpacity(0.8)
                         : Colors.grey[200],
@@ -18137,8 +19589,8 @@ class _StoresScreenState extends State<StoresScreen> {
                             ? Colors.white
                             : textDark),
                     label: Text(_selectedCategories.isNotEmpty
-                        ? "${_selectedCategories.length} Catégorie(s)"
-                        : "Catégories"),
+                        ? "${_selectedCategories.length} ${"categoriesCount".tr}"
+                        : 'categories'.tr),
                     backgroundColor: _selectedCategories.isNotEmpty
                         ? primaryGreen.withOpacity(0.8)
                         : Colors.grey[200],
@@ -18155,8 +19607,8 @@ class _StoresScreenState extends State<StoresScreen> {
                         size: 16,
                         color: _showOnlyFavorites ? Colors.white : textDark),
                     label: Text(_showOnlyFavorites
-                        ? "Favoris uniquement"
-                        : "Tous les magasins"),
+                        ? 'favoritesOnly'.tr
+                        : 'allStores'.tr),
                     backgroundColor:
                         _showOnlyFavorites ? accentGold : Colors.grey[200],
                     labelStyle: TextStyle(
@@ -18171,7 +19623,7 @@ class _StoresScreenState extends State<StoresScreen> {
                   ),
                   const SizedBox(width: 8),
                   Chip(
-                    label: Text("${_sortedStores.length} résultat(s)"),
+                    label: Text("${_sortedStores.length} ${'resultsCount'.tr}"),
                     backgroundColor: Colors.transparent,
                     shape: StadiumBorder(
                         side: BorderSide(color: Colors.grey.shade300)),
@@ -18199,8 +19651,8 @@ class _StoresScreenState extends State<StoresScreen> {
                                 color: Colors.grey),
                             const SizedBox(height: 10),
                             Text(_showOnlyFavorites
-                                ? "Aucun magasin favori trouvé."
-                                : "Aucun magasin trouvé dans ce rayon."),
+                                ? 'noFavoriteStoreFound'.tr
+                                : 'noStoreInRadius'.tr),
                             if (_useRadius && !_showOnlyFavorites)
                               TextButton(
                                   onPressed: () {
@@ -18210,7 +19662,7 @@ class _StoresScreenState extends State<StoresScreen> {
                                     });
                                   },
                                   child:
-                                      const Text("Afficher tout sans limite")),
+                                      Text('showAllNoLimit'.tr)),
                             if (_showOnlyFavorites)
                               TextButton(
                                   onPressed: () {
@@ -18220,7 +19672,7 @@ class _StoresScreenState extends State<StoresScreen> {
                                     });
                                   },
                                   child:
-                                      const Text("Afficher tous les magasins"))
+                                      Text('showAllStores'.tr))
                           ],
                         ),
                       )
@@ -18243,8 +19695,8 @@ class _StoresScreenState extends State<StoresScreen> {
                                           shape: RoundedRectangleBorder(
                                               borderRadius:
                                                   BorderRadius.circular(20))),
-                                      child: const Text(
-                                          "Charger plus de magasins"),
+                                      child: Text(
+                                          'loadMoreStores'.tr),
                                     ),
                                   ),
                                 );
@@ -18325,6 +19777,7 @@ class _StoreCardState extends State<StoreCard> {
 // États locaux pour calcul immédiat
   double _localBoostAmount = 0.0;
   DateTime _localLastUpdate = DateTime.now();
+
 
   @override
   void initState() {
@@ -18458,22 +19911,22 @@ class _StoreCardState extends State<StoreCard> {
       lossAmount = isPremium ? 0.05 : 0.10;
     } else if (amount >= 0.60) {
       stepMinutes = 5;
-      lossAmount = 0.60;
+      lossAmount = 0.06;
     } else if (amount >= 0.50) {
       stepMinutes = 10;
-      lossAmount = 0.50;
+      lossAmount = 0.05;
     } else if (amount >= 0.40) {
       stepMinutes = 15;
-      lossAmount = 0.40;
+      lossAmount = 0.04;
     } else if (amount >= 0.30) {
       stepMinutes = 20;
-      lossAmount = 0.30;
+      lossAmount = 0.03;
     } else if (amount >= 0.20) {
       stepMinutes = 25;
-      lossAmount = 0.20;
+      lossAmount = 0.02;
     } else if (amount >= 0.10) {
       stepMinutes = 30;
-      lossAmount = 0.10;
+      lossAmount = 0.01;
     } else {
       stepMinutes = 60;
       lossAmount = 0.01;
@@ -18524,8 +19977,8 @@ class _StoreCardState extends State<StoreCard> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text("Erreur lors de la mise à jour des favoris"),
+          SnackBar(
+          content: Text('errorUpdatingFavorites'.tr),
             backgroundColor: Colors.red,
           ),
         );
@@ -18534,51 +19987,85 @@ class _StoreCardState extends State<StoreCard> {
   }
 
   Future<void> _watchAdForBoost() async {
-    showDialog(
+    AdMobService.showRewardedAdWithFallback(
       context: context,
-      barrierDismissible: false,
-      builder: (c) => const Center(child: CircularProgressIndicator()),
+      onRewardGranted: () async {
+        showDialog(
+          context: context,
+          barrierDismissible: false,
+          builder: (c) => Center(
+            child: Card(
+              color: Colors.white,
+              child: Padding(
+                padding: const EdgeInsets.all(20.0),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const CircularProgressIndicator(color: primaryGreen),
+                    const SizedBox(height: 12),
+                    Text('applyingBoost'.tr,
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        try {
+          final callable =
+              FirebaseFunctions.instance.httpsCallable('addStoreBoost');
+          final result = await callable.call({
+            'storeId': widget.store.id,
+            'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
+          });
+          final data = result.data as Map<String, dynamic>?;
+
+          if (mounted && Navigator.canPop(context)) {
+            Navigator.pop(context);
+          }
+
+          final double newAmount =
+              (data?['newAmount'] as num?)?.toDouble() ?? 0.0;
+          final double gain = (data?['gain'] as num?)?.toDouble() ?? 0.01;
+          final bool maxReached = data?['maxReached'] == true;
+          final bool effectivelySuperPremium =
+              data?['effectivelySuperPremium'] == true;
+
+          if (maxReached) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('maximumReachedKeepLevel'.tr)));
+          } else {
+            String statusMsg =
+                effectivelySuperPremium ? " (SUPER PREMIUM !)" : "";
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content:
+                    Text("${'boostActivated'.tr} +${gain.toStringAsFixed(2)}%$statusMsg"),
+                backgroundColor: effectivelySuperPremium
+                    ? Colors.amber[800]
+                    : Colors.green));
+          }
+
+          setState(() {
+            _localBoostAmount = newAmount;
+            _localLastUpdate = DateTime.now();
+          });
+          _recalcBoostDisplay();
+          _updateTimerState();
+        } catch (e) {
+          if (mounted && Navigator.canPop(context)) {
+            Navigator.pop(context);
+          }
+          debugPrint("Erreur addStoreBoost: $e");
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content:
+                    Text(cleanErrorMessage(e, fallback: 'errorDuringBoost'.tr)),
+                backgroundColor: Colors.red));
+          }
+        }
+      },
     );
-    await Future.delayed(const Duration(seconds: 2));
-    if (Get.isDialogOpen ?? false) Get.back();
-
-    try {
-      final callable =
-          FirebaseFunctions.instance.httpsCallable('addStoreBoost');
-      final result = await callable.call({'storeId': widget.store.id});
-      final data = result.data as Map<String, dynamic>?;
-
-      final double newAmount = (data?['newAmount'] as num?)?.toDouble() ?? 0.0;
-      final double gain = (data?['gain'] as num?)?.toDouble() ?? 0.01;
-      final bool maxReached = data?['maxReached'] == true;
-      final bool effectivelySuperPremium =
-          data?['effectivelySuperPremium'] == true;
-
-      if (maxReached) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Maximum atteint ! Maintenez ce niveau.")));
-      } else {
-        String statusMsg = effectivelySuperPremium ? " (SUPER PREMIUM !)" : "";
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content:
-                Text("Boost activé ! +${gain.toStringAsFixed(2)}%$statusMsg"),
-            backgroundColor:
-                effectivelySuperPremium ? Colors.amber[800] : Colors.green));
-      }
-
-      setState(() {
-        _localBoostAmount = newAmount;
-        _localLastUpdate = DateTime.now();
-      });
-      _recalcBoostDisplay();
-    } catch (e) {
-      debugPrint("Erreur addStoreBoost: $e");
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text("Erreur boost: ${e.toString()}"),
-            backgroundColor: Colors.red));
-      }
-    }
   }
 
 // ===========================================================================
@@ -18603,31 +20090,34 @@ class _StoreCardState extends State<StoreCard> {
         return;
       }
 
-      final directionsService = DirectionsService();
-
-      TravelMode mode = TravelMode.walking;
-      if (_selectedTravelType == TravelType.bike) mode = TravelMode.bicycling;
-      if (_selectedTravelType == TravelType.transit) mode = TravelMode.transit;
-
-      final request = DirectionsRequest(
-        origin: "${userPos.latitude},${userPos.longitude}",
-        destination:
-            "${widget.store.coordinates.latitude},${widget.store.coordinates.longitude}",
-        travelMode: mode,
-      );
+      String modeStr = 'walking';
+      if (_selectedTravelType == TravelType.bike) modeStr = 'bicycling';
+      if (_selectedTravelType == TravelType.transit) modeStr = 'transit';
 
       // Utiliser null pour détecter si l'API répond vraiment
       double? durationMins;
       double? distKm;
 
-      await directionsService.route(request,
-          (DirectionsResult response, status) {
-        if (status == DirectionsStatus.ok && response.routes!.isNotEmpty) {
-          final leg = response.routes!.first.legs!.first;
-          durationMins = (leg.duration!.value! / 60.0);
-          distKm = (leg.distance!.value! / 1000.0);
-        }
+      final dirCallable =
+          FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
+      final dirRes = await dirCallable.call({
+        'origin': "${userPos.latitude},${userPos.longitude}",
+        'destination':
+            "${widget.store.coordinates.latitude},${widget.store.coordinates.longitude}",
+        'mode': modeStr,
       });
+      final dirData = Map<String, dynamic>.from(dirRes.data as Map);
+      if (dirData['status'] == 'OK' &&
+          dirData['routes'] != null &&
+          (dirData['routes'] as List).isNotEmpty) {
+        final route0 = (dirData['routes'] as List).first as Map;
+        final legs = route0['legs'] as List?;
+        if (legs != null && legs.isNotEmpty) {
+          final leg = legs.first as Map;
+          durationMins = ((leg['duration']['value'] as num).toDouble() / 60.0);
+          distKm = ((leg['distance']['value'] as num).toDouble() / 1000.0);
+        }
+      }
 
       // Si l'API n'a pas répondu, on n'affiche pas de gain fictif
       if (durationMins == null || distKm == null) {
@@ -18648,6 +20138,13 @@ class _StoreCardState extends State<StoreCard> {
       if (_selectedTravelType == TravelType.transit) mult = 0.8;
 
 // Bonus de niveau, VIP, etc.
+      final levelData =
+          _calculateUserLevel(widget.userProfile.totalLameEarned ?? 0);
+      final int currentLevel =
+          (levelData['currentLevel'] as num?)?.toInt() ?? 1;
+      double levelMultiplier = 1.0 + (currentLevel * 0.01);
+      effort *= levelMultiplier;
+
       if (widget.userProfile.nextLevelBoost > 1.0)
         effort *= widget.userProfile.nextLevelBoost;
       if (widget.userProfile.isVip) effort *= 1.15;
@@ -18693,20 +20190,20 @@ class _StoreCardState extends State<StoreCard> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text("Détail Gain Trajet",
+                  Text('tripGainDetail'.tr,
                       style: Theme.of(context).textTheme.headlineSmall),
                   const Divider(),
                   Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text("Effort de base"),
+                        Text('baseEffort'.tr),
                         Text("$_effortBonus L"),
                       ]),
                   if (_weatherMultiplier != null)
                     Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text("Météo"),
+                          Text('weather'.tr),
                           Text("x$_weatherMultiplier",
                               style: const TextStyle(color: Colors.green)),
                         ]),
@@ -18733,29 +20230,31 @@ class _StoreCardState extends State<StoreCard> {
     showDialog(
         context: context,
         builder: (ctx) => AlertDialog(
-              title: const Text("Info Boost"),
+              title: Text('boostInfo'.tr),
               content: SingleChildScrollView(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text("Statut: ${vip ? "PREMIUM" : "STANDARD"}",
+                    Text("${'status'.tr}: ${vip ? "VIP" : 'standard'.tr}",
                         style: TextStyle(
                             fontWeight: FontWeight.bold,
                             color: vip ? Colors.amber : Colors.grey)),
                     const SizedBox(height: 10),
-                    const Text("Gain par pub :"),
+                    Text('gainPerAd'.tr),
                     Text(vip
                         ? "+0.02% (ou +0.4% si > 1%)"
                         : "+0.01% (ou +0.2% si > 1%)"),
                     const SizedBox(height: 10),
-                    const Text("Paliers de perte (Decay) :"),
+                    Text('decayTiers'.tr),
                     _ruleRow("< 0.10", "1h", "-0.01"),
-                    _ruleRow("0.10", "30m", "-0.2"),
-                    _ruleRow("0.20", "25m", "-0.2"),
-                    _ruleRow(
-                        "0.40", vip ? "15m" : "15m", vip ? "-0.2" : "-0.4"),
-                    _ruleRow("0.60", vip ? "15m" : "5m", vip ? "-0.3" : "-0.6"),
-                    _ruleRow("> 1.0", "5m", "Variable"),
+                    _ruleRow("0.10 - 0.19", "30m", "-0.01"),
+                    _ruleRow("0.20 - 0.29", "25m", "-0.02"),
+                    _ruleRow("0.30 - 0.39", "20m", "-0.03"),
+                    _ruleRow("0.40 - 0.49", "15m", "-0.04"),
+                    _ruleRow("0.50 - 0.59", "10m", "-0.05"),
+                    _ruleRow("0.60 - 0.99", "5m", "-0.06"),
+                    _ruleRow(">= 1.00", vip ? "10m" : "5m",
+                        vip ? "-0.05" : "-0.10"),
                   ],
                 ),
               ),
@@ -18778,8 +20277,8 @@ class _StoreCardState extends State<StoreCard> {
 // --- 1. CALCUL DE LA FIDÉLITÉ ---
     List<Widget> loyaltyWidgets = [];
     if (widget.store.loyaltyRules.isEmpty) {
-      loyaltyWidgets.add(const Text("Aucun palier de fidélité configuré.",
-          style: TextStyle(fontStyle: FontStyle.italic, color: Colors.grey)));
+      loyaltyWidgets.add(Text('noLoyaltyTiersConfigured'.tr,
+          style: const TextStyle(fontStyle: FontStyle.italic, color: Colors.grey)));
     } else {
       Map<String, dynamic> storeProgress =
           widget.userProfile.loyaltyProgress[widget.store.id] ?? {};
@@ -18935,13 +20434,13 @@ class _StoreCardState extends State<StoreCard> {
                                   color: isGold
                                       ? Colors.black87
                                       : Colors.green[800])),
-                          const Text("Cashback Total",
-                              style: TextStyle(fontSize: 9)),
+                          Text('cashbackTotal'.tr,
+                              style: const TextStyle(fontSize: 9)),
 
 // Indication du boost si actif
                           if (_currentBoostVal > 0)
                             Text(
-                                "(dont +${_currentBoostVal.toStringAsFixed(1)} boost)",
+                                "(+${_currentBoostVal.toStringAsFixed(1)}% ${'boostCashback'.tr})",
                                 style: const TextStyle(
                                     fontSize: 8,
                                     color: Colors.purple,
@@ -18980,8 +20479,6 @@ class _StoreCardState extends State<StoreCard> {
                 ],
               ),
               const SizedBox(height: 10),
-              Text(widget.store.description,
-                  style: const TextStyle(fontSize: 13)),
               const Divider(),
 
 // --- SECTION BOOST CASHBACK ---
@@ -18999,7 +20496,7 @@ class _StoreCardState extends State<StoreCard> {
                           Row(children: [
                             const Icon(Icons.bolt, color: Colors.purple),
                             const SizedBox(width: 5),
-                            const Text("Boost Cashback",
+                            Text('boostCashback'.tr,
                                 style: TextStyle(
                                     fontWeight: FontWeight.bold,
                                     color: Colors.purple)),
@@ -19029,7 +20526,7 @@ class _StoreCardState extends State<StoreCard> {
                       child: ElevatedButton.icon(
                         onPressed: _watchAdForBoost,
                         icon: const Icon(Icons.play_circle_fill),
-                        label: const Text("Regarder une pub (+Boost)"),
+                        label: Text('watchAdBoost'.tr),
                         style: ElevatedButton.styleFrom(
                             backgroundColor: Colors.purple,
                             foregroundColor: Colors.white),
@@ -19054,7 +20551,7 @@ class _StoreCardState extends State<StoreCard> {
                       Row(children: [
                         Icon(Icons.stars, color: Colors.amber[900], size: 18),
                         const SizedBox(width: 8),
-                        Text("Votre Fidélité",
+                        Text('yourLoyalty'.tr,
                             style: TextStyle(
                                 fontWeight: FontWeight.bold,
                                 color: Colors.amber[900])),
@@ -19119,7 +20616,7 @@ class _StoreCardState extends State<StoreCard> {
                       IconButton(
                         icon:
                             const Icon(Icons.receipt_long, color: Colors.teal),
-                        tooltip: "Historique cashback",
+                        tooltip: 'cashbackHistory'.tr,
                         onPressed: _showCashbackHistory,
                       ),
                       if (canValidate) ...[
@@ -19127,7 +20624,7 @@ class _StoreCardState extends State<StoreCard> {
                         Expanded(
                           child: ElevatedButton.icon(
                             icon: const Icon(Icons.receipt),
-                            label: const Text("Valider"),
+                            label: Text('validate'.tr),
                             onPressed: _onValidatePurchase,
                             style: ElevatedButton.styleFrom(
                                 backgroundColor: primaryGreen,
@@ -19177,10 +20674,10 @@ class _StoreCardState extends State<StoreCard> {
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Column(children: [
-          Icon(Icons.emoji_events, size: 45, color: Colors.amber),
-          SizedBox(height: 8),
-          Text("Visite validée !",
+        title: Column(children: [
+          const Icon(Icons.emoji_events, size: 45, color: Colors.amber),
+          const SizedBox(height: 8),
+          Text('visitValidated'.tr,
               style: TextStyle(fontWeight: FontWeight.bold)),
         ]),
         content: Column(
@@ -19198,7 +20695,7 @@ class _StoreCardState extends State<StoreCard> {
                 children: [
                   const Icon(Icons.local_fire_department, color: Colors.green),
                   const SizedBox(width: 8),
-                  Text("+$lameGain Lames gagnées !",
+                  Text("+$lameGain ${"lamesWon".tr}",
                       style: const TextStyle(
                           fontSize: 18,
                           fontWeight: FontWeight.bold,
@@ -19207,10 +20704,10 @@ class _StoreCardState extends State<StoreCard> {
               ),
             ),
             const SizedBox(height: 16),
-            const Text(
-              "Voulez-vous scanner votre ticket de caisse pour obtenir du cashback ?",
+            Text(
+              'confirmScanReceiptQuestion'.tr,
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 14),
+              style: const TextStyle(fontSize: 14),
             ),
           ],
         ),
@@ -19218,18 +20715,16 @@ class _StoreCardState extends State<StoreCard> {
           TextButton(
             onPressed: () {
               Navigator.pop(ctx);
-              widget.onAddLame(lameGain, source: "Visite ${widget.store.name}");
             },
-            child: const Text("Passer"),
+            child: Text('skip'.tr),
           ),
           ElevatedButton.icon(
             icon: const Icon(Icons.camera_alt),
-            label: const Text("Scanner le ticket"),
+            label: Text('scanReceipt'.tr),
             style: ElevatedButton.styleFrom(
                 backgroundColor: primaryGreen, foregroundColor: Colors.white),
             onPressed: () {
               Navigator.pop(ctx);
-              widget.onAddLame(lameGain, source: "Visite ${widget.store.name}");
               _startReceiptScan();
             },
           ),
@@ -19242,7 +20737,10 @@ class _StoreCardState extends State<StoreCard> {
     final ImagePicker picker = ImagePicker();
     final XFile? photo = await picker.pickImage(
       source: ImageSource.camera,
-      imageQuality: 85,
+      // L'API NVIDIA limite l'image base64 à ~180 000 caractères : on réduit la photo
+      maxWidth: 1000,
+      maxHeight: 1400,
+      imageQuality: 50,
       preferredCameraDevice: CameraDevice.rear,
     );
 
@@ -19252,13 +20750,13 @@ class _StoreCardState extends State<StoreCard> {
     showDialog(
       context: context,
       barrierDismissible: false, // Empêche de fermer en cliquant dehors
-      builder: (c) => const AlertDialog(
+      builder: (c) => AlertDialog(
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            CircularProgressIndicator(),
-            SizedBox(height: 16),
-            Text("Analyse du ticket par IA..."),
+            const CircularProgressIndicator(),
+            const SizedBox(height: 16),
+            Text('analyzingReceiptAi'.tr),
           ],
         ),
       ),
@@ -19320,7 +20818,7 @@ class _StoreCardState extends State<StoreCard> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-              content: Text("Erreur analyse: $e"), backgroundColor: Colors.red),
+              content: Text("${'analysisError'.tr}: $e"), backgroundColor: Colors.red),
         );
       }
     }
@@ -19333,6 +20831,15 @@ class _StoreCardState extends State<StoreCard> {
       final bytes = await imageFile.readAsBytes();
       final base64Image = base64Encode(bytes);
 
+      if (base64Image.length > 178000) {
+        return {
+          'text': '',
+          'serverValid': false,
+          'serverReason':
+              'La photo est trop lourde pour l\'analyse IA. Reprenez le ticket plus pr\u00e8s, bien cadr\u00e9, sans zone inutile.',
+        };
+      }
+
       // Appel à la Cloud Function
       final HttpsCallable callable =
           FirebaseFunctions.instance.httpsCallable('processReceiptOCR');
@@ -19341,6 +20848,7 @@ class _StoreCardState extends State<StoreCard> {
         'imageBase64': base64Image,
         'mimeType': 'image/jpeg',
         'storeName': widget.store.name, // Nom réel pour comparaison anti-triche
+        'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
       });
 
       if (response.data != null) {
@@ -19418,12 +20926,12 @@ class _StoreCardState extends State<StoreCard> {
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(children: [
-          Icon(Icons.error_outline, color: Colors.red, size: 28),
-          SizedBox(width: 8),
+        title: Row(children: [
+          const Icon(Icons.error_outline, color: Colors.red, size: 28),
+          const SizedBox(width: 8),
           Expanded(
               child:
-                  Text("Ticket Refusé", style: TextStyle(color: Colors.red))),
+                  Text('ticketRejected'.tr, style: const TextStyle(color: Colors.red))),
         ]),
         content: SingleChildScrollView(
           child: Column(
@@ -19471,11 +20979,11 @@ class _StoreCardState extends State<StoreCard> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text("Annuler"),
+            child: Text('cancel'.tr),
           ),
           ElevatedButton.icon(
             icon: const Icon(Icons.camera_alt),
-            label: const Text("Réessayer"),
+            label: Text('retry'.tr),
             style: ElevatedButton.styleFrom(
               backgroundColor: primaryGreen,
               foregroundColor: Colors.white,
@@ -19501,7 +21009,7 @@ class _StoreCardState extends State<StoreCard> {
         currentLevel < 50) {
       totalLameForCurrentLevel += lameNeeded;
       currentLevel++;
-      lameNeeded *= 2; // Double à chaque niveau
+      lameNeeded = (lameNeeded * 1.20).round(); // +20% à chaque niveau
     }
 
     // Calculer les Lame nécessaires pour le niveau suivant
@@ -19570,23 +21078,23 @@ class _StoreCardState extends State<StoreCard> {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Row(children: [
-                  Icon(Icons.card_giftcard, color: Colors.green),
-                  SizedBox(width: 8),
-                  Text("Votre Cashback",
+                Row(children: [
+                  const Icon(Icons.card_giftcard, color: Colors.green),
+                  const SizedBox(width: 8),
+                  Text('yourCashback'.tr,
                       style:
-                          TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                          const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
                 ]),
                 const SizedBox(height: 20),
                 _cbRow(
-                    "Montant dépensé", "${amountSpent.toStringAsFixed(2)} €"),
+                    'amountSpent'.tr, "${amountSpent.toStringAsFixed(2)} €"),
                 const Divider(),
-                _cbRow("Cashback de base",
+                _cbRow('baseCashback'.tr,
                     "${(store.cashbackRate * 100).toStringAsFixed(1)}%"),
                 if (store.isVisibilityBoostEnabled)
-                  _cbRow("+1% Bonus Or", "+1.0%", color: Colors.amber[800]),
+                  _cbRow('goldBonus1Percent'.tr, "+1.0%", color: Colors.amber[800]),
                 if (boostAddon > 0)
-                  _cbRow("Boost Pub", "+${boostAddon.toStringAsFixed(2)}%",
+                  _cbRow('adBoost'.tr, "+${boostAddon.toStringAsFixed(2)}%",
                       color: Colors.purple),
                 if (loyaltyDiscount > 0)
                   _cbRow(loyaltyTierLabel,
@@ -19609,11 +21117,11 @@ class _StoreCardState extends State<StoreCard> {
                             fontSize: 28,
                             fontWeight: FontWeight.bold,
                             color: Colors.green)),
-                    const Text("de cashback obtenu",
+                    Text('cashbackEarned'.tr,
                         style: TextStyle(color: Colors.grey)),
                     if (lameBonus > 0) ...[
                       const SizedBox(height: 6),
-                      Text("+$lameBonus Lames bonus",
+                      Text("+$lameBonus ${'lamesBonus'.tr}",
                           style: const TextStyle(
                               fontSize: 16,
                               fontWeight: FontWeight.bold,
@@ -19627,7 +21135,7 @@ class _StoreCardState extends State<StoreCard> {
                   child: ElevatedButton.icon(
                     icon: const Icon(Icons.check),
                     label:
-                        const Text("Récupérer", style: TextStyle(fontSize: 16)),
+                        Text('claim'.tr, style: const TextStyle(fontSize: 16)),
                     style: ElevatedButton.styleFrom(
                         backgroundColor: primaryGreen,
                         foregroundColor: Colors.white,
@@ -19673,6 +21181,7 @@ class _StoreCardState extends State<StoreCard> {
         'storeId': widget.store.id,
         'amountSpent': amountSpent,
         'rawText': rawText,
+        'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
         if (receiptToken != null) 'receiptToken': receiptToken,
       });
 
@@ -19681,9 +21190,15 @@ class _StoreCardState extends State<StoreCard> {
           (data?['cashbackAmount'] as num?)?.toDouble() ?? cashbackAmount;
       final int finalLames = (data?['lameBonus'] as num?)?.toInt() ?? lameBonus;
 
-      if (finalLames > 0) {
-        widget.onAddLame(finalLames, source: "Cashback ${widget.store.name}");
-      }
+      // Note : claimCashback sur Cloud Functions a déjà crédité de manière atomique
+      // les Lames (lameBonus) et mis à jour le profil. On rafraîchit l'UI et nettoie la validation en attente.
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final ids = prefs.getStringList('pending_validation_store_ids') ?? [];
+        if (ids.remove(widget.store.id)) {
+          await prefs.setStringList('pending_validation_store_ids', ids);
+        }
+      } catch (_) {}
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -19697,7 +21212,7 @@ class _StoreCardState extends State<StoreCard> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-              content: Text("Erreur cashback: ${e.toString()}"),
+              content: Text(cleanErrorMessage(e, fallback: 'errorValidatingCashback'.tr)),
               backgroundColor: Colors.red),
         );
       }
@@ -19742,7 +21257,7 @@ class _CashbackHistorySheet extends StatelessWidget {
           const Icon(Icons.receipt_long, color: Colors.teal),
           const SizedBox(width: 8),
           Expanded(
-              child: Text("Historique — $storeName",
+              child: Text("${'history'.tr} — $storeName",
                   style: const TextStyle(
                       fontWeight: FontWeight.bold, fontSize: 16))),
           IconButton(
@@ -19764,16 +21279,16 @@ class _CashbackHistorySheet extends StatelessWidget {
                 return const Center(child: CircularProgressIndicator());
               final docs = snap.data!.docs;
               if (docs.isEmpty) {
-                return const Center(
+                return Center(
                     child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Icon(Icons.receipt_long_outlined,
+                    const Icon(Icons.receipt_long_outlined,
                         size: 60, color: Colors.grey),
-                    SizedBox(height: 12),
-                    Text("Aucun cashback enregistré pour ce magasin.",
+                    const SizedBox(height: 12),
+                    Text('noCashbackForStore'.tr,
                         textAlign: TextAlign.center,
-                        style: TextStyle(color: Colors.grey)),
+                        style: const TextStyle(color: Colors.grey)),
                   ],
                 ));
               }
@@ -19841,7 +21356,7 @@ class _CashbackHistorySheet extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             if (lames > 0)
-                              Text("+$lames Lames",
+                              Text("+$lames ${'lames'.tr}",
                                   style: const TextStyle(
                                       color: accentGold,
                                       fontWeight: FontWeight.w600,
@@ -19890,8 +21405,8 @@ class ShopScreen extends StatelessWidget {
 
   Future<void> _buyItem(BuildContext context, ShopItem item) async {
     if (userProfile.lamePoints < item.costLame) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text("Pas assez de Lame Points!"),
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('notEnoughLames'.tr),
           backgroundColor: Colors.red));
       return;
     }
@@ -19899,16 +21414,16 @@ class ShopScreen extends StatelessWidget {
     bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (BuildContext dialogContext) => AlertDialog(
-        title: const Text('Confirmer l\'achat'),
+        title: Text('confirmPurchase'.tr),
         content: Text(
             'Voulez-vous acheter "${item.name}" pour ${item.costLame} Lame Points?'),
         actions: <Widget>[
           TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Annuler')),
+              child: Text('cancel'.tr)),
           ElevatedButton(
               onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('Acheter')),
+              child: Text('buy'.tr)),
         ],
       ),
     );
@@ -19924,7 +21439,7 @@ class ShopScreen extends StatelessWidget {
 
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-              content: Text('${item.name} acheté !'),
+              content: Text("${item.name} ${'purchasedExcl'.tr}"),
               backgroundColor: Colors.green));
         }
 
@@ -19935,7 +21450,7 @@ class ShopScreen extends StatelessWidget {
       } catch (e) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-              content: Text('Erreur lors de l\'achat: ${e.toString()}'),
+              content: Text(cleanErrorMessage(e, fallback: 'errorStorePurchase'.tr)),
               backgroundColor: Colors.red));
         }
       }
@@ -19945,7 +21460,7 @@ class ShopScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Boutique EcoNav')),
+      appBar: AppBar(title: Text('ecoNavStore'.tr)),
       body: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
         stream: _firestore
             .collection('shop_items')
@@ -19957,9 +21472,9 @@ class ShopScreen extends StatelessWidget {
                 child: CircularProgressIndicator(color: primaryGreen));
           }
           if (snapshot.hasError)
-            return Center(child: Text('Erreur: ${snapshot.error}'));
+            return Center(child: Text("${'error'.tr}: ${snapshot.error}"));
           if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
-            return const Center(child: Text('Boutique vide.'));
+            return Center(child: Text('emptyStore'.tr));
           }
 
           final items = snapshot.data!.docs
@@ -20017,9 +21532,9 @@ class ShopScreen extends StatelessWidget {
                                 size: 16),
                           ),
                           if (!canAfford)
-                            const Text("Fonds insuffisants",
+                            Text('insufficientFunds'.tr,
                                 style:
-                                    TextStyle(color: Colors.red, fontSize: 10)),
+                                    const TextStyle(color: Colors.red, fontSize: 10)),
                         ],
                       ),
                     ),
@@ -20037,14 +21552,164 @@ class ShopScreen extends StatelessWidget {
 class ProfileBottomSheet extends StatelessWidget {
   final UserProfile userProfile;
   final VoidCallback onOpenShop;
-  final ScrollController? scrollController; // CORRIGÉ
+  final ScrollController? scrollController;
+  final Future<void> Function()? onProfileModified;
 
   const ProfileBottomSheet({
     Key? key,
     required this.userProfile,
     required this.onOpenShop,
-    this.scrollController, // CORRIGÉ
+    this.scrollController,
+    this.onProfileModified,
   }) : super(key: key);
+
+  Future<void> _showChangePhotoDialog(BuildContext context) async {
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                "Photo de profil",
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 16),
+              ListTile(
+                leading: const Icon(Icons.camera_alt, color: primaryGreen),
+                title: Text('takePhoto'.tr),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickAndUploadPhoto(context, ImageSource.camera);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.photo_library, color: primaryGreen),
+                title: Text('chooseFromGallery'.tr),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickAndUploadPhoto(context, ImageSource.gallery);
+                },
+              ),
+              if (userProfile.photoUrl != null && userProfile.photoUrl!.isNotEmpty)
+                ListTile(
+                  leading: const Icon(Icons.delete_outline, color: Colors.red),
+                  title: Text('deletePhoto'.tr,
+                      style: TextStyle(color: Colors.red)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _deleteProfilePhoto(context);
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickAndUploadPhoto(
+      BuildContext context, ImageSource source) async {
+    try {
+      final picker = ImagePicker();
+      final XFile? image = await picker.pickImage(
+        source: source,
+        maxWidth: 800,
+        maxHeight: 800,
+        imageQuality: 80,
+      );
+      if (image == null) return;
+
+      Get.dialog(
+        const Center(child: CircularProgressIndicator(color: primaryGreen)),
+        barrierDismissible: false,
+      );
+
+      final storageRef = FirebaseStorage.instance
+          .ref()
+          .child('user_avatars')
+          .child('${userProfile.id}.jpg');
+
+      await storageRef.putFile(File(image.path));
+      final String downloadUrl = await storageRef.getDownloadURL();
+
+      await FirebaseFirestore.instance
+          .collection('users')
+          .doc(userProfile.id)
+          .update({'photo_url': downloadUrl});
+
+      await FirebaseFirestore.instance
+          .collection('public_profiles')
+          .doc(userProfile.id)
+          .set({'photo_url': downloadUrl}, SetOptions(merge: true));
+
+      await FirebaseAuth.instance.currentUser?.updatePhotoURL(downloadUrl);
+
+      if (Get.isDialogOpen ?? false) Get.back();
+
+      await onProfileModified?.call();
+
+      Get.snackbar(
+        "Photo mise à jour",
+        "Votre photo de profil a été mise à jour avec succès !",
+        backgroundColor: Colors.green,
+        colorText: Colors.white,
+      );
+    } catch (e) {
+      if (Get.isDialogOpen ?? false) Get.back();
+      Get.snackbar(
+        "Erreur",
+        "Impossible de mettre à jour la photo : $e",
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
+    }
+  }
+
+  Future<void> _deleteProfilePhoto(BuildContext context) async {
+    try {
+      Get.dialog(
+        const Center(child: CircularProgressIndicator(color: primaryGreen)),
+        barrierDismissible: false,
+      );
+
+      await FirebaseFirestore.instance
+          .collection('users')
+          .doc(userProfile.id)
+          .update({'photo_url': null});
+
+      await FirebaseFirestore.instance
+          .collection('public_profiles')
+          .doc(userProfile.id)
+          .set({'photo_url': null}, SetOptions(merge: true));
+
+      await FirebaseAuth.instance.currentUser?.updatePhotoURL(null);
+
+      if (Get.isDialogOpen ?? false) Get.back();
+
+      await onProfileModified?.call();
+
+      Get.snackbar(
+        "Photo supprimée",
+        "Votre photo de profil a été supprimée.",
+        backgroundColor: Colors.orange,
+        colorText: Colors.white,
+      );
+    } catch (e) {
+      if (Get.isDialogOpen ?? false) Get.back();
+      Get.snackbar(
+        "Erreur",
+        "Impossible de supprimer la photo : $e",
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
+    }
+  }
 
   // --- 1. FONCTION POUR ENVOYER LA NOTIFICATION ---
   // --- 1. FONCTION POUR ENVOYER LA NOTIFICATION (CORRIGÉE) ---
@@ -20094,21 +21759,18 @@ class ProfileBottomSheet extends StatelessWidget {
         showDialog(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: const Row(children: [
-              Icon(Icons.lock_clock, color: Colors.orange),
-              SizedBox(width: 8),
-              Text("Modification limitée"),
+            title: Row(children: [
+              const Icon(Icons.lock_clock, color: Colors.orange),
+              const SizedBox(width: 8),
+              Text('modificationLimited'.tr),
             ]),
             content: Text(
-              "Vous avez déjà défini votre adresse de domicile récemment.\n\n"
-              "La modification n'est possible qu'une fois par an.\n"
-              "Prochaine modification disponible dans : $daysRemaining jours.\n\n"
-              "Les membres Premium peuvent modifier sans restriction.",
+              'homeAddressCooldownNotice'.trParams({'days': '$daysRemaining'}),
             ),
             actions: [
               TextButton(
                   onPressed: () => Navigator.pop(ctx),
-                  child: const Text("Compris")),
+                  child: Text('understood'.tr)),
             ],
           ),
         );
@@ -20119,7 +21781,7 @@ class ProfileBottomSheet extends StatelessWidget {
     showDialog(
         context: context,
         builder: (ctx) => AlertDialog(
-              title: const Text("Adresse de Domicile"),
+              title: Text('homeAddress'.tr),
               content: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -20153,7 +21815,7 @@ class ProfileBottomSheet extends StatelessWidget {
                   // OPTION A : POSITION ACTUELLE
                   ElevatedButton.icon(
                     icon: const Icon(Icons.my_location),
-                    label: const Text("Utiliser ma position actuelle"),
+                    label: Text('useCurrentLocation'.tr),
                     style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.blueAccent,
                         foregroundColor: Colors.white,
@@ -20197,7 +21859,7 @@ class ProfileBottomSheet extends StatelessWidget {
                   // OPTION B : RECHERCHE MANUELLE
                   OutlinedButton.icon(
                     icon: const Icon(Icons.search),
-                    label: const Text("Rechercher une adresse"),
+                    label: Text('searchAddress'.tr),
                     style: OutlinedButton.styleFrom(
                         minimumSize: const Size(double.infinity, 45)),
                     onPressed: () {
@@ -20212,7 +21874,7 @@ class ProfileBottomSheet extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text("Rechercher votre adresse",
+                            Text('searchYourAddress'.tr,
                                 style: GoogleFonts.poppins(
                                     fontWeight: FontWeight.bold, fontSize: 18)),
                             PhotonSearchBar(onSelected: (name, coords) async {
@@ -20244,20 +21906,20 @@ class ProfileBottomSheet extends StatelessWidget {
         return AlertDialog(
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Row(children: [
-            Icon(Icons.warning_amber_rounded, color: Colors.orange),
-            SizedBox(width: 8),
-            Text("Confirmer")
+          title: Row(children: [
+            const Icon(Icons.warning_amber_rounded, color: Colors.orange),
+            const SizedBox(width: 8),
+            Text('confirm'.tr)
           ]),
-          content: const Text(
-              "Voulez-vous vraiment supprimer votre abonnement VIP ?"),
+          content: Text(
+              'confirmCancelVipQuestion'.tr),
           actions: <Widget>[
             TextButton(
-                child: const Text("Annuler"),
+                child: Text('cancel'.tr),
                 onPressed: () => Navigator.of(dialogContext).pop(false)),
             ElevatedButton(
                 style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
-                child: const Text("Supprimer VIP"),
+                child: Text('cancelVip'.tr),
                 onPressed: () => Navigator.of(dialogContext).pop(true)),
           ],
         );
@@ -20266,20 +21928,21 @@ class ProfileBottomSheet extends StatelessWidget {
 
     if (confirm == true) {
       try {
-        await FirebaseFirestore.instance
-            .collection('users')
-            .doc(userProfile.id)
-            .update({
-          'is_vip': false,
-          'updated_at': FieldValue.serverTimestamp(),
-        });
-        Navigator.pop(context); // Ferme sheet
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Abonnement VIP supprimé"),
-            backgroundColor: Colors.green));
+        // Conformité Google Play Billing : rediriger vers la gestion des abonnements Google Play
+        final Uri playSubUrl = Uri.parse(
+            'https://play.google.com/store/account/subscriptions');
+        if (await launchUrl(playSubUrl, mode: LaunchMode.externalApplication)) {
+          if (context.mounted) Navigator.pop(context);
+        } else if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text('cannotOpenWebPage'.tr),
+              backgroundColor: Colors.red));
+        }
       } catch (e) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text("Erreur: $e"), backgroundColor: Colors.red));
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text("${'error'.tr}: $e"), backgroundColor: Colors.red));
+        }
       }
     }
   }
@@ -20320,29 +21983,81 @@ class ProfileBottomSheet extends StatelessWidget {
   void _showSettingsSheet(BuildContext context) {
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
       backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
       builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20.0),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text("Paramètres",
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+        child: Material(
+          color: Colors.white,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(context).size.height * 0.85,
+            ),
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsets.all(20.0),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+              Text("settings".tr,
+                  style: const TextStyle(
+                      fontSize: 20, fontWeight: FontWeight.bold)),
               const SizedBox(height: 20),
               ListTile(
                 leading: const Icon(Icons.language, color: Colors.blue),
                 title: Text("language".tr),
                 trailing: DropdownButton<String>(
-                  value: ['fr', 'en'].contains(Get.locale?.languageCode)
+                  value: [
+                    'fr',
+                    'en',
+                    'es',
+                    'de',
+                    'it',
+                    'pt',
+                    'nl',
+                    'pl',
+                    'uk',
+                    'sv',
+                    'da',
+                    'no',
+                    'fi',
+                    'cs',
+                    'hu',
+                    'ro',
+                    'el',
+                    'tr'
+                  ].contains(Get.locale?.languageCode)
                       ? Get.locale?.languageCode
                       : 'fr',
                   underline: const SizedBox(),
+                  menuMaxHeight: 320,
                   icon: const Icon(Icons.arrow_drop_down, color: primaryGreen),
                   items: const [
-                    DropdownMenuItem(value: 'fr', child: Text("Français")),
-                    DropdownMenuItem(value: 'en', child: Text("English")),
+                    DropdownMenuItem(value: 'fr', child: Text("🇫🇷 Français")),
+                    DropdownMenuItem(value: 'en', child: Text("🇺🇸 English")),
+                    DropdownMenuItem(value: 'es', child: Text("🇪🇸 Español")),
+                    DropdownMenuItem(value: 'de', child: Text("🇩🇪 Deutsch")),
+                    DropdownMenuItem(value: 'it', child: Text("🇮🇹 Italiano")),
+                    DropdownMenuItem(
+                        value: 'pt', child: Text("🇵🇹 Português")),
+                    DropdownMenuItem(
+                        value: 'nl', child: Text("🇳🇱 Nederlands")),
+                    DropdownMenuItem(value: 'pl', child: Text("🇵🇱 Polski")),
+                    DropdownMenuItem(
+                        value: 'uk', child: Text("🇺🇦 Українська")),
+                    DropdownMenuItem(value: 'sv', child: Text("🇸🇪 Svenska")),
+                    DropdownMenuItem(value: 'da', child: Text("🇩🇰 Dansk")),
+                    DropdownMenuItem(value: 'no', child: Text("🇳🇴 Norsk")),
+                    DropdownMenuItem(value: 'fi', child: Text("🇫🇮 Suomi")),
+                    DropdownMenuItem(value: 'cs', child: Text("🇨🇿 Čeština")),
+                    DropdownMenuItem(value: 'hu', child: Text("🇭🇺 Magyar")),
+                    DropdownMenuItem(value: 'ro', child: Text("🇷🇴 Română")),
+                    DropdownMenuItem(value: 'el', child: Text("🇬🇷 Ελληνικά")),
+                    DropdownMenuItem(value: 'tr', child: Text("🇹🇷 Türkçe")),
                   ],
                   onChanged: (String? newLang) async {
                     if (newLang != null) {
@@ -20358,8 +22073,8 @@ class ProfileBottomSheet extends StatelessWidget {
                 leading: const Icon(Icons.home_rounded, color: primaryGreen),
                 title: Text(userProfile.homeAddressString != null &&
                         userProfile.homeAddressString!.isNotEmpty
-                    ? 'Modifier mon domicile'
-                    : 'Définir mon domicile'),
+                    ? 'modifyHomeAddress'.tr
+                    : 'setHomeAddress'.tr),
                 subtitle: userProfile.homeAddressString != null
                     ? Text(
                         userProfile.homeAddressString!,
@@ -20375,9 +22090,9 @@ class ProfileBottomSheet extends StatelessWidget {
               ListTile(
                 leading:
                     const Icon(Icons.privacy_tip_rounded, color: primaryGreen),
-                title: const Text("Confidentialité & Données RGPD"),
+                title: Text('privacyAndGdpr'.tr),
                 subtitle:
-                    const Text("Gestion du consentement et de la vie privée"),
+                    Text('consentAndPrivacy'.tr),
                 onTap: () {
                   Navigator.pop(ctx);
                   _showGdprPrivacyDialog(context);
@@ -20386,24 +22101,82 @@ class ProfileBottomSheet extends StatelessWidget {
               ListTile(
                 leading:
                     const Icon(Icons.storefront_rounded, color: Colors.orange),
-                title: const Text("Accès Espace Pro / Commerçant"),
+                title: Text('merchantAccess'.tr),
                 onTap: () async {
                   Navigator.pop(ctx);
                   final Uri url = Uri.parse(
-                      'https://TON-SITE-WEB.com/pro/auth'); // A MODIFIER
+                      'https://parrel.vercel.app/walkmoney/auth');
                   if (!await launchUrl(url,
                       mode: LaunchMode.externalApplication)) {
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                        content: Text("Impossible d'ouvrir la page web"),
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('cannotOpenWebPage'.tr),
                         backgroundColor: Colors.red));
                   }
                 },
               ),
               const Divider(),
+              // --- GESTION DU COMPTE : PSEUDO (1x/mois), EMAIL, MOT DE PASSE ---
+              ListTile(
+                leading: const Icon(Icons.badge_outlined, color: primaryGreen),
+                title: Text('changeUsername'.tr),
+                subtitle: Text("${userProfile.username} • ${'onceAMonthMax'.tr}",
+                    style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _handleChangeUsername(context);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.email_outlined, color: primaryGreen),
+                title: Text('changeEmail'.tr),
+                subtitle: Text(FirebaseAuth.instance.currentUser?.email ?? "",
+                    style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _handleChangeEmail(context);
+                },
+              ),
+              ListTile(
+                leading:
+                    const Icon(Icons.lock_reset_rounded, color: primaryGreen),
+                title: Text('changePassword'.tr),
+                subtitle: Text('securityAndReset'.tr,
+                    style: TextStyle(fontSize: 11, color: Colors.grey)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _handleChangePassword(context);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.photo_camera_outlined, color: primaryGreen),
+                title: Text("changeProfilePhoto".tr),
+                subtitle: Text('takeOrImportPhoto'.tr),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _showChangePhotoDialog(context);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.auto_stories_outlined, color: primaryGreen),
+                title: Text("replayPresentation".tr),
+                subtitle: Text('discoverFeatures'.tr),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => OnboardingScreen(
+                        onFinish: () => Navigator.pop(context),
+                      ),
+                    ),
+                  );
+                },
+              ),
+              const Divider(),
               ListTile(
                 leading: const Icon(Icons.delete_forever, color: Colors.red),
-                title: const Text("Supprimer mon compte et mes données",
-                    style: TextStyle(
+                title: Text("deleteAccount".tr,
+                    style: const TextStyle(
                         color: Colors.red, fontWeight: FontWeight.bold)),
                 subtitle: const Text(
                     "Effacement définitif (RGPD Art. 17 / App Store)",
@@ -20415,8 +22188,8 @@ class ProfileBottomSheet extends StatelessWidget {
               ),
               ListTile(
                 leading: const Icon(Icons.logout, color: Colors.grey),
-                title: const Text("Se déconnecter",
-                    style: TextStyle(color: Colors.grey)),
+                title: Text("logout".tr,
+                    style: const TextStyle(color: Colors.grey)),
                 onTap: () async {
                   Navigator.pop(ctx); // Ferme settings
                   Navigator.pop(context); // Ferme profil
@@ -20427,6 +22200,473 @@ class ProfileBottomSheet extends StatelessWidget {
           ),
         ),
       ),
+    ),
+  ),
+),
+);
+}
+
+  // --- 1. MODIFIER LE PSEUDO (LIMITE DE 1 FOIS PAR MOIS / 30 JOURS) ---
+  void _handleChangeUsername(BuildContext context) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+
+    // 1. Vérification du délai de 30 jours dans Firestore
+    try {
+      final doc =
+          await FirebaseFirestore.instance.collection('users').doc(uid).get();
+      final lastChange = doc.data()?['last_username_change'] as Timestamp?;
+
+      if (lastChange != null) {
+        final diff = DateTime.now().difference(lastChange.toDate());
+        if (diff.inDays < 30) {
+          final daysRemaining = 30 - diff.inDays;
+          if (context.mounted) {
+            showDialog(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16)),
+                title: Row(children: [
+                  const Icon(Icons.timer_outlined, color: Colors.orange),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text('delayNotElapsed'.tr)),
+                ]),
+                content: Text(
+                  'changeUsernameCooldownNotice'.trParams({'days': '$daysRemaining'}),
+                ),
+                actions: [
+                  ElevatedButton(
+                    style:
+                        ElevatedButton.styleFrom(backgroundColor: primaryGreen),
+                    onPressed: () => Navigator.pop(ctx),
+                    child: Text('understood'.tr),
+                  ),
+                ],
+              ),
+            );
+          }
+          return;
+        }
+      }
+    } catch (e) {
+      debugPrint("Erreur vérification date pseudo: $e");
+    }
+
+    // 2. Dialogue de saisie du nouveau pseudo
+    final controller = TextEditingController(text: userProfile.username);
+    String? errorText;
+    bool isLoading = false;
+
+    if (context.mounted) {
+      showDialog(
+        context: context,
+        builder: (dialogCtx) => StatefulBuilder(
+          builder: (stCtx, setDialogState) => AlertDialog(
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            title: Row(children: [
+              const Icon(Icons.badge_outlined, color: primaryGreen),
+              const SizedBox(width: 8),
+              Expanded(child: Text('changeUsername'.tr)),
+            ]),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'chooseNewUsername30Days'.tr,
+                  style: const TextStyle(fontSize: 13, color: Colors.black87),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: controller,
+                  maxLength: 20,
+                  decoration: InputDecoration(
+                    labelText: 'newUsername'.tr,
+                    errorText: errorText,
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10)),
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogCtx),
+                child: Text('cancel'.tr),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(backgroundColor: primaryGreen),
+                onPressed: isLoading
+                    ? null
+                    : () async {
+                        final newPseudo = controller.text.trim();
+                        if (newPseudo.isEmpty || newPseudo.length < 3) {
+                          setDialogState(() => errorText = 'usernameMin3Chars'.tr);
+                          return;
+                        }
+                        if (newPseudo.toLowerCase() ==
+                            userProfile.username.toLowerCase()) {
+                          Navigator.pop(dialogCtx);
+                          return;
+                        }
+
+                        setDialogState(() {
+                          isLoading = true;
+                          errorText = null;
+                        });
+
+                        try {
+                          // 🔒 Appel de la Cloud Function sécurisée
+                          final callable = FirebaseFunctions.instance
+                              .httpsCallable('updateUsername');
+                          await callable.call({'newUsername': newPseudo});
+
+                          // Date du changement pour le cooldown de 30 jours
+                          await FirebaseFirestore.instance
+                              .collection('users')
+                              .doc(uid)
+                              .update({
+                            'last_username_change':
+                                FieldValue.serverTimestamp(),
+                          });
+
+                          try {
+                            await FirebaseAuth.instance.currentUser
+                                ?.updateDisplayName(newPseudo);
+                          } catch (_) {}
+
+                          if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                          // Ferme la bottom sheet de profil pour forcer le rafraîchissement
+                          if (context.mounted) Navigator.pop(context);
+
+                          Get.snackbar(
+                            'usernameUpdatedSuccessTitle'.tr,
+                            "${'currentUsernameChangedTo'.tr} $newPseudo",
+                            backgroundColor: Colors.green,
+                            colorText: Colors.white,
+                            duration: const Duration(seconds: 4),
+                          );
+                        } on FirebaseFunctionsException catch (e) {
+                          setDialogState(() {
+                            isLoading = false;
+                            errorText = e.message ?? 'usernameUnavailable'.tr;
+                          });
+                        } catch (e) {
+                          setDialogState(() {
+                            isLoading = false;
+                            errorText = "${'connectionErrorPrefix'.tr} $e";
+                          });
+                        }
+                      },
+                child: isLoading
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                            color: Colors.white, strokeWidth: 2))
+                    : Text('validate'.tr),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+  }
+
+  // --- 2. MODIFIER L'ADRESSE E-MAIL ---
+  void _handleChangeEmail(BuildContext context) {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+
+    final emailController = TextEditingController(text: user.email ?? '');
+    final passwordController = TextEditingController();
+    String? errorMessage;
+    bool isLoading = false;
+
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (stCtx, setDialogState) => AlertDialog(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: Row(children: [
+            const Icon(Icons.email_outlined, color: primaryGreen),
+            const SizedBox(width: 8),
+            Expanded(child: Text('changeEmail'.tr)),
+          ]),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'securityEnterCurrentPasswordBeforeEmail'.tr,
+                  style: const TextStyle(fontSize: 12, color: Colors.black87),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: emailController,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: InputDecoration(
+                    labelText: 'newEmailAddress'.tr,
+                    prefixIcon: const Icon(Icons.mail),
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10)),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: passwordController,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: 'currentPassword'.tr,
+                    prefixIcon: const Icon(Icons.lock_outline),
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10)),
+                  ),
+                ),
+                if (errorMessage != null) ...[
+                  const SizedBox(height: 8),
+                  Text(errorMessage!,
+                      style: const TextStyle(
+                          color: Colors.red,
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold)),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogCtx),
+              child: Text('cancel'.tr),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: primaryGreen),
+              onPressed: isLoading
+                  ? null
+                  : () async {
+                      final newEmail = emailController.text.trim();
+                      final currentPassword = passwordController.text;
+
+                      if (newEmail.isEmpty || !newEmail.contains('@')) {
+                        setDialogState(
+                            () => errorMessage = 'invalidEmailAddress'.tr);
+                        return;
+                      }
+                      if (currentPassword.isEmpty) {
+                        setDialogState(() => errorMessage =
+                            'enterCurrentPassword'.tr);
+                        return;
+                      }
+
+                      setDialogState(() {
+                        isLoading = true;
+                        errorMessage = null;
+                      });
+
+                      try {
+                        // 1. Réauthentification de sécurité
+                        final cred = EmailAuthProvider.credential(
+                          email: user.email!,
+                          password: currentPassword,
+                        );
+                        await user.reauthenticateWithCredential(cred);
+
+                        // 2. Envoi du lien de vérification / mise à jour
+                        await user.verifyBeforeUpdateEmail(newEmail);
+
+                        // 3. Mise à jour dans Firestore
+                        await FirebaseFirestore.instance
+                            .collection('users')
+                            .doc(user.uid)
+                            .update({'email': newEmail});
+
+                        if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                        Get.snackbar(
+                          'confirmationSentTitle'.tr,
+                          'validationEmailSentNotice'.trParams({'email': newEmail}),
+                          backgroundColor: Colors.green,
+                          colorText: Colors.white,
+                          duration: const Duration(seconds: 5),
+                        );
+                      } catch (e) {
+                        setDialogState(() {
+                          isLoading = false;
+                          errorMessage = "${'error'.tr}: $e";
+                        });
+                      }
+                    },
+              child: isLoading
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                          color: Colors.white, strokeWidth: 2))
+                  : Text('confirm'.tr),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // --- 3. MODIFIER LE MOT DE PASSE ---
+  void _handleChangePassword(BuildContext context) {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+
+    final currentPassController = TextEditingController();
+    final newPassController = TextEditingController();
+    final confirmPassController = TextEditingController();
+    String? errorMessage;
+    bool isLoading = false;
+
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (stCtx, setDialogState) => AlertDialog(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: Row(children: [
+            const Icon(Icons.lock_reset_rounded, color: primaryGreen),
+            const SizedBox(width: 8),
+            Expanded(child: Text('changePassword'.tr)),
+          ]),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: currentPassController,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: 'currentPassword'.tr,
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10)),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: newPassController,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: 'newPasswordMin8'.tr,
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10)),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: confirmPassController,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: 'confirmNewPassword'.tr,
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10)),
+                  ),
+                ),
+                if (errorMessage != null) ...[
+                  const SizedBox(height: 8),
+                  Text(errorMessage!,
+                      style: const TextStyle(
+                          color: Colors.red,
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold)),
+                ],
+                const SizedBox(height: 12),
+                TextButton.icon(
+                  icon: const Icon(Icons.send_rounded, size: 16),
+                  label: Text('receiveResetEmail'.tr,
+                      style: TextStyle(fontSize: 11)),
+                  onPressed: () async {
+                    if (user.email != null) {
+                      await FirebaseAuth.instance
+                          .sendPasswordResetEmail(email: user.email!);
+                      if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                      Get.snackbar(
+                        'emailSentTitle'.tr,
+                        'passwordResetEmailSentDesc'.trParams({'email': '${user.email}'}),
+                        backgroundColor: Colors.blue,
+                        colorText: Colors.white,
+                        duration: const Duration(seconds: 4),
+                      );
+                    }
+                  },
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogCtx),
+              child: Text('cancel'.tr),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: primaryGreen),
+              onPressed: isLoading
+                  ? null
+                  : () async {
+                      final currentPass = currentPassController.text;
+                      final newPass = newPassController.text;
+                      final confirmPass = confirmPassController.text;
+
+                      if (currentPass.isEmpty) {
+                        setDialogState(() =>
+                            errorMessage = 'enterCurrentPassword'.tr);
+                        return;
+                      }
+                      if (newPass.length < 8) {
+                        setDialogState(() => errorMessage =
+                            'passwordMin8Error'.tr);
+                        return;
+                      }
+                      if (newPass != confirmPass) {
+                        setDialogState(() => errorMessage =
+                            'passwordsDoNotMatch'.tr);
+                        return;
+                      }
+
+                      setDialogState(() {
+                        isLoading = true;
+                        errorMessage = null;
+                      });
+
+                      try {
+                        final cred = EmailAuthProvider.credential(
+                          email: user.email!,
+                          password: currentPass,
+                        );
+                        await user.reauthenticateWithCredential(cred);
+                        await user.updatePassword(newPass);
+
+                        if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                        Get.snackbar(
+                          'passwordChangedTitle'.tr,
+                          'newPasswordSavedSuccess'.tr,
+                          backgroundColor: Colors.green,
+                          colorText: Colors.white,
+                          duration: const Duration(seconds: 4),
+                        );
+                      } catch (e) {
+                        setDialogState(() {
+                          isLoading = false;
+                          errorMessage = "${'error'.tr}: $e";
+                        });
+                      }
+                    },
+              child: isLoading
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                          color: Colors.white, strokeWidth: 2))
+                  : Text('save'.tr),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -20434,27 +22674,24 @@ class ProfileBottomSheet extends StatelessWidget {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Row(children: [
-          Icon(Icons.privacy_tip_rounded, color: primaryGreen),
-          SizedBox(width: 8),
-          Text("Confidentialité & RGPD"),
+        title: Row(children: [
+          const Icon(Icons.privacy_tip_rounded, color: primaryGreen),
+          const SizedBox(width: 8),
+          Expanded(child: Text('privacyAndRgpd'.tr)),
         ]),
-        content: const SingleChildScrollView(
+        content: SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                "Protection de vos Données Personnelles",
+                'rgpdProtectionTitle'.tr,
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
               ),
               SizedBox(height: 8),
               Text(
-                "• Géolocalisation : Utilisée en arrière-plan uniquement pour mesurer vos trajets écologiques et valider vos récompenses.\n\n"
-                "• Domicile : Votre adresse est chiffrée, protégée dans Firestore et accessible EXCLUSIVEMENT par vous-même.\n\n"
-                "• Protection : Vos données personnelles ne sont JAMAIS revendues à des tiers.\n\n"
-                "• Droit d'effacement : Conformément au RGPD (Art. 17), vous pouvez à tout moment supprimer définitivement l'ensemble de vos données.",
-                style: TextStyle(fontSize: 12, color: Colors.black87),
+                'rgpdSecurityDisclaimer'.tr,
+                style: const TextStyle(fontSize: 12, color: Colors.black87),
               ),
             ],
           ),
@@ -20463,7 +22700,7 @@ class ProfileBottomSheet extends StatelessWidget {
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: primaryGreen),
             onPressed: () => Navigator.pop(ctx),
-            child: const Text("J'ai compris"),
+            child: Text('understood'.tr),
           ),
         ],
       ),
@@ -20474,25 +22711,21 @@ class ProfileBottomSheet extends StatelessWidget {
     bool? confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Row(children: [
-          Icon(Icons.delete_forever, color: Colors.red),
-          SizedBox(width: 8),
-          Text("Suppression du compte"),
+        title: Row(children: [
+          const Icon(Icons.delete_forever, color: Colors.red),
+          const SizedBox(width: 8),
+          Expanded(child: Text('accountDeletion'.tr)),
         ]),
-        content: const Text(
-          "Conformément au RGPD (Droit à l'effacement - Art. 17) et aux règles des stores Apple/Google :\n\n"
-          "Cette action supprimera définitivement votre profil, vos Lames, votre historique de trajets, et votre compte de nos serveurs.\n\n"
-          "Cette action est IRRÉVERSIBLE. Voulez-vous continuer ?",
-        ),
+        content: Text("${"gdprDeletionIntro".tr}${"accountDeletionNotice".tr}${"actionIrreversibleContinue".tr}"),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text("Annuler"),
+            child: Text('cancel'.tr),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text("Supprimer mes données"),
+            child: Text('deleteMyData'.tr),
           ),
         ],
       ),
@@ -20554,15 +22787,42 @@ class ProfileBottomSheet extends StatelessWidget {
             ),
           ),
 
-          // 1. AVATAR ET NOM
-          CircleAvatar(
-            radius: 40,
-            backgroundColor: primaryGreen,
-            child: Text(
-                userProfile.username.isNotEmpty
-                    ? userProfile.username.substring(0, 1).toUpperCase()
-                    : "U",
-                style: const TextStyle(fontSize: 30, color: Colors.white)),
+          // 1. AVATAR ET NOM (Cliquable pour modifier la photo)
+          GestureDetector(
+            onTap: () => _showChangePhotoDialog(context),
+            child: Stack(
+              children: [
+                CircleAvatar(
+                  radius: 42,
+                  backgroundColor: primaryGreen,
+                  backgroundImage: (userProfile.photoUrl != null &&
+                          userProfile.photoUrl!.isNotEmpty)
+                      ? CachedNetworkImageProvider(userProfile.photoUrl!)
+                      : null,
+                  child: (userProfile.photoUrl == null ||
+                          userProfile.photoUrl!.isEmpty)
+                      ? Text(
+                          userProfile.username.isNotEmpty
+                              ? userProfile.username.substring(0, 1).toUpperCase()
+                              : "U",
+                          style: const TextStyle(fontSize: 32, color: Colors.white))
+                      : null,
+                ),
+                Positioned(
+                  bottom: 0,
+                  right: 0,
+                  child: Container(
+                    padding: const EdgeInsets.all(5),
+                    decoration: BoxDecoration(
+                      color: primaryGreen,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.white, width: 2),
+                    ),
+                    child: const Icon(Icons.camera_alt, size: 14, color: Colors.white),
+                  ),
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 12),
           Text(userProfile.username,
@@ -20576,7 +22836,7 @@ class ProfileBottomSheet extends StatelessWidget {
                 onPressed: () => _showVipDetailsDialog(context),
                 icon:
                     const Icon(Icons.workspace_premium, color: Colors.black87),
-                label: const Text("Membre VIP",
+                label: Text('vipMember'.tr,
                     style: TextStyle(
                         color: Colors.black87, fontWeight: FontWeight.bold)),
                 style: ElevatedButton.styleFrom(
@@ -20592,7 +22852,7 @@ class ProfileBottomSheet extends StatelessWidget {
                 onPressed: () => _showPremiumDialog(context),
                 icon: const Icon(Icons.workspace_premium_outlined,
                     color: accentGold),
-                label: const Text("Obtenir Premium",
+                label: Text('getPremium'.tr,
                     style: TextStyle(color: accentGold)),
                 style: OutlinedButton.styleFrom(
                     side: const BorderSide(color: accentGold),
@@ -20604,9 +22864,9 @@ class ProfileBottomSheet extends StatelessWidget {
           const Divider(),
 
           // 📊 STATISTIQUES UTILISATEUR
-          const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Text('Statistiques',
+          Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Text('stats'.tr,
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
           SizedBox(
             height: 110,
@@ -20614,11 +22874,11 @@ class ProfileBottomSheet extends StatelessWidget {
               _buildStatCard(
                   '📍',
                   '${userProfile.totalDistanceKm.toStringAsFixed(1)}',
-                  'Distance'),
-              _buildStatCard('🚗', '${userProfile.totalTripsCount}', 'Trajets'),
+                  'distance'.tr),
+              _buildStatCard('🚗', '${userProfile.totalTripsCount}', 'trips'.tr),
               _buildStatCard(
-                  '🔥', '${userProfile.totalCaloriesBurned}', 'Calories'),
-              _buildStatCard('👥', '${userProfile.friendIds.length}', 'Amis'),
+                  '🔥', '${userProfile.totalCaloriesBurned}', 'calories'.tr),
+              _buildStatCard('👥', '${userProfile.friendIds.length}', 'friends'.tr),
             ]),
           ),
 
@@ -20629,7 +22889,7 @@ class ProfileBottomSheet extends StatelessWidget {
             child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text('Badges d\'accomplissement',
+                  Text('achievementBadges'.tr,
                       style:
                           TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                   Text('${userProfile.unlockedBadges.length}/10',
@@ -20655,7 +22915,7 @@ class ProfileBottomSheet extends StatelessWidget {
             children: [
               ElevatedButton.icon(
                 icon: const Icon(Icons.person_add, size: 18),
-                label: const Text('Ajouter'),
+                label: Text('add'.tr),
                 onPressed: () {
                   Navigator.pop(context);
                   _showAddFriendDialog(context);
@@ -20663,14 +22923,14 @@ class ProfileBottomSheet extends StatelessWidget {
               ),
               ElevatedButton.icon(
                 icon: const Icon(Icons.people, size: 18),
-                label: Text('${userProfile.friendIds.length} Amis'),
+                label: Text("${userProfile.friendIds.length} ${'friends'.tr}"),
                 onPressed: () => _showFriendsList(context, userProfile),
               ),
               if (userProfile.friendRequestsReceived.isNotEmpty)
                 ElevatedButton.icon(
                   icon: const Icon(Icons.mail, size: 18),
                   label: Text(
-                      '${userProfile.friendRequestsReceived.length} Demandes'),
+                      '${userProfile.friendRequestsReceived.length} ${"friendRequests".tr}'),
                   style:
                       ElevatedButton.styleFrom(backgroundColor: Colors.orange),
                   onPressed: () {
@@ -20695,7 +22955,7 @@ class ProfileBottomSheet extends StatelessWidget {
           ListTile(
               leading: const Icon(Icons.login_rounded, color: textGrey),
               title:
-                  Text('${userProfile.consecutiveLogins} jours de connexion')),
+                  Text("${userProfile.consecutiveLogins} ${'loginDays'.tr}")),
 
           const Divider(),
 
@@ -20703,7 +22963,7 @@ class ProfileBottomSheet extends StatelessWidget {
           const SizedBox(height: 10),
           ElevatedButton.icon(
               icon: const Icon(Icons.shopping_bag_outlined),
-              label: const Text('Ouvrir la Boutique'),
+              label: Text('openStore'.tr),
               onPressed: onOpenShop,
               style: ElevatedButton.styleFrom(
                   minimumSize: const Size(double.infinity, 45))),
@@ -20722,41 +22982,41 @@ class ProfileBottomSheet extends StatelessWidget {
         return AlertDialog(
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: const Row(children: [
-            Icon(Icons.workspace_premium, color: Color(0xFFFFB300), size: 28),
-            SizedBox(width: 8),
-            Text("Vos avantages VIP"),
+          title: Row(children: [
+            const Icon(Icons.workspace_premium, color: Color(0xFFFFB300), size: 28),
+            const SizedBox(width: 8),
+            Expanded(child: Text('yourVipAdvantages'.tr)),
           ]),
           content: SingleChildScrollView(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Text("Vous profitez actuellement de :",
+                Text('currentlyEnjoying'.tr,
                     style: TextStyle(fontWeight: FontWeight.bold)),
                 const SizedBox(height: 12),
                 _premiumBenefitRow(Icons.add_road, "Déviation tolérée : 6 km",
-                    "Au lieu de 3 km en standard"),
-                _premiumBenefitRow(Icons.bolt, "x2 Lames sur chaque trajet",
+                    'insteadOf3KmStandard'.tr),
+                _premiumBenefitRow(Icons.bolt, 'doubleLamesPerTrip'.tr,
                     "Multipliez vos gains"),
-                _premiumBenefitRow(Icons.percent, "+15% Cashback magasins",
+                _premiumBenefitRow(Icons.percent, 'plus15StoreCashback'.tr,
                     "Plus de réductions"),
                 _premiumBenefitRow(Icons.trending_up,
-                    "Multiplicateur Ad Points", "Boostez votre progression"),
-                _premiumBenefitRow(Icons.star, "Niveau max débloqué",
+                    'adPointsMultiplier'.tr, 'boostYourProgression'.tr),
+                _premiumBenefitRow(Icons.star, 'maxLevelUnlocked'.tr,
                     "Progressez sans limite"),
                 _premiumBenefitRow(
-                    Icons.cached, "Pub boost double", "Cashback boosté x2"),
+                    Icons.cached, 'doubleAdBoost'.tr, 'cashbackBoosted2x'.tr),
               ],
             ),
           ),
           actions: <Widget>[
             TextButton(
                 child:
-                    const Text("Fermer", style: TextStyle(color: Colors.grey)),
+                    Text('close'.tr, style: const TextStyle(color: Colors.grey)),
                 onPressed: () => Navigator.of(dialogContext).pop()),
             TextButton(
-              child: const Text("Résilier VIP",
+              child: Text('cancelVip'.tr,
                   style: TextStyle(color: Colors.red)),
               onPressed: () {
                 Navigator.of(dialogContext).pop();
@@ -20834,10 +23094,10 @@ class ProfileBottomSheet extends StatelessWidget {
         title: Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text('Amis (${userProfile.friendIds.length})'),
+            Text("${'friends'.tr} (${userProfile.friendIds.length})"),
             IconButton(
               icon: const Icon(Icons.person_add, color: Colors.blue),
-              tooltip: 'Ajouter un ami',
+              tooltip: 'addFriend'.tr,
               onPressed: () {
                 Navigator.pop(ctx);
                 _showAddFriendDialog(context);
@@ -20849,7 +23109,7 @@ class ProfileBottomSheet extends StatelessWidget {
           width: double.maxFinite,
           height: 300,
           child: userProfile.friendIds.isEmpty
-              ? const Center(child: Text('Aucun ami pour le moment'))
+              ? Center(child: Text('noFriendsYet'.tr))
               : FutureBuilder<List<UserProfile>>(
                   future: _fetchFriendProfiles(userProfile.friendIds),
                   builder: (context, snapshot) {
@@ -20857,8 +23117,8 @@ class ProfileBottomSheet extends StatelessWidget {
                       return const Center(child: CircularProgressIndicator());
                     }
                     if (!snapshot.hasData || snapshot.data!.isEmpty) {
-                      return const Center(
-                          child: Text('Impossible de charger les amis'));
+                      return Center(
+                          child: Text('cannotLoadFriends'.tr));
                     }
                     return ListView(
                       children: snapshot.data!
@@ -20870,7 +23130,7 @@ class ProfileBottomSheet extends StatelessWidget {
                                       : 'U'),
                                 ),
                                 title: Text(friend.username),
-                                subtitle: Text('${friend.lamePoints} Lames'),
+                                subtitle: Text("${friend.lamePoints} ${'lames'.tr}"),
                                 onTap: () {
                                   Navigator.pop(ctx);
                                   _showPublicProfile(context, friend);
@@ -20883,7 +23143,7 @@ class ProfileBottomSheet extends StatelessWidget {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('Fermer')),
+              onPressed: () => Navigator.pop(ctx), child: Text('close'.tr)),
         ],
       ),
     );
@@ -20932,7 +23192,7 @@ class ProfileBottomSheet extends StatelessWidget {
               Text(userProfile.username,
                   style: Theme.of(context).textTheme.headlineMedium),
               const SizedBox(height: 8),
-              Text('Niveau ${userProfile.currentLevel}',
+              Text("${'level'.tr} ${userProfile.currentLevel}",
                   style: const TextStyle(
                       color: Colors.blue, fontWeight: FontWeight.bold)),
 
@@ -20966,7 +23226,7 @@ class ProfileBottomSheet extends StatelessWidget {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text('Badges débloqués',
+                    Text('unlockedBadges'.tr,
                         style: TextStyle(
                             fontSize: 14, fontWeight: FontWeight.bold)),
                     const SizedBox(height: 10),
@@ -21003,7 +23263,7 @@ class ProfileBottomSheet extends StatelessWidget {
                 if (!isFriend)
                   ElevatedButton.icon(
                     icon: const Icon(Icons.person_add),
-                    label: const Text('Ajouter en ami'),
+                    label: Text('addFriendBtn'.tr),
                     onPressed: () {
                       _sendFriendRequest(userProfile.id, context);
                       Navigator.pop(ctx);
@@ -21012,54 +23272,54 @@ class ProfileBottomSheet extends StatelessWidget {
                 else
                   ElevatedButton.icon(
                     icon: const Icon(Icons.person_remove),
-                    label: const Text('Supprimer ami'),
+                    label: Text('removeFriendBtn'.tr),
                     style:
                         ElevatedButton.styleFrom(backgroundColor: Colors.red),
                     onPressed: () async {
                       final confirm = await showDialog<bool>(
                         context: context,
                         builder: (dialogCtx) => AlertDialog(
-                          title: const Text('Confirmer'),
+                          title: Text('confirm'.tr),
                           content: Text(
                               'Supprimer ${userProfile.username} de vos amis ?'),
                           actions: [
                             TextButton(
                                 onPressed: () =>
                                     Navigator.pop(dialogCtx, false),
-                                child: const Text('Annuler')),
+                                child: Text('cancel'.tr)),
                             ElevatedButton(
                                 style: ElevatedButton.styleFrom(
                                     backgroundColor: Colors.red),
                                 onPressed: () => Navigator.pop(dialogCtx, true),
-                                child: const Text('Supprimer')),
+                                child: Text('delete'.tr)),
                           ],
                         ),
                       );
                       if (confirm == true) {
-                        final currentUserId =
-                            FirebaseAuth.instance.currentUser?.uid;
-                        if (currentUserId != null) {
-                          await _firestore
-                              .collection('users')
-                              .doc(currentUserId)
-                              .update({
-                            'friend_ids':
-                                FieldValue.arrayRemove([userProfile.id]),
-                          });
-                          await _firestore
-                              .collection('users')
-                              .doc(userProfile.id)
-                              .update({
-                            'friend_ids':
-                                FieldValue.arrayRemove([currentUserId]),
-                          });
-                          Navigator.pop(ctx);
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                                content: Text(
-                                    '${userProfile.username} supprimé des amis'),
-                                backgroundColor: Colors.green),
-                          );
+                        try {
+                          await FirebaseFunctions.instance
+                              .httpsCallable('removeFriend')
+                              .call({'friendId': userProfile.id});
+                          if (Get.isRegistered<LeaderboardController>()) {
+                            await Get.find<LeaderboardController>().fetchFriendIds();
+                          }
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                  content: Text(
+                                      '${userProfile.username} ${"friendDeleted".tr}'),
+                                  backgroundColor: Colors.green),
+                            );
+                          }
+                        } catch (e) {
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                  content: Text('${"error".tr}: $e'),
+                                  backgroundColor: Colors.red),
+                            );
+                          }
                         }
                       }
                     },
@@ -21069,7 +23329,7 @@ class ProfileBottomSheet extends StatelessWidget {
               const SizedBox(height: 10),
               TextButton(
                   onPressed: () => Navigator.pop(ctx),
-                  child: const Text('Fermer')),
+                  child: Text('close'.tr)),
             ],
           ),
         ),
@@ -21079,26 +23339,26 @@ class ProfileBottomSheet extends StatelessWidget {
 
   Future<void> _sendFriendRequest(String friendId, BuildContext context) async {
     try {
-      final currentUserId = FirebaseAuth.instance.currentUser?.uid;
-      if (currentUserId == null) return;
-
-      await _firestore.collection('users').doc(currentUserId).update({
-        'friend_requests_sent': FieldValue.arrayUnion([friendId]),
-      });
-
-      await _firestore.collection('users').doc(friendId).update({
-        'friend_requests_received': FieldValue.arrayUnion([currentUserId]),
-      });
+      await FirebaseFunctions.instance
+          .httpsCallable('sendFriendRequest')
+          .call({'friendId': friendId});
 
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-              content: Text('✅ Demande d\'ami envoyée!'),
+          SnackBar(
+              content: Text("✅ ${'friendRequestSent'.tr}"),
               backgroundColor: Colors.green),
         );
       }
     } catch (e) {
       debugPrint('Erreur demande ami: $e');
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('${"error".tr}: $e'),
+              backgroundColor: Colors.red),
+        );
+      }
     }
   }
 
@@ -21115,14 +23375,14 @@ class ProfileBottomSheet extends StatelessWidget {
         builder: (statefulCtx, setState) {
           // <-- 3. Et ici
           return AlertDialog(
-            title: const Text('Ajouter un ami'),
+            title: Text('addFriendTitle'.tr),
             content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextField(
                   controller: usernameController,
                   decoration: InputDecoration(
-                    hintText: 'Entrer le username',
+                    hintText: 'enterUsername'.tr,
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(8),
                     ),
@@ -21139,7 +23399,7 @@ class ProfileBottomSheet extends StatelessWidget {
             actions: [
               TextButton(
                   onPressed: () => Navigator.pop(dialogCtx),
-                  child: const Text('Annuler')),
+                  child: Text('cancel'.tr)),
               ElevatedButton(
                 onPressed: isLoading
                     ? null
@@ -21156,7 +23416,7 @@ class ProfileBottomSheet extends StatelessWidget {
 
                         try {
                           final query = await _firestore
-                              .collection('users')
+                              .collection('public_profiles')
                               .where('username',
                                   isEqualTo: usernameController.text.trim())
                               .limit(1)
@@ -21192,7 +23452,7 @@ class ProfileBottomSheet extends StatelessWidget {
                         width: 16,
                         height: 16,
                         child: CircularProgressIndicator(strokeWidth: 2))
-                    : const Text('Rechercher'),
+                    : Text('search'.tr),
               ),
             ],
           );
@@ -21206,11 +23466,11 @@ class ProfileBottomSheet extends StatelessWidget {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Demandes d\'amis'),
+        title: Text('friendRequests'.tr),
         content: SizedBox(
           width: double.maxFinite,
           child: userProfile.friendRequestsReceived.isEmpty
-              ? const Text('Aucune demande en attente.')
+              ? Text('noPendingRequests'.tr)
               : ListView.builder(
                   shrinkWrap: true,
                   itemCount: userProfile.friendRequestsReceived.length,
@@ -21218,12 +23478,12 @@ class ProfileBottomSheet extends StatelessWidget {
                     final reqId = userProfile.friendRequestsReceived[index];
                     return FutureBuilder<DocumentSnapshot>(
                       future: FirebaseFirestore.instance
-                          .collection('users')
+                          .collection('public_profiles')
                           .doc(reqId)
                           .get(),
                       builder: (context, snapshot) {
                         if (!snapshot.hasData)
-                          return const ListTile(title: Text('Chargement...'));
+                          return ListTile(title: Text('loading'.tr));
                         final data =
                             snapshot.data!.data() as Map<String, dynamic>?;
                         if (data == null) return const SizedBox();
@@ -21238,65 +23498,31 @@ class ProfileBottomSheet extends StatelessWidget {
                                 icon: const Icon(Icons.check,
                                     color: Colors.green),
                                 onPressed: () async {
-                                  // Accepter
-                                  final currentUserId =
-                                      FirebaseAuth.instance.currentUser?.uid;
-                                  if (currentUserId == null) return;
-                                  final batch =
-                                      FirebaseFirestore.instance.batch();
-                                  final currentUserRef = FirebaseFirestore
-                                      .instance
-                                      .collection('users')
-                                      .doc(currentUserId);
-                                  final friendRef = FirebaseFirestore.instance
-                                      .collection('users')
-                                      .doc(reqId);
-
-                                  batch.update(currentUserRef, {
-                                    'friend_requests_received':
-                                        FieldValue.arrayRemove([reqId]),
-                                    'friend_ids': FieldValue.arrayUnion([reqId])
-                                  });
-                                  batch.update(friendRef, {
-                                    'friend_requests_sent':
-                                        FieldValue.arrayRemove([currentUserId]),
-                                    'friend_ids':
-                                        FieldValue.arrayUnion([currentUserId])
-                                  });
-
-                                  await batch.commit();
-                                  if (context.mounted) Navigator.pop(ctx);
+                                  try {
+                                    await FirebaseFunctions.instance
+                                        .httpsCallable('acceptFriendRequest')
+                                        .call({'friendId': reqId});
+                                    if (Get.isRegistered<LeaderboardController>()) {
+                                      await Get.find<LeaderboardController>().fetchFriendIds();
+                                    }
+                                    if (ctx.mounted) Navigator.pop(ctx);
+                                  } catch (e) {
+                                    debugPrint('Erreur acceptFriendRequest: $e');
+                                  }
                                 },
                               ),
                               IconButton(
                                 icon:
                                     const Icon(Icons.close, color: Colors.red),
                                 onPressed: () async {
-                                  // Refuser
-                                  final currentUserId =
-                                      FirebaseAuth.instance.currentUser?.uid;
-                                  if (currentUserId == null) return;
-                                  final batch =
-                                      FirebaseFirestore.instance.batch();
-                                  final currentUserRef = FirebaseFirestore
-                                      .instance
-                                      .collection('users')
-                                      .doc(currentUserId);
-                                  final friendRef = FirebaseFirestore.instance
-                                      .collection('users')
-                                      .doc(reqId);
-
-                                  batch.update(currentUserRef, {
-                                    'friend_requests_received':
-                                        FieldValue.arrayRemove([reqId]),
-                                  });
-                                  batch.update(friendRef, {
-                                    'friend_requests_sent':
-                                        FieldValue.arrayRemove([currentUserId]),
-                                  });
-
-                                  await batch.commit();
-                                  if (context.mounted) Navigator.pop(ctx);
+                                  try {
+                                    await FirebaseFunctions.instance
+                                        .httpsCallable('rejectFriendRequest')
+                                        .call({'friendId': reqId});
+                                    if (ctx.mounted) Navigator.pop(ctx);
+                                  } catch (e) {
+                                    debugPrint('Erreur rejectFriendRequest: $e');
+                                  }
                                 },
                               ),
                             ],
@@ -21309,7 +23535,7 @@ class ProfileBottomSheet extends StatelessWidget {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('Fermer'))
+              onPressed: () => Navigator.pop(ctx), child: Text('close'.tr))
         ],
       ),
     );
@@ -21347,24 +23573,36 @@ class ProfileBottomSheet extends StatelessWidget {
           // En-tête niveau
           Row(
             children: [
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                decoration: BoxDecoration(
-                  color: primaryGreen,
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Text(
-                  'Niveau $currentLevel',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 16,
+              InkWell(
+                onTap: () => showLevelsRewardsDialog(context),
+                borderRadius: BorderRadius.circular(20),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: primaryGreen,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.emoji_events,
+                          color: Colors.white, size: 16),
+                      const SizedBox(width: 6),
+                      Text(
+                        "${'level'.tr} $currentLevel",
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 16,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
               const Spacer(),
-              if (currentLevel >= 30)
+              if (currentLevel >= 30) ...[
                 Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -21381,17 +23619,41 @@ class ProfileBottomSheet extends StatelessWidget {
                     ),
                   ),
                 ),
+                const SizedBox(width: 8),
+              ],
+              OutlinedButton.icon(
+                onPressed: () => showLevelsRewardsDialog(context),
+                icon: const Icon(Icons.card_giftcard,
+                    size: 16, color: primaryGreen),
+                label: Text(
+                  'rewards'.tr,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: primaryGreen,
+                  ),
+                ),
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: Colors.white,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  side: BorderSide(color: primaryGreen.withOpacity(0.4)),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 12),
 
-          // Bonus actuel
+          // Bonus actuel (multiplicateur +1% par niveau)
           Row(
             children: [
               const Icon(Icons.add_circle, color: primaryGreen, size: 20),
               const SizedBox(width: 8),
               Text(
-                '+$currentLevel Lame par trajet',
+                '+$currentLevel% de bonus Lames par trajet',
                 style: const TextStyle(
                   fontWeight: FontWeight.w600,
                   color: primaryGreen,
@@ -21412,7 +23674,7 @@ class ProfileBottomSheet extends StatelessWidget {
                   style: const TextStyle(fontSize: 12, color: Colors.grey),
                 ),
                 Text(
-                  'Niveau ${currentLevel + 1}',
+                  "${'level'.tr} ${currentLevel + 1}",
                   style: const TextStyle(
                       fontSize: 12, fontWeight: FontWeight.bold),
                 ),
@@ -21436,14 +23698,14 @@ class ProfileBottomSheet extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(
-              'Encore ${lameForNextLevel - (userProfile.totalLameEarned ?? 0)} Lame pour le niveau suivant',
+              'stillNeedLameForNextLevel'.trParams({'count': '${lameForNextLevel - (userProfile.totalLameEarned ?? 0)}'}),
               style: const TextStyle(fontSize: 11, color: Colors.grey),
             ),
           ] else ...[
             const SizedBox(height: 8),
-            const Text(
-              '🌟 Niveau maximum atteint !',
-              style: TextStyle(
+            Text(
+              'maxLevelReached'.tr,
+              style: const TextStyle(
                 fontWeight: FontWeight.bold,
                 color: accentGold,
               ),
@@ -21493,7 +23755,7 @@ class ProfileBottomSheet extends StatelessWidget {
         currentLevel < 50) {
       totalLameForCurrentLevel += lameNeeded;
       currentLevel++;
-      lameNeeded *= 2; // Double à chaque niveau
+      lameNeeded = (lameNeeded * 1.20).round(); // +20% à chaque niveau
     }
 
     // Calculer les Lame nécessaires pour le niveau suivant
@@ -21571,46 +23833,42 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
   Future<void> _handlePurchase() async {
     setState(() => _isLoading = true);
     try {
-      // 1. Achat In-App via RevenueCat (App Store & Google Play)
-      try {
-        final offerings = await Purchases.getOfferings();
-        final currentOffering = offerings.current;
-        if (currentOffering != null) {
-          Package? packageToBuy;
-          final packages = currentOffering.availablePackages;
-          for (final p in packages) {
-            if (_isAnnual &&
-                (p.packageType == PackageType.annual ||
-                    p.identifier.toLowerCase().contains('annual') ||
-                    p.identifier.toLowerCase().contains('year'))) {
-              packageToBuy = p;
-              break;
-            } else if (!_isAnnual &&
-                (p.packageType == PackageType.monthly ||
-                    p.identifier.toLowerCase().contains('month'))) {
-              packageToBuy = p;
-              break;
-            }
-          }
-          packageToBuy ??= currentOffering.annual ?? currentOffering.monthly;
-          if (packageToBuy != null) {
-            await Purchases.purchasePackage(packageToBuy);
-          }
-        }
-      } catch (rcError) {
-        debugPrint("RevenueCat purchase notice: $rcError");
+      // 1. Récupération des offres RevenueCat
+      final offerings = await Purchases.getOfferings();
+      final currentOffering = offerings.current;
+
+      if (currentOffering == null || currentOffering.availablePackages.isEmpty) {
+        throw Exception('noSubscriptionAvailable'.tr);
       }
 
-      // 2. Activation du statut VIP dans Firestore
-      final uid = fb_auth.FirebaseAuth.instance.currentUser?.uid;
-      if (uid != null) {
-        await FirebaseFirestore.instance.collection('users').doc(uid).update({
-          'is_vip': true,
-          'vip_plan': _isAnnual ? 'annual_28_70' : 'monthly_2_99',
-          'vip_started_at': FieldValue.serverTimestamp(),
-          'updated_at': FieldValue.serverTimestamp(),
-        });
+      Package? packageToBuy;
+      for (final p in currentOffering.availablePackages) {
+        if (_isAnnual &&
+            (p.packageType == PackageType.annual ||
+                p.identifier.toLowerCase().contains('annual') ||
+                p.identifier.toLowerCase().contains('year') ||
+                p.storeProduct.identifier.contains('yearly'))) {
+          packageToBuy = p;
+          break;
+        } else if (!_isAnnual &&
+            (p.packageType == PackageType.monthly ||
+                p.identifier.toLowerCase().contains('month') ||
+                p.storeProduct.identifier.contains('monthly'))) {
+          packageToBuy = p;
+          break;
+        }
       }
+
+      packageToBuy ??= currentOffering.availablePackages.first;
+
+      // 2. Déclenchement de l'achat Google Play / App Store
+      final purchaseResult = await Purchases.purchasePackage(packageToBuy);
+      final customerInfo = purchaseResult.customerInfo;
+
+      // 3. Vérification des droits (Entitlement)
+      // Note: Le Webhook Firebase Functions met à jour Firestore en arrière-plan
+      final isVipActive = customerInfo.entitlements.all["VIP"]?.isActive ??
+          customerInfo.entitlements.active.isNotEmpty;
 
       if (mounted) {
         Navigator.of(context).pop();
@@ -21619,8 +23877,8 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
           SnackBar(
             content: Text(
               _isAnnual
-                  ? "🎉 Félicitations ! Votre abonnement annuel VIP (-20%) est activé !"
-                  : "🎉 Félicitations ! Votre abonnement mensuel VIP (2,99 €) est activé !",
+                  ? 'vipAnnualActivated'.tr
+                  : 'vipMonthlyActivated'.tr,
             ),
             backgroundColor: Colors.green,
             duration: const Duration(seconds: 4),
@@ -21628,10 +23886,14 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
         );
       }
     } catch (e) {
+      final String errStr = e.toString().toLowerCase();
+      if (errStr.contains('cancelled') || errStr.contains('canceled')) {
+        return;
+      }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Erreur lors de l'abonnement : $e"),
+            content: Text("${'errorSubscription'.tr}: $e"),
             backgroundColor: Colors.red,
           ),
         );
@@ -21656,10 +23918,8 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
 
       final uid = fb_auth.FirebaseAuth.instance.currentUser?.uid;
       if (uid != null) {
-        final doc = await FirebaseFirestore.instance
-            .collection('users')
-            .doc(uid)
-            .get();
+        final doc =
+            await FirebaseFirestore.instance.collection('users').doc(uid).get();
         if (doc.data()?['is_vip'] == true) {
           restored = true;
         }
@@ -21670,15 +23930,15 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
           widget.onSuccess();
           Navigator.of(context).pop();
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text("✅ Vos achats et votre statut VIP ont été restaurés !"),
+            SnackBar(
+          content: Text("✅ ${'purchasesAndVipRestored'.tr}"),
               backgroundColor: Colors.green,
             ),
           );
         } else {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text("Aucun abonnement actif trouvé pour ce compte."),
+            SnackBar(
+          content: Text('noActiveSubscriptionFound'.tr),
               backgroundColor: Colors.orange,
             ),
           );
@@ -21688,7 +23948,7 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Erreur lors de la restauration : $e"),
+            content: Text("${'errorRestoringPurchases'.tr}: $e"),
             backgroundColor: Colors.red,
           ),
         );
@@ -21763,26 +24023,26 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                 child: Column(
                   children: [
                     _benefitRow(Icons.add_road, "Déviation tolérée : 6 km",
-                        "Au lieu de 3 km en standard"),
-                    _benefitRow(Icons.bolt, "x2 Lames sur chaque trajet",
-                        "Multipliez vos gains réels"),
-                    _benefitRow(Icons.percent, "+15% Cashback magasins",
+                        'insteadOf3KmStandard'.tr),
+                    _benefitRow(Icons.bolt, 'doubleLamesPerTrip'.tr,
+                        'multiplyRealEarnings'.tr),
+                    _benefitRow(Icons.percent, 'plus15StoreCashback'.tr,
                         "Des réductions supérieures"),
-                    _benefitRow(Icons.trending_up, "Multiplicateur Ad Points",
-                        "Progression accélérée"),
-                    _benefitRow(Icons.cached, "Pub boost double",
-                        "Cashback doublé sur vos scans"),
-                    _benefitRow(Icons.star, "Niveau max débloqué",
-                        "Accédez aux plus hautes récompenses"),
+                    _benefitRow(Icons.trending_up, 'adPointsMultiplier'.tr,
+                        'acceleratedProgression'.tr),
+                    _benefitRow(Icons.cached, 'doubleAdBoost'.tr,
+                        'cashbackDoubledScans'.tr),
+                    _benefitRow(Icons.star, 'maxLevelUnlocked'.tr,
+                        'accessHighestRewards'.tr),
                   ],
                 ),
               ),
               const SizedBox(height: 16),
 
               // SÉLECTION DES OFFRES : ANNUELLE (-20%) vs MENSUELLE
-              const Text(
-                "Choisissez votre formule :",
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              Text(
+                'chooseYourFormula'.tr,
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
               ),
               const SizedBox(height: 10),
 
@@ -21798,7 +24058,8 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                         : Colors.transparent,
                     borderRadius: BorderRadius.circular(14),
                     border: Border.all(
-                      color: _isAnnual ? goldColor : Colors.grey.withOpacity(0.3),
+                      color:
+                          _isAnnual ? goldColor : Colors.grey.withOpacity(0.3),
                       width: _isAnnual ? 2 : 1,
                     ),
                   ),
@@ -21818,8 +24079,7 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                           children: [
                             Row(
                               children: [
-                                Text(
-                                  "Annuel",
+                                Text('annual'.tr,
                                   style: TextStyle(
                                     fontWeight: FontWeight.bold,
                                     fontSize: 15,
@@ -21855,7 +24115,7 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                               ),
                             ),
                             Text(
-                              "Économisez 7,18 € par rapport au mensuel",
+                              'save7EurVsMonthly'.tr,
                               style: TextStyle(
                                 fontSize: 10,
                                 color: Colors.green,
@@ -21898,13 +24158,12 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                         size: 22,
                       ),
                       const SizedBox(width: 10),
-                      const Expanded(
+                      Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              "Mensuel",
-                              style: TextStyle(
+                            Text('monthly'.tr,
+                              style: const TextStyle(
                                 fontWeight: FontWeight.bold,
                                 fontSize: 15,
                               ),
@@ -21919,7 +24178,7 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                               ),
                             ),
                             Text(
-                              "Sans engagement, renouvellement mensuel",
+                              'noCommitmentMonthlyRenewal'.tr,
                               style:
                                   TextStyle(fontSize: 10, color: Colors.grey),
                             ),
@@ -21954,8 +24213,8 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                       )
                     : Text(
                         _isAnnual
-                            ? "S'abonner pour 28,70 € / an"
-                            : "S'abonner pour 2,99 € / mois",
+                            ? 'subscribeAnnual'.tr
+                            : 'subscribeMonthly'.tr,
                         style: const TextStyle(
                           fontSize: 15,
                           fontWeight: FontWeight.bold,
@@ -21968,10 +24227,11 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
               Center(
                 child: TextButton.icon(
                   onPressed: _isLoading ? null : _handleRestore,
-                  icon: const Icon(Icons.restore, size: 16, color: Colors.blueGrey),
-                  label: const Text(
-                    "Restaurer mes achats",
-                    style: TextStyle(fontSize: 12, color: Colors.blueGrey),
+                  icon: const Icon(Icons.restore,
+                      size: 16, color: Colors.blueGrey),
+                  label: Text(
+                    'restorePurchases'.tr,
+                    style: const TextStyle(fontSize: 12, color: Colors.blueGrey),
                   ),
                 ),
               ),
@@ -21985,14 +24245,15 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                   borderRadius: BorderRadius.circular(10),
                   border: Border.all(color: Colors.blue.withOpacity(0.3)),
                 ),
-                child: const Row(
+                child: Row(
                   children: [
-                    Icon(Icons.military_tech, color: Colors.blue, size: 20),
-                    SizedBox(width: 8),
+                    const Icon(Icons.military_tech, color: Colors.blue, size: 20),
+                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        "Astuce : Les membres atteignant le Niveau 30 débloquent le statut VIP gratuitement et à vie !",
-                        style: TextStyle(fontSize: 11, color: Colors.blueAccent),
+                        'vipLifetimeHint'.tr,
+                        style:
+                            const TextStyle(fontSize: 11, color: Colors.blueAccent),
                       ),
                     ),
                   ],
@@ -22001,11 +24262,7 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
               const SizedBox(height: 12),
 
               // MENTIONS LÉGALES OBLIGATOIRES APPLE & GOOGLE
-              const Text(
-                "Modalités de souscription : Le paiement est débité de votre compte App Store ou Google Play à la confirmation de l'achat. L'abonnement se renouvelle automatiquement sauf s'il est résilié au moins 24 heures avant la fin de la période en cours. Votre compte sera débité du montant de renouvellement dans les 24 heures précédant la fin de la période. Vous pouvez gérer ou annuler vos abonnements à tout moment dans les Réglages de votre compte après l'achat.",
-                style: TextStyle(fontSize: 9, color: Colors.grey),
-                textAlign: TextAlign.center,
-              ),
+              Text('eulaTermsDescription'.tr, style: const TextStyle(fontSize: 9, color: Colors.grey), textAlign: TextAlign.center),
               const SizedBox(height: 8),
 
               // LIENS CGU (EULA) ET POLITIQUE DE CONFIDENTIALITÉ (OBLIGATOIRE)
@@ -22014,9 +24271,9 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                 children: [
                   GestureDetector(
                     onTap: () => _openUrl(_cguUrl),
-                    child: const Text(
-                      "Conditions d'Utilisation (EULA)",
-                      style: TextStyle(
+                    child: Text(
+                      'termsOfUseEula'.tr,
+                      style: const TextStyle(
                         fontSize: 10,
                         color: Colors.blue,
                         decoration: TextDecoration.underline,
@@ -22027,9 +24284,9 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                       style: TextStyle(fontSize: 10, color: Colors.grey)),
                   GestureDetector(
                     onTap: () => _openUrl(_privacyUrl),
-                    child: const Text(
-                      "Politique de Confidentialité",
-                      style: TextStyle(
+                    child: Text(
+                      'privacyPolicy'.tr,
+                      style: const TextStyle(
                         fontSize: 10,
                         color: Colors.blue,
                         decoration: TextDecoration.underline,
@@ -22280,103 +24537,103 @@ class _RewardScreenState extends State<RewardScreen>
       'id': 1,
       'name': 'ODD 1: Pas de pauvreté',
       'description': 'Éliminer la pauvreté.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-01.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-01.png'
     },
     {
       'id': 2,
       'name': 'ODD 2: Faim « zéro »',
       'description': 'Éliminer la faim.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-02.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-02.png'
     },
     {
       'id': 3,
       'name': 'ODD 3: Bonne santé et bien-être',
       'description': 'Bonne santé pour tous.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-03.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-03.png'
     },
     {
       'id': 4,
       'name': 'ODD 4: Éducation de qualité',
       'description': 'Éducation de qualité.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-04.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-04.png'
     },
     {
       'id': 5,
       'name': 'ODD 5: Égalité entre les sexes',
       'description': 'Égalité des sexes.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-05.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-05.png'
     },
     {
       'id': 6,
       'name': 'ODD 6: Eau propre et assainissement',
       'description': 'Eau propre.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-06.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-06.png'
     },
     {
       'id': 7,
       'name': 'ODD 7: Énergie propre',
       'description': 'Énergie propre.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-07.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-07.png'
     },
     {
       'id': 8,
       'name': 'ODD 8: Travail décent',
       'description': 'Travail décent.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-08.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-08.png'
     },
     {
       'id': 9,
       'name': 'ODD 9: Industrie, innovation',
       'description': 'Innovation.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-09.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-09.png'
     },
     {
       'id': 10,
       'name': 'ODD 10: Inégalités réduites',
       'description': 'Moins d\'inégalités.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-10.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-10.png'
     },
     {
       'id': 11,
       'name': 'ODD 11: Villes durables',
       'description': 'Villes durables.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-11.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-11.png'
     },
     {
       'id': 12,
       'name': 'ODD 12: Consommation responsable',
       'description': 'Consommation resp.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-12.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-12.png'
     },
     {
       'id': 13,
       'name': 'ODD 13: Lutte changements climatiques',
       'description': 'Action climat.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-13.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-13.png'
     },
     {
       'id': 14,
       'name': 'ODD 14: Vie aquatique',
       'description': 'Vie aquatique.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-14.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-14.png'
     },
     {
       'id': 15,
       'name': 'ODD 15: Vie terrestre',
       'description': 'Vie terrestre.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-15.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-15.png'
     },
     {
       'id': 16,
       'name': 'ODD 16: Paix, justice',
       'description': 'Paix et justice.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-16.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-16.png'
     },
     {
       'id': 17,
       'name': 'ODD 17: Partenariats',
       'description': 'Partenariats.',
-      'imageUrl': 'images/sdg/F-WEB-Goal-17.png'
+      'imageUrl': 'assets/images/F-WEB-Goal-17.png'
     },
   ];
 
@@ -22384,6 +24641,7 @@ class _RewardScreenState extends State<RewardScreen>
 
   bool _treePlantConfirming = false;
   Timer? _treePlantConfirmTimer;
+
 
   @override
   void initState() {
@@ -22450,7 +24708,7 @@ class _RewardScreenState extends State<RewardScreen>
         setState(() => _isLoadingOffers = false);
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content:
-                Text("Erreur de chargement des offres: $e. Using fallback."),
+                Text("${'errorLoadingOffers'.tr}: $e. Using fallback."),
             backgroundColor: Colors.red));
         _fetchOffersDummyData();
       }
@@ -22463,12 +24721,12 @@ class _RewardScreenState extends State<RewardScreen>
     _allOffers = [
       RewardOffer(
           id: "free_offer_01",
-          title: "Essai gratuit de 1 semaine",
+          title: 'freeTrial1Week'.tr,
           description: "Découvrez notre partenaire privilégié.",
           offerType: OfferType.freeOffer,
           brandName: "Marque Essai",
           ecoCost: 0,
-          valueText: "1 semaine d'accès",
+          valueText: "1 ${"weekOfAccess".tr}",
           imageUrl: "icon_megaphone_red",
           createdAt: now,
           sortOrder: 1,
@@ -22481,7 +24739,7 @@ class _RewardScreenState extends State<RewardScreen>
           offerType: OfferType.promoCode,
           brandName: "Marque Promo",
           ecoCost: 0,
-          valueText: "-25% sur tout",
+          valueText: "-25% ${"onEverything".tr}",
           imageUrl: "icon_megaphone_red",
           detailsJson: {'code': 'TWINPLANET25'},
           createdAt: now,
@@ -22501,7 +24759,7 @@ class _RewardScreenState extends State<RewardScreen>
           actionButtonText: "Demander le virement"),
       RewardOffer(
           id: "contest_auction_ps5",
-          title: "Enchère Pack PS5",
+          title: 'auctionPackPs5'.tr,
           description: "Misez vos éco pour gagner une PS5.",
           offerType: OfferType.contest,
           brandName: "Enchères Exclusives",
@@ -22521,7 +24779,7 @@ class _RewardScreenState extends State<RewardScreen>
           ecoCost: 50),
       RewardOffer(
           id: "contest_raffle_ps5",
-          title: "Super Tirage PS5",
+          title: 'superDrawPs5'.tr,
           description: "Achetez des tickets pour gagner une PS5.",
           offerType: OfferType.contest,
           brandName: "Grand Tirage",
@@ -22540,7 +24798,7 @@ class _RewardScreenState extends State<RewardScreen>
           ecoCost: 20),
       RewardOffer(
           id: "campaign_water_01",
-          title: "L'oeuvre de l'eau enfants",
+          title: 'waterCharityChildren'.tr,
           description: "Contribuez à notre campagne pour l'eau potable.",
           offerType: OfferType.campaignDonation,
           brandName: "Accès à l'Eau",
@@ -22557,10 +24815,10 @@ class _RewardScreenState extends State<RewardScreen>
           sortOrder: 6),
       RewardOffer(
           id: "voucher_generic_01",
-          title: "Bon d'achat de 5€",
+          title: 'voucher5Eur'.tr,
           description: "Utilisez vos éco pour un bon d'achat.",
           offerType: OfferType.voucher,
-          brandName: "Bons d'Achat Express",
+          brandName: 'expressVouchers'.tr,
           ecoCost: 5000,
           valueText: "Valeur 5€",
           imageUrl: "icon_megaphone_red",
@@ -22568,7 +24826,7 @@ class _RewardScreenState extends State<RewardScreen>
           sortOrder: 100),
       RewardOffer(
           id: "travel_points_01",
-          title: "Points Voyage",
+          title: 'travelPoints'.tr,
           description: "Cumulez des points voyage.",
           offerType: OfferType.travelPoints,
           brandName: "Voyages Malin",
@@ -22588,16 +24846,16 @@ class _RewardScreenState extends State<RewardScreen>
 
     if (currentUser == null) {
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Erreur: Utilisateur non connecté."),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('userNotConnected'.tr),
             backgroundColor: Colors.red));
       return false;
     }
 
     if (widget.userProfile.lamePoints < amount) {
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Pas assez de Lame Points!"),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('notEnoughLames'.tr),
             backgroundColor: Colors.orange));
       return false;
     }
@@ -22621,7 +24879,7 @@ class _RewardScreenState extends State<RewardScreen>
       debugPrint("Erreur processDonation: $error");
       if (mounted)
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text("Erreur serveur: ${error.toString()}"),
+            content: Text("${'serverError'.tr}: ${error.toString()}"),
             backgroundColor: Colors.red));
       return false;
     }
@@ -22656,14 +24914,12 @@ class _RewardScreenState extends State<RewardScreen>
       setState(() => _treePlantConfirming = false);
       _handleGenericLameSpend(1000.0, "plant_tree_action", "Planter un arbre",
           isInstantApproval: true,
-          successMessage:
-              "Félicitations! 1000.0 Lame Points dépensés pour planter un arbre.");
+          successMessage: 'treePlantedSuccess'.tr);
     } else {
       setState(() => _treePlantConfirming = true);
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text(
-                "Appuyez à nouveau pour confirmer et planter l'arbre (1000.0 Lame Points)."),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('confirmTreePlant'.tr),
             duration: Duration(seconds: 3)));
       _treePlantConfirmTimer = Timer(const Duration(seconds: 3), () {
         if (mounted) setState(() => _treePlantConfirming = false);
@@ -22686,14 +24942,14 @@ class _RewardScreenState extends State<RewardScreen>
                     const Icon(Icons.broken_image, size: 30)),
           const SizedBox(width: 10),
           Expanded(
-              child: Text("Soutenir: ${sdg['name']}",
+              child: Text("${'support'.tr}: ${sdg['name']}",
                   style: GoogleFonts.poppins(fontSize: 18)))
         ]),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(sdg['description'] as String? ?? "Contribuez à cet ODD.",
+            Text(sdg['description'] as String? ?? 'contributeToSdg'.tr,
                 style: GoogleFonts.poppins(fontSize: 14)),
             const SizedBox(height: 16),
             TextField(
@@ -22701,8 +24957,8 @@ class _RewardScreenState extends State<RewardScreen>
               keyboardType:
                   const TextInputType.numberWithOptions(decimal: true),
               decoration: InputDecoration(
-                  labelText: "Montant du don (en Lame Points)",
-                  helperText: "Minimum 100, maximum 5000 Lames",
+                  labelText: 'donationAmountLames'.tr,
+                  helperText: 'donationMinMaxHelper'.tr,
                   border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(8)),
                   prefixIcon:
@@ -22713,7 +24969,7 @@ class _RewardScreenState extends State<RewardScreen>
         actions: [
           TextButton(
               onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text("Annuler")),
+              child: Text('cancel'.tr)),
           ElevatedButton(
             onPressed: () {
               final amount = double.tryParse(amountController.text);
@@ -22723,16 +24979,16 @@ class _RewardScreenState extends State<RewardScreen>
                     amount, "sdg_donation_${sdg['id']}", "Don à ${sdg['name']}",
                     isInstantApproval: true,
                     successMessage:
-                        "Merci pour votre don de ${amount.toStringAsFixed(1)} Lame Points à ${sdg['name']}!");
+                        "${'thankYouForDonation'.tr} ${amount.toStringAsFixed(1)} Lame Points (${sdg['name']})!");
               } else {
                 if (mounted)
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                       content: Text(
-                          "Veuillez entrer un montant entre 100 et 5000 Lame Points."),
+                          'enterAmountBetween100And5000'.tr),
                       backgroundColor: Colors.orange));
               }
             },
-            child: const Text("Envoyer"),
+            child: Text('send'.tr),
           ),
         ],
       ),
@@ -22783,7 +25039,7 @@ class _RewardScreenState extends State<RewardScreen>
               Colors.orange.shade400),
           _buildOfferSection(
               "Virements", transfers, Icons.paypal, Colors.blue.shade700),
-          _buildOfferSection("Bons d'achat & Points", vouchersAndPoints,
+          _buildOfferSection('vouchersAndPoints'.tr, vouchersAndPoints,
               Icons.storefront, Colors.purple.shade400),
           _buildContestSection(contests),
           _buildSolidaritySection(activeCampaigns),
@@ -22795,13 +25051,13 @@ class _RewardScreenState extends State<RewardScreen>
 
   PreferredSizeWidget _buildAppBar() {
     return AppBar(
-      title: Text('Récompenses',
+      title: Text('rewards'.tr,
           style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
       actions: [
         // --- DÉBUT MODIFICATION : BOUTON CLOCHE ---
         IconButton(
           icon: const Icon(Icons.notifications_outlined, color: Colors.black87),
-          tooltip: "Suivi des demandes",
+          tooltip: 'claimedOffersHistory'.tr,
           onPressed: () {
             final user = FirebaseAuth.instance.currentUser;
             if (user != null) {
@@ -22948,8 +25204,8 @@ class _RewardScreenState extends State<RewardScreen>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-                "Voici votre code promo ! Copiez-le et utilisez-le chez notre partenaire."),
+            Text(
+                'promoCodeHereCopy'.tr),
             const SizedBox(height: 16),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -22970,7 +25226,7 @@ class _RewardScreenState extends State<RewardScreen>
         actions: [
           TextButton(
               onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text("Fermer")),
+              child: Text('close'.tr)),
         ],
       ),
     );
@@ -22981,11 +25237,11 @@ class _RewardScreenState extends State<RewardScreen>
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.check_circle_outline, color: Colors.green),
-            SizedBox(width: 10),
-            Text("Demande reçue !"),
+            const Icon(Icons.check_circle_outline, color: Colors.green),
+            const SizedBox(width: 10),
+            Text('requestReceived'.tr),
           ],
         ),
         content: Text(
@@ -23239,12 +25495,12 @@ class _RewardScreenState extends State<RewardScreen>
             ),
           ),
           title: Text(
-            isConfirming ? "Confirmer pour planter" : "Planter un arbre",
+            isConfirming ? 'confirmToPlant'.tr : 'plantATree'.tr,
             style:
                 GoogleFonts.poppins(fontSize: 15, fontWeight: FontWeight.w600),
           ),
           subtitle: Text(
-            "Coût : 1000.0 Lame Points",
+            'costLamePoints'.tr,
             style: GoogleFonts.poppins(
               fontSize: 13,
               color:
@@ -23343,7 +25599,7 @@ class _RewardScreenState extends State<RewardScreen>
       return Center(
           child: Padding(
               padding: const EdgeInsets.all(20.0),
-              child: Text("Aucun bon plan disponible.",
+              child: Text('noDealsAvailable'.tr,
                   style: GoogleFonts.poppins())));
     }
     return ListView(
@@ -23401,7 +25657,7 @@ class _RewardScreenState extends State<RewardScreen>
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(offer.brandName ?? "Partenaire",
+                      Text(offer.brandName ?? 'partner'.tr,
                           style: GoogleFonts.poppins(
                               fontSize: 12, color: Colors.grey[600])),
                       Text(offer.title,
@@ -23410,7 +25666,7 @@ class _RewardScreenState extends State<RewardScreen>
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis),
                       Text(
-                          "${offer.ecoCost ?? 0} Lame Points = ${offer.valueText ?? 'Valeur non spécifiée'}",
+                          "${offer.ecoCost ?? 0} Lame Points = ${offer.valueText ?? 'unspecifiedValue'.tr}",
                           style: GoogleFonts.poppins(
                               fontSize: 13,
                               color: Theme.of(context).primaryColor,
@@ -23452,6 +25708,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
   final _emailController = TextEditingController();
   final _formKey = GlobalKey<FormState>();
 
+
   @override
   void initState() {
     super.initState();
@@ -23475,8 +25732,8 @@ class _OfferActionPageState extends State<OfferActionPage> {
     final double cost = widget.offer.ecoCost?.toDouble() ?? 0.0;
 
     if (widget.userProfile.lamePoints < cost) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text("Vous n'avez pas assez de Lame Points !"),
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('notEnoughLames'.tr),
           backgroundColor: Colors.orange));
       return;
     }
@@ -23484,16 +25741,16 @@ class _OfferActionPageState extends State<OfferActionPage> {
     final bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text("Confirmer l'action"),
+        title: Text('confirmAction'.tr),
         content: Text(
-            "Voulez-vous vraiment utiliser ${cost.toStringAsFixed(0)} Lame Points pour obtenir \"${widget.offer.title}\" ?\n\nLa récompense sera envoyée à : ${_emailController.text}"),
+            "${'confirmOfferUseQuestion'.tr} ${cost.toStringAsFixed(0)} Lame Points ${'toObtain'.tr} \"${widget.offer.title}\" ?\n\n${'rewardSentTo'.tr} ${_emailController.text}"),
         actions: [
           TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text("Annuler")),
+              child: Text('cancel'.tr)),
           ElevatedButton(
               onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text("Confirmer")),
+              child: Text('confirm'.tr)),
         ],
       ),
     );
@@ -23510,9 +25767,57 @@ class _OfferActionPageState extends State<OfferActionPage> {
         setState(() {
           _isOfferClaimed = true;
         });
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Demande envoyée ! Vous recevrez un email sous peu."),
-            backgroundColor: Colors.green));
+        final promoCode = widget.offer.detailsJson?['code']?.toString();
+        if (promoCode != null && promoCode.isNotEmpty && mounted) {
+          await showDialog(
+            context: context,
+            builder: (dialogCtx) => AlertDialog(
+              title: Text(widget.offer.title),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('promoCodeObtained'.tr),
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: Colors.green.shade50,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.green),
+                    ),
+                    child: SelectableText(
+                      promoCode,
+                      style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 1.5),
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: promoCode));
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('copied'.tr)),
+                    );
+                  },
+                  child: Text('copy'.tr),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(dialogCtx),
+                  child: const Text('OK'),
+                ),
+              ],
+            ),
+          );
+        } else if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text('requestSentEmailSoon'.tr),
+              backgroundColor: Colors.green));
+        }
       }
     } finally {
       setState(() => _isClaiming = false);
@@ -23567,7 +25872,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
                   children: [
                     Text(
                       widget.offer.expiryDate != null
-                          ? "Expire dans ${widget.offer.expiryDate!.difference(DateTime.now()).inDays} jours"
+                          ? "${'expiresInDays'.tr} ${widget.offer.expiryDate!.difference(DateTime.now()).inDays} ${'days'.tr}"
                           : "Offre permanente",
                       style: GoogleFonts.poppins(
                           color: Colors.grey[600], fontSize: 14),
@@ -23577,13 +25882,13 @@ class _OfferActionPageState extends State<OfferActionPage> {
                         style: GoogleFonts.poppins(
                             fontSize: 28, fontWeight: FontWeight.bold)),
                     const SizedBox(height: 8),
-                    Text("Par ${widget.offer.brandName ?? 'Partenaire'}",
+                    Text("${'byPartner'.tr} ${widget.offer.brandName ?? 'partner'.tr}",
                         style: GoogleFonts.poppins(
                             fontSize: 16, fontWeight: FontWeight.w500)),
                     const SizedBox(height: 24),
 
                     // --- NOUVELLE SECTION EMAIL ---
-                    Text("Adresse de réception:",
+                    Text('receiptAddress'.tr,
                         style: GoogleFonts.poppins(
                             fontSize: 18, fontWeight: FontWeight.bold)),
                     const SizedBox(height: 8),
@@ -23591,7 +25896,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
                       controller: _emailController,
                       keyboardType: TextInputType.emailAddress,
                       decoration: InputDecoration(
-                        hintText: "votre.email@exemple.com",
+                        hintText: "email@example.com",
                         border: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(10)),
                         prefixIcon: const Icon(Icons.email_outlined),
@@ -23600,10 +25905,10 @@ class _OfferActionPageState extends State<OfferActionPage> {
                       ),
                       validator: (value) {
                         if (value == null || value.isEmpty) {
-                          return 'Veuillez entrer votre email';
+                          return 'pleaseEnterYourEmail'.tr;
                         }
                         if (!value.contains('@') || !value.contains('.')) {
-                          return 'Email invalide';
+                          return 'invalidEmail'.tr;
                         }
                         return null;
                       },
@@ -23611,7 +25916,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
                     const SizedBox(height: 24),
                     // ------------------------------
 
-                    Text("Vous recevez:",
+                    Text('youReceive'.tr,
                         style: GoogleFonts.poppins(
                             fontSize: 18, fontWeight: FontWeight.bold)),
                     const SizedBox(height: 8),
@@ -23621,14 +25926,14 @@ class _OfferActionPageState extends State<OfferActionPage> {
                           color: Colors.grey[100],
                           borderRadius: BorderRadius.circular(10)),
                       child: Text(
-                          widget.offer.valueText ?? "Un avantage exclusif!",
+                          widget.offer.valueText ?? 'exclusiveAdvantage'.tr,
                           style: GoogleFonts.poppins(
                               fontSize: 16,
                               color: Colors.green.shade700,
                               fontWeight: FontWeight.w500)),
                     ),
                     const SizedBox(height: 24),
-                    Text("À Propos de l'offre:",
+                    Text('aboutOffer'.tr,
                         style: GoogleFonts.poppins(
                             fontSize: 18, fontWeight: FontWeight.bold)),
                     const SizedBox(height: 8),
@@ -23649,7 +25954,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
                             const SizedBox(width: 10),
                             Expanded(
                                 child: Text(
-                                    "Demande enregistrée pour ${_emailController.text}",
+                                    "${'requestSavedFor'.tr} ${_emailController.text}",
                                     style: const TextStyle(
                                         fontWeight: FontWeight.bold,
                                         color: Colors.green))),
@@ -23666,7 +25971,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
                         border: Border.all(color: Colors.grey.shade300),
                       ),
                       child: Text(
-                        "Information : Cette offre est proposée par un partenaire tiers. WalkMoney ne peut être tenue responsable des modifications, ruptures de stock ou conditions d'utilisation appliquées par le commerçant. Apple Inc. n'est ni partenaire ni sponsor de cette offre.",
+                        'offerPartnerDisclaimer'.tr,
                         style: GoogleFonts.poppins(
                             fontSize: 10, color: Colors.grey.shade600),
                       ),
@@ -23700,11 +26005,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
                     strokeWidth: 3,
                   ))
               : Text(
-                  _isOfferClaimed
-                      ? "Offre Réclamée"
-                      : (cost > 0
-                          ? "Obtenir pour ${cost.toStringAsFixed(0)} Lames"
-                          : "Obtenir Gratuitement"),
+_isOfferClaimed ? 'offerClaimed'.tr : (cost > 0 ? "${'obtainFor'.tr} ${cost.toStringAsFixed(0)} ${'lames'.tr}" : 'getFree'.tr),
                   style:
                       GoogleFonts.poppins(fontSize: 16, color: Colors.white)),
         ),
@@ -23744,6 +26045,7 @@ class _AuctionScreenState extends State<AuctionScreen> {
 
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final FirebaseAuth _firebaseAuth = FirebaseAuth.instance;
+
 
   @override
   void initState() {
@@ -23885,16 +26187,16 @@ class _AuctionScreenState extends State<AuctionScreen> {
 
     if (currentUser == null) {
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Connectez-vous pour enchérir."),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('loginToBid'.tr),
             backgroundColor: Colors.red));
       return;
     }
 
     if (_contestDetails == null || _contestDetails!['status'] != 'open') {
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("L'enchère n'est pas ouverte."),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('auctionNotOpen'.tr),
             backgroundColor: Colors.orange));
       return;
     }
@@ -23910,15 +26212,15 @@ class _AuctionScreenState extends State<AuctionScreen> {
 
     if (endDate == null) {
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Date de fin invalide pour l'enchère."),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('auctionInvalidEndDate'.tr),
             backgroundColor: Colors.red));
       return;
     }
     if (DateTime.now().isAfter(endDate)) {
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("L'enchère est terminée."),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('auctionEnded'.tr),
             backgroundColor: Colors.orange));
       _fetchContestDetails();
       return;
@@ -23933,7 +26235,7 @@ class _AuctionScreenState extends State<AuctionScreen> {
       if (mounted)
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text(
-                "Votre enchère doit être supérieure à ${currentHighestBid.toStringAsFixed(1)} Lame Points."),
+                "${'bidMustBeHigher'.tr} ${currentHighestBid.toStringAsFixed(1)} Lame Points."),
             backgroundColor: Colors.orange));
       return;
     }
@@ -23941,14 +26243,14 @@ class _AuctionScreenState extends State<AuctionScreen> {
       if (mounted)
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text(
-                "Mise minimale: ${_minBid.toStringAsFixed(1)} Lame Points."),
+                "${'minimumBid'.tr} ${_minBid.toStringAsFixed(1)} Lame Points."),
             backgroundColor: Colors.orange));
       return;
     }
     if (bidAmount > _currentUserLamePoints) {
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Pas assez de Lame Points."),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('notEnoughLames'.tr),
             backgroundColor: Colors.orange));
       return;
     }
@@ -23967,8 +26269,8 @@ class _AuctionScreenState extends State<AuctionScreen> {
           _currentUserLamePoints =
               math.max(0.0, _currentUserLamePoints - bidAmount);
         });
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Enchère placée avec succès !"),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('bidPlacedSuccess'.tr),
             backgroundColor: Colors.green));
         _fetchContestDetails();
         _fetchUserLamePoints();
@@ -23980,7 +26282,7 @@ class _AuctionScreenState extends State<AuctionScreen> {
       print("Error placing bid via Cloud Function: $e");
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text("Erreur enchère: ${e.toString().split("\n").first}"),
+            content: Text(cleanErrorMessage(e, fallback: 'errorDuringBid'.tr)),
             backgroundColor: Colors.red));
         _fetchContestDetails();
         _fetchUserLamePoints();
@@ -24028,14 +26330,14 @@ class _AuctionScreenState extends State<AuctionScreen> {
           body: Center(
               child: Padding(
                   padding: const EdgeInsets.all(16.0),
-                  child: Text("Erreur: $_errorMessage",
+                  child: Text("${'error'.tr}: $_errorMessage",
                       style: const TextStyle(color: Colors.red)))));
     }
 
     return Scaffold(
       backgroundColor: Colors.green.shade700,
       appBar: AppBar(
-        title: Text("Enchérir: $_productName",
+        title: Text("${'bidOn'.tr}: $_productName",
             style: GoogleFonts.poppins(
                 color: Colors.white, fontWeight: FontWeight.bold)),
         backgroundColor: Colors.transparent,
@@ -24093,7 +26395,7 @@ class _AuctionScreenState extends State<AuctionScreen> {
                     borderRadius: BorderRadius.circular(15)),
                 child: Column(
                   children: [
-                    Text("Votre enchère (Lame Points)",
+                    Text('yourBidLames'.tr,
                         style: GoogleFonts.poppins(
                             color: Colors.white70, fontSize: 14)),
                     const SizedBox(height: 5),
@@ -24116,20 +26418,20 @@ class _AuctionScreenState extends State<AuctionScreen> {
                     ),
                     const SizedBox(height: 5),
                     Text(
-                        "Mise minimale: ${_minBid.toStringAsFixed(1)} Lame Points",
+                        "${'minimumBid'.tr} ${_minBid.toStringAsFixed(1)} Lame Points",
                         style: GoogleFonts.poppins(
                             color: Colors.white70, fontSize: 11)),
                     Text(
-                        "Enchère la plus élevée: ${displayHighestBid.toStringAsFixed(1)} Lame Points ${highestBidderUserId != null && highestBidderUserId != _firebaseAuth.currentUser?.uid ? '(par @$highestBidderUsername)' : '(Aucune enchère)'}",
+                        "${'highestBid'.tr} ${displayHighestBid.toStringAsFixed(1)} Lame Points ${highestBidderUserId != null && highestBidderUserId != _firebaseAuth.currentUser?.uid ? '(${'byUser'.tr} @$highestBidderUsername)' : '(${'noBidsYet'.tr})'}",
                         style: GoogleFonts.poppins(
                             color: Colors.yellowAccent, fontSize: 12)),
                     Text(
-                        "Vos Lame Points: ${userLamePoints.toStringAsFixed(1)}",
+                        "${'yourLamePointsCount'.tr} ${userLamePoints.toStringAsFixed(1)}",
                         style: GoogleFonts.poppins(
                             color: Colors.white70, fontSize: 12)),
                     if (endDate != null)
                       Text(
-                          "Termine le: ${DateFormat('dd/MM/yyyy HH:mm').format(endDate)}",
+                          "${'endsOn'.tr} ${DateFormat('dd/MM/yyyy HH:mm').format(endDate)}",
                           style: GoogleFonts.poppins(
                               color: Colors.white70, fontSize: 11)),
                     if (!isAuctionOpen)
@@ -24138,8 +26440,8 @@ class _AuctionScreenState extends State<AuctionScreen> {
                         child: Text(
                             contestStatus == 'closed_pending_draw' ||
                                     contestStatus == 'completed'
-                                ? "ENCHÈRE TERMINÉE"
-                                : "ENCHÈRE PAS ENCORE OUVERTE",
+                                ? 'auctionClosed'.tr
+                                : 'auctionNotYetOpen'.tr,
                             style: GoogleFonts.poppins(
                                 color: Colors.redAccent,
                                 fontSize: 14,
@@ -24194,7 +26496,7 @@ class _AuctionScreenState extends State<AuctionScreen> {
                           height: 24,
                           child: CircularProgressIndicator(color: Colors.green))
                       : Text(
-                          "Enchérir ${_currentBidInput.toStringAsFixed(1)} Lame Points",
+                          "${'placeBidAmount'.tr} ${_currentBidInput.toStringAsFixed(1)} Lame Points",
                           style: GoogleFonts.poppins(
                               fontSize: 18, fontWeight: FontWeight.bold)),
                 ),
@@ -24210,8 +26512,9 @@ class _AuctionScreenState extends State<AuctionScreen> {
                   border: Border.all(color: Colors.white24),
                 ),
                 child: Text(
-                  "Règlement & Mention légale : Cette enchère est organisée exclusivement par WalkMoney. Apple Inc. n'est ni sponsor, ni partenaire, et n'est aucunement associée ou impliquée dans ce concours ou dans la distribution des récompenses.",
-                  style: GoogleFonts.poppins(color: Colors.white70, fontSize: 10),
+                  'auctionLegalDisclaimer'.tr,
+                  style:
+                      GoogleFonts.poppins(color: Colors.white70, fontSize: 10),
                   textAlign: TextAlign.center,
                 ),
               ),
@@ -24247,7 +26550,7 @@ class _AuctionScreenState extends State<AuctionScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text("Historique des enchères (récentes):",
+          Text('recentBidsHistory'.tr,
               style: GoogleFonts.poppins(
                   color: Colors.white,
                   fontSize: 16,
@@ -24266,11 +26569,11 @@ class _AuctionScreenState extends State<AuctionScreen> {
                     child: CircularProgressIndicator(color: Colors.white));
               }
               if (snapshot.hasError) {
-                return Text("Erreur chargement historique: ${snapshot.error}",
+                return Text("${'errorLoadingHistory'.tr}: ${snapshot.error}",
                     style: const TextStyle(color: Colors.redAccent));
               }
               if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
-                return const Text("Aucune enchère placée.",
+                return Text('noBidsPlaced'.tr,
                     style: TextStyle(color: Colors.white70));
               }
               final bids = snapshot.data!.docs;
@@ -24315,7 +26618,7 @@ class _AuctionScreenState extends State<AuctionScreen> {
                         child: ListTile(
                           dense: true,
                           title: Text(
-                              "${bidAmount.toStringAsFixed(1)} Lame Points par @$bidderUsername",
+                              "${bidAmount.toStringAsFixed(1)} Lame Points ${'byUser'.tr} @$bidderUsername",
                               style: GoogleFonts.poppins(
                                   color: Colors.white,
                                   fontWeight: FontWeight.w500)),
@@ -24359,6 +26662,7 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
 
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final FirebaseAuth _firebaseAuth = FirebaseAuth.instance;
+
 
   @override
   void initState() {
@@ -24425,8 +26729,8 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
 
     if (currentUser == null) {
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Connectez-vous pour acheter des tickets."),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('loginToBuyTickets'.tr),
             backgroundColor: Colors.red));
       return;
     }
@@ -24439,8 +26743,8 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
 
     if (_ticketCount <= 0) {
       if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text("Veuillez entrer un nombre de tickets valide."),
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('enterValidTicketCount'.tr),
             backgroundColor: Colors.orange));
       return;
     }
@@ -24450,7 +26754,7 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
       if (mounted)
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text(
-                "Pas assez de Lame Points (vous avez $_currentUserLamePoints, coût : $totalCost)."),
+                "${'notEnoughLamesRaffle'.tr} (${'yourLamePointsCount'.tr} $_currentUserLamePoints, ${'totalCost'.tr} $totalCost)."),
             backgroundColor: Colors.orange));
       return;
     }
@@ -24485,7 +26789,7 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
         Navigator.pop(context); // Fermer la modale de chargement
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text(
-                "Achat de $_ticketCount ticket(s) réussi pour $actualTotalCost Lame Points!"),
+                "${'purchaseTicketsSuccess'.tr} $_ticketCount ticket(s) ($actualTotalCost Lame Points)!"),
             backgroundColor: Colors.blue));
         Navigator.pop(context); // Fermer la modale du concours
         if (widget.onProfileModified != null) {
@@ -24497,7 +26801,7 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
         Navigator.pop(context); // Fermer la modale de chargement
         print("Error buying tickets via Cloud Function: $e");
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text("Erreur d'achat: ${e.toString().split("\n").first}"),
+            content: Text(cleanErrorMessage(e, fallback: 'errorBuyingTickets'.tr)),
             backgroundColor: Colors.red));
       }
     }
@@ -24518,7 +26822,7 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
     return Scaffold(
       backgroundColor: Colors.green.shade700,
       appBar: AppBar(
-        title: Text("Acheter Tickets: $productName",
+        title: Text("${'buyTicketsFor'.tr} $productName",
             style: GoogleFonts.poppins(
                 color: Colors.white, fontWeight: FontWeight.bold)),
         backgroundColor: Colors.transparent,
@@ -24566,7 +26870,7 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
                     borderRadius: BorderRadius.circular(15)),
                 child: Column(
                   children: [
-                    Text("Nombre de participations",
+                    Text('participationCount'.tr,
                         style: GoogleFonts.poppins(
                             color: Colors.white70, fontSize: 14)),
                     const SizedBox(height: 5),
@@ -24577,11 +26881,11 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
                             fontWeight: FontWeight.bold)),
                     const SizedBox(height: 5),
                     Text(
-                        "Coût total: $totalCost Lame Points ($ticketCostLame Lame Points/ticket)",
+                        "${'totalCost'.tr} $totalCost Lame Points ($ticketCostLame Lame Points/ticket)",
                         style: GoogleFonts.poppins(
                             color: Colors.yellowAccent, fontSize: 12)),
                     Text(
-                        "Vos Lame Points: ${userLamePoints.toStringAsFixed(1)}",
+                        "${'yourLamePointsCount'.tr} ${userLamePoints.toStringAsFixed(1)}",
                         style: GoogleFonts.poppins(
                             color: Colors.white70, fontSize: 12)),
                   ],
@@ -24649,8 +26953,9 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
                   border: Border.all(color: Colors.white24),
                 ),
                 child: Text(
-                  "Règlement & Mention légale : Ce tirage au sort est organisé exclusivement par WalkMoney. Apple Inc. n'est ni sponsor, ni partenaire, et n'est aucunement associée ou impliquée dans ce tirage au sort ou l'attribution des récompenses.",
-                  style: GoogleFonts.poppins(color: Colors.white70, fontSize: 10),
+                  'raffleLegalDisclaimer'.tr,
+                  style:
+                      GoogleFonts.poppins(color: Colors.white70, fontSize: 10),
                   textAlign: TextAlign.center,
                 ),
               ),
@@ -24701,6 +27006,14 @@ class CampaignDetailPage extends StatefulWidget {
 }
 
 class _CampaignDetailPageState extends State<CampaignDetailPage> {
+  final TextEditingController donationController = TextEditingController();
+
+  @override
+  void dispose() {
+    donationController.dispose();
+    super.dispose();
+  }
+
   // CORRECTION : Initialisation immédiate pour éviter le LateInitializationError
   int currentAmount = 0;
   int targetAmount = 1;
@@ -24712,6 +27025,7 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
 
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final FirebaseAuth _firebaseAuth = FirebaseAuth.instance;
+
 
   @override
   void initState() {
@@ -24736,7 +27050,7 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
       print("Error fetching campaign details: $e");
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text("Erreur de chargement de la campagne: $e"),
+            content: Text("${'errorLoadingCampaign'.tr}: $e"),
             backgroundColor: Colors.red));
       }
     }
@@ -24752,8 +27066,6 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
 
   @override
   Widget build(BuildContext context) {
-    final TextEditingController donationController = TextEditingController();
-
     return Scaffold(
       appBar: AppBar(title: Text(widget.offer.title)),
       body: SingleChildScrollView(
@@ -24785,7 +27097,7 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
                 style:
                     GoogleFonts.poppins(fontSize: 16, color: Colors.grey[700])),
             const SizedBox(height: 24),
-            Text("Progrès: $currentAmount / $targetAmount Lame Points",
+            Text("${'progress'.tr}: $currentAmount / $targetAmount Lame Points",
                 style: GoogleFonts.poppins(fontWeight: FontWeight.w500)),
             const SizedBox(height: 8),
             LinearProgressIndicator(
@@ -24797,14 +27109,14 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
                   AlwaysStoppedAnimation<Color>(Theme.of(context).primaryColor),
             ),
             const SizedBox(height: 8),
-            Text("$donors donateurs ont déjà contribué!",
+            Text("$donors ${'donorsContributed'.tr}",
                 style: GoogleFonts.poppins(color: Colors.grey[600])),
             const SizedBox(height: 24),
             TextField(
               controller: donationController,
               keyboardType: TextInputType.number,
               decoration: InputDecoration(
-                labelText: "Montant de votre don (en Lame Points)",
+                labelText: 'donationAmountLabel'.tr,
                 border:
                     OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
                 prefixIcon:
@@ -24824,9 +27136,9 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
                   },
                   activeColor: Theme.of(context).primaryColor,
                 ),
-                const Expanded(
+                Expanded(
                   child: Text(
-                    "Faire un don anonyme (votre nom n'apparaîtra pas dans le classement)",
+                    'anonymousDonation'.tr,
                     style: TextStyle(fontSize: 14, color: Colors.grey),
                   ),
                 ),
@@ -24834,7 +27146,7 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
             ),
             const SizedBox(height: 24),
             // --- CLASSEMENT DES TOP DONATEURS ---
-            const Text("Top Donateurs",
+            Text('topDonors'.tr,
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
             SizedBox(
@@ -24851,9 +27163,9 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
                     return const Center(child: CircularProgressIndicator());
                   }
                   if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
-                    return const Center(
+                    return Center(
                       child: Text(
-                          "Aucun don pour le moment. Soyez le premier !",
+                          'noDonationsYetBeFirst'.tr,
                           style: TextStyle(color: Colors.grey)),
                     );
                   }
@@ -24907,8 +27219,8 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
 
                 if (currentUser == null) {
                   if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                      content: Text("Vous devez être connecté."),
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('mustBeConnected'.tr),
                       backgroundColor: Colors.red,
                     ));
                   }
@@ -24917,8 +27229,8 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
 
                 if (amount == null || amount <= 0) {
                   if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                      content: Text("Veuillez entrer un montant valide."),
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('enterValidAmount'.tr),
                       backgroundColor: Colors.orange,
                     ));
                   }
@@ -24950,7 +27262,7 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
                     Navigator.of(context).pop(); // Fermer le loader
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                       content: Text(
-                          "Merci pour votre don de $amount Lames à ${widget.offer.title} !"),
+                          "${'thankYouForDonation'.tr} $amount ${'lames'.tr} (${widget.offer.title}) !"),
                       backgroundColor: Colors.green,
                     ));
                     _fetchCampaignDetails(); // Rafraîchir l'UI avec les nouveaux montants
@@ -24960,12 +27272,8 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
                   if (mounted) {
                     Navigator.of(context).pop();
                     print("Erreur de don: $e");
-                    String errorMsg = "Erreur lors du don.";
-                    if (e is FirebaseFunctionsException) {
-                      errorMsg = e.details?.toString() ?? e.message ?? errorMsg;
-                    }
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                      content: Text(errorMsg),
+                      content: Text(cleanErrorMessage(e, fallback: 'errorDuringDonation'.tr)),
                       backgroundColor: Colors.red,
                     ));
                   }
@@ -24976,7 +27284,7 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
                 shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12)),
               ),
-              child: const Text("Faire un don", style: TextStyle(fontSize: 16)),
+              child: Text('makeDonation'.tr, style: const TextStyle(fontSize: 16)),
             ),
           ],
         ),
@@ -25081,7 +27389,7 @@ class CooldownTimerWidget extends StatelessWidget {
     );
 
     return Obx(() => Text(
-          "Revenez demain ! (${controller.timeString.value})",
+          "${'comeBackTomorrow'.tr} (${controller.timeString.value})",
           style: const TextStyle(
               fontWeight: FontWeight.bold, fontSize: 12, color: Colors.black54),
         ));
@@ -25119,8 +27427,7 @@ class SecurityBlockedScreen extends StatelessWidget {
                 style: const TextStyle(color: Colors.white70, fontSize: 16),
               ),
               const SizedBox(height: 30),
-              const Text(
-                "Pour des raisons de sécurité et d'équité, l'application ne peut pas fonctionner sur cet appareil.",
+              Text('securityAppCannotRun'.tr,
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.white, fontSize: 14),
               ),
@@ -25160,7 +27467,7 @@ class _NotificationHistorySheetState extends State<NotificationHistorySheet> {
               const Icon(Icons.notifications_active_rounded,
                   color: Color(0xFF388E3C)),
               const SizedBox(width: 10),
-              Text("Suivi des demandes",
+              Text('claimedOffersHistory'.tr,
                   style: GoogleFonts.poppins(
                       fontSize: 20, fontWeight: FontWeight.bold)),
               const Spacer(),
@@ -25175,113 +27482,17 @@ class _NotificationHistorySheetState extends State<NotificationHistorySheet> {
               stream: FirebaseFirestore.instance
                   .collection('user_claimed_offers')
                   .where('user_id', isEqualTo: widget.userId)
-                  .orderBy('claimed_at', descending: true)
                   .snapshots(),
               builder: (context, snapshot) {
-                // 1. Gestion des erreurs (IMPORTANT POUR L'INDEX)
                 if (snapshot.hasError) {
-                  final String errorString = snapshot.error.toString();
-                  final bool requiresIndex =
-                      errorString.contains('requires an index') ||
-                          errorString.contains('PERMISSION_DENIED');
-
-                  print("Erreur Firestore: $errorString");
-
+                  print("Erreur Firestore suivi demandes: ${snapshot.error}");
                   return Center(
                     child: Padding(
                       padding: const EdgeInsets.all(16.0),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            requiresIndex
-                                ? "Requête nécessite un index composite Firestore (user_id + claimed_at)."
-                                : "Erreur de chargement des offres réclamées.",
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(color: Colors.red),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            "Détails techniques : $errorString",
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                                color: Colors.grey, fontSize: 12),
-                          ),
-                          const SizedBox(height: 12),
-                          ElevatedButton(
-                            onPressed: () async {
-                              // Permettre une tentative de récupération sans index composite.
-                              await Future.delayed(
-                                  const Duration(milliseconds: 100));
-                              if (mounted) setState(() {});
-                            },
-                            child: const Text('Recharger / evidement fallback'),
-                          ),
-                          const SizedBox(height: 20),
-                          FutureBuilder<QuerySnapshot>(
-                            future: FirebaseFirestore.instance
-                                .collection('user_claimed_offers')
-                                .where('user_id', isEqualTo: widget.userId)
-                                .limit(50)
-                                .get(),
-                            builder: (context, fallbackSnapshot) {
-                              if (fallbackSnapshot.connectionState ==
-                                  ConnectionState.waiting) {
-                                return const Padding(
-                                  padding: EdgeInsets.only(top: 16),
-                                  child: CircularProgressIndicator(),
-                                );
-                              }
-                              if (fallbackSnapshot.hasError) {
-                                return Padding(
-                                  padding: const EdgeInsets.only(top: 16),
-                                  child: Text(
-                                    'Fallback aussi échoué : ${fallbackSnapshot.error}',
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                        color: Colors.red, fontSize: 12),
-                                  ),
-                                );
-                              }
-                              final docs = fallbackSnapshot.data?.docs ?? [];
-                              if (docs.isEmpty) {
-                                return const Padding(
-                                  padding: EdgeInsets.only(top: 16),
-                                  child: Text(
-                                    'Aucune entrée disponible en fallback.',
-                                    style: TextStyle(color: Colors.grey),
-                                  ),
-                                );
-                              }
-
-                              return Container(
-                                height: 240,
-                                padding: const EdgeInsets.only(top: 16),
-                                child: ListView.separated(
-                                  itemCount: docs.length,
-                                  separatorBuilder: (ctx, i) => const Divider(),
-                                  itemBuilder: (context, i) {
-                                    final data =
-                                        docs[i].data() as Map<String, dynamic>;
-                                    final String title = data['details']
-                                            ?['offer_title'] ??
-                                        'Action';
-                                    final Timestamp? dateTs =
-                                        data['claimed_at'] as Timestamp?;
-                                    final String dateStr = dateTs != null
-                                        ? DateFormat('dd/MM à HH:mm')
-                                            .format(dateTs.toDate())
-                                        : '--/--';
-                                    return ListTile(
-                                      title: Text(title),
-                                      subtitle: Text(dateStr),
-                                    );
-                                  },
-                                ),
-                              );
-                            },
-                          ),
-                        ],
+                      child: Text(
+                        "Erreur de chargement des demandes : ${snapshot.error}",
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.red),
                       ),
                     ),
                   );
@@ -25298,18 +27509,31 @@ class _NotificationHistorySheetState extends State<NotificationHistorySheet> {
                       children: [
                         Icon(Icons.history, size: 60, color: Colors.grey[300]),
                         const SizedBox(height: 10),
-                        Text("Aucune activité récente.",
+                        Text('noRecentActivity'.tr,
                             style: GoogleFonts.poppins(color: Colors.grey)),
                       ],
                     ),
                   );
                 }
 
+                // Tri en mémoire par date décroissante (évite le besoin d'un index composite)
+                final docs = List<QueryDocumentSnapshot>.from(snapshot.data!.docs);
+                docs.sort((a, b) {
+                  final aMap = a.data() as Map<String, dynamic>;
+                  final bMap = b.data() as Map<String, dynamic>;
+                  final aTs = aMap['claimed_at'] as Timestamp?;
+                  final bTs = bMap['claimed_at'] as Timestamp?;
+                  if (aTs == null && bTs == null) return 0;
+                  if (aTs == null) return 1;
+                  if (bTs == null) return -1;
+                  return bTs.compareTo(aTs);
+                });
+
                 return ListView.separated(
-                  itemCount: snapshot.data!.docs.length,
+                  itemCount: docs.length,
                   separatorBuilder: (ctx, i) => const Divider(height: 1),
                   itemBuilder: (context, index) {
-                    final doc = snapshot.data!.docs[index];
+                    final doc = docs[index];
                     final data = doc.data() as Map<String, dynamic>;
 
                     final String title =
@@ -25411,6 +27635,12 @@ class AccelerometerBrakeDetector {
 
   bool _listening = false;
   bool _isWalking = false;
+  bool _isCycling = false;
+  bool _isTransit = false;
+
+  bool get isWalking => _isWalking;
+  bool get isCycling => _isCycling;
+  bool get isTransit => _isTransit;
 
   // 1. Vecteur gravité terrestre filtré (Passe-bas)
   double _gx = 0, _gy = 9.81, _gz = 0;
@@ -25424,33 +27654,57 @@ class AccelerometerBrakeDetector {
   double _yawRateDegPerSec = 0.0;
   double get yawRateDegPerSec => _yawRateDegPerSec;
 
-  // 4. Axe avant/arrière adaptatif (pour fallback si pas de cap compas)
-  double _axX = 0, _axY = 1, _axZ = 0;
+  // 4. Axe avant/arrière longitudinal du véhicule dans le plan horizontal
+  double _axX = 0, _axY = 0, _axZ = -1; // Par défaut support vertical voiture (-Z vers pare-brise)
   double _axisQuality = 0.0;
 
   DateTime? _lastLinTime;
   double _aLong = 0.0;
   double _energy2 = 0.0;
 
+  double _lastHx = 0.0;
+  double _lastHy = 0.0;
+  double _lastHz = 0.0;
+  double _lastHorizontalAccelNorm = 0.0;
+
   double _lastPeakAccel = 0.0;
   String _lastTriggerType = 'Aucun';
   DateTime? _lastTriggerTime;
 
-  double?
-      _calibratedCompassOffset; // Décalage entre compas téléphone et cap GPS
+  double? _calibratedCompassOffset; // Décalage entre compas téléphone et cap GPS
   double? _lastKnownTravelHeadingDeg; // Dernier cap de déplacement GPS
+  bool _isGpsStopped = true;
+  double? _lastGpsSpeedMps;
 
-  double get longitudinalAccel => _aLong;
+  double get longitudinalAccel => (_isGpsStopped || _isWalking) ? 0.0 : _aLong;
   double get axisQuality => _axisQuality;
-  bool get hasAxis => _hasGravity;
-  bool get isBraking => hasAxis && _aLong < (_isWalking ? -0.4 : -1.0);
-  bool get isAccelerating => hasAxis && _aLong > (_isWalking ? 0.4 : 1.0);
+  bool get hasAxis => _hasGravity && _axisQuality > 0.1;
+
+  bool get isBraking =>
+      !_isWalking &&
+      !_isGpsStopped &&
+      hasAxis &&
+      _aLong < (_isCycling ? -1.2 : (_isTransit ? -0.8 : -0.6));
+
+  bool get isAccelerating =>
+      !_isWalking &&
+      !_isGpsStopped &&
+      hasAxis &&
+      _aLong > (_isCycling ? 1.2 : (_isTransit ? 0.8 : 0.6));
+
   double get deceleration => isBraking ? _aLong.abs() : 0.0;
   double get acceleration => isAccelerating ? _aLong : 0.0;
 
-  // Immobilité physique réelle : énergie des vibrations basse
+  // Immobilité physique réelle : à l'arrêt GPS ou énergie vibratoire basse
   bool get isStill =>
-      _hasGravity && math.sqrt(_energy2) < (_isWalking ? 0.08 : 0.05);
+      _hasGravity &&
+      (_isGpsStopped ||
+          math.sqrt(_energy2) <
+              (_isWalking
+                  ? 0.12
+                  : (_isCycling
+                      ? 0.10
+                      : (_isTransit ? 0.20 : 0.15))));
 
   String get lastTriggerText {
     if (_lastTriggerTime == null) return "Aucun";
@@ -25460,10 +27714,29 @@ class AccelerometerBrakeDetector {
     return "$_lastTriggerType $prefix${_lastPeakAccel.toStringAsFixed(1)}m/s² (-$timeStr)";
   }
 
-  void setWalkingMode(bool w) => _isWalking = w;
-
-  void start({bool isWalking = false}) {
+  void setMode({
+    bool isWalking = false,
+    bool isCycling = false,
+    bool isTransit = false,
+  }) {
     _isWalking = isWalking;
+    _isCycling = isCycling;
+    _isTransit = isTransit;
+    if (isWalking) {
+      _aLong = 0.0;
+    }
+  }
+
+  void setWalkingMode(bool w) => setMode(isWalking: w);
+
+  void start({
+    bool isWalking = false,
+    bool isCycling = false,
+    bool isTransit = false,
+  }) {
+    _isWalking = isWalking;
+    _isCycling = isCycling;
+    _isTransit = isTransit;
     if (_listening) return;
     _listening = true;
 
@@ -25480,6 +27753,11 @@ class AccelerometerBrakeDetector {
     // 3. Gyroscope (vitesse de rotation en virage)
     _gyroSub = gyroscopeEventStream(samplingPeriod: SensorInterval.gameInterval)
         .listen(_onGyro, onError: (e) => debugPrint("Gyro err: $e"));
+
+    // 4. Magnétomètre (boussole pour cap terrestre absolu 3D)
+    _magSub =
+        magnetometerEventStream(samplingPeriod: SensorInterval.gameInterval)
+            .listen(_onMagnetometer, onError: (e) => debugPrint("Mag err: $e"));
   }
 
   void stop() {
@@ -25491,12 +27769,27 @@ class AccelerometerBrakeDetector {
     _listening = false;
     _hasGravity = false;
     _hasMag = false;
+    _isGpsStopped = true;
+    _lastGpsSpeedMps = null;
     _axisQuality = 0.0;
     _aLong = 0.0;
     _energy2 = 0.0;
     _yawRateDegPerSec = 0.0;
     _calibratedCompassOffset = null;
     _lastKnownTravelHeadingDeg = null;
+    _lastHx = _lastHy = _lastHz = 0.0;
+    _lastHorizontalAccelNorm = 0.0;
+  }
+
+  void resetState() {
+    _aLong = 0.0;
+    _energy2 = 0.0;
+    _yawRateDegPerSec = 0.0;
+    _lastPeakAccel = 0.0;
+    _lastTriggerType = 'Aucun';
+    _lastTriggerTime = null;
+    _isGpsStopped = true;
+    _lastGpsSpeedMps = 0.0;
   }
 
   void dispose() => stop();
@@ -25526,6 +27819,20 @@ class AccelerometerBrakeDetector {
     _yawRateDegPerSec = _yawRateDegPerSec * 0.7 + yawDegS * 0.3;
   }
 
+  void _onMagnetometer(MagnetometerEvent e) {
+    if (!_hasMag) {
+      _mx = e.x;
+      _my = e.y;
+      _mz = e.z;
+      _hasMag = true;
+      return;
+    }
+    const double alpha = 0.05;
+    _mx = _mx * (1 - alpha) + e.x * alpha;
+    _my = _my * (1 - alpha) + e.y * alpha;
+    _mz = _mz * (1 - alpha) + e.z * alpha;
+  }
+
   void _onLinear(UserAccelerometerEvent e) {
     final now = DateTime.now();
     _lastLinTime ??= now;
@@ -25534,98 +27841,85 @@ class AccelerometerBrakeDetector {
     final double instEnergy = e.x * e.x + e.y * e.y + e.z * e.z;
     _energy2 = _energy2 * 0.9 + instEnergy * 0.1;
 
+    // En marche à pied, le téléphone oscille avec chaque foulée : ne pas perturber la navigation
+    if (_isWalking) {
+      _aLong = 0.0;
+      return;
+    }
+
     if (_hasGravity) {
       final gn = math.sqrt(_gx * _gx + _gy * _gy + _gz * _gz);
       if (gn >= 1.0) {
         final ux = _gx / gn, uy = _gy / gn, uz = _gz / gn;
 
-        // 1. Projection pour retirer complètement la composante verticale (secousses/pas)
+        // 1. Projection pour retirer complètement la composante verticale (secousses/gravité résiduelle)
         final double aVert = e.x * ux + e.y * uy + e.z * uz;
         final double hx = e.x - aVert * ux;
         final double hy = e.y - aVert * uy;
         final double hz = e.z - aVert * uz;
 
-        double measuredLong = 0.0;
-        bool hasValidProjection = false;
+        _lastHx = hx;
+        _lastHy = hy;
+        _lastHz = hz;
+        _lastHorizontalAccelNorm = math.sqrt(hx * hx + hy * hy + hz * hz);
 
-        // 2. Si le compas et la gravité sont disponibles : projection universelle dans le repère terrestre
-        if (_hasMag) {
-          final bDotU = _mx * ux + _my * uy + _mz * uz;
-          final mxH = _mx - bDotU * ux;
-          final myH = _my - bDotU * uy;
-          final mzH = _mz - bDotU * uz;
-
-          final ex = uy * mzH - uz * myH;
-          final ey = uz * mxH - ux * mzH;
-          final ez = ux * myH - uy * mxH;
-          final eNorm = math.sqrt(ex * ex + ey * ey + ez * ez);
-
-          if (eNorm > 0.001) {
-            final eEastX = ex / eNorm, eEastY = ey / eNorm, eEastZ = ez / eNorm;
-            final eNorthX = eEastY * uz - eEastZ * uy;
-            final eNorthY = eEastZ * ux - eEastX * uz;
-            final eNorthZ = eEastX * uy - eEastY * ux;
-
-            // Accélérations horizontales dans le repère terrestre (Est, Nord)
-            final double aEast = hx * eEastX + hy * eEastY + hz * eEastZ;
-            final double aNorth = hx * eNorthX + hy * eNorthY + hz * eNorthZ;
-
-            // Cap réel de déplacement
-            final double? travelHeading =
-                travelHeadingDeg ?? _lastKnownTravelHeadingDeg;
-            if (travelHeading != null) {
-              final double rad = travelHeading * math.pi / 180.0;
-              final double sinHead = math.sin(rad);
-              final double cosHead = math.cos(rad);
-
-              // Projection le long du vecteur de déplacement
-              measuredLong = aEast * sinHead + aNorth * cosHead;
-              hasValidProjection = true;
-            }
-          }
-        }
-
-        // 3. Fallback géométrique si le cap terrestre n'est pas encore calibré
-        if (!hasValidProjection) {
-          measuredLong = hx * _axX + hy * _axY + hz * _axZ;
-          hasValidProjection = true;
-        }
-
-        if (hasValidProjection) {
-          _aLong = _aLong * 0.75 + measuredLong * 0.25;
-
-          // Compensation de la pente à l'arrêt :
-          // Si le véhicule est immobile physiquement (basses vibrations),
-          // on annule toute projection parasite due à l'inclinaison d'une côte ou descente
-          if (isStill) {
-            _aLong = 0.0;
-          }
-
-          if (isBraking || isAccelerating) {
-            _lastTriggerType = isBraking ? 'FREIN' : 'ACCÉL';
-            _lastPeakAccel = _aLong;
-            _lastTriggerTime = now;
-          }
+        // 2. Si le véhicule est à l'arrêt GPS (feu rouge, stop) :
+        // L'accélération physique est strictement nulle, on ignore l'inclinaison de pente et vibrations moteur
+        if (_isGpsStopped || isStill) {
+          _aLong = 0.0;
           return;
         }
+
+        // 3. Projection sur l'axe longitudinal du véhicule
+        final double measuredLong = hx * _axX + hy * _axY + hz * _axZ;
+
+        // 4. Filtrage passe-bas (lisse les vibrations de la route et du moteur)
+        _aLong = _aLong * 0.82 + measuredLong * 0.18;
+
+        // 5. Zone morte de 0.2 m/s² pour éviter tout tremblement à vitesse constante
+        if (_aLong.abs() < 0.20) {
+          _aLong = 0.0;
+        }
+
+        if (isBraking || isAccelerating) {
+          final type = isBraking ? 'FREIN' : 'ACCÉL';
+          if (_lastTriggerType != type ||
+              now.difference(_lastTriggerTime ?? now).inMilliseconds > 600) {
+            debugPrint(
+                '🏎️ [ACCEL] $type: ${_aLong >= 0 ? "+" : ""}${_aLong.toStringAsFixed(2)} m/s²');
+          }
+          _lastTriggerType = type;
+          _lastPeakAccel = _aLong;
+          _lastTriggerTime = now;
+        }
+        return;
       }
     }
 
     _aLong = 0.0;
   }
 
-  /// Appelé à chaque fix GPS pour auto-adapter l'axe et le compas
+  /// Appelé à chaque fix GPS pour auto-adapter l'axe longitudinal
   void onGpsFix({
     required double speedMps,
     double? headingDeg,
     required DateTime time,
   }) {
+    _isGpsStopped = speedMps < 0.35;
+    if (_isGpsStopped) {
+      _aLong = 0.0;
+    }
+
     if (headingDeg != null && !headingDeg.isNaN && headingDeg >= 0) {
       _lastKnownTravelHeadingDeg = headingDeg;
     }
 
-    if (speedMps > 1.2 && headingDeg != null && !headingDeg.isNaN) {
-      // 1. Calibrage angulaire du compas magnétique
+    final double lastSpeed = _lastGpsSpeedMps ?? speedMps;
+    final double dv = speedMps - lastSpeed;
+    _lastGpsSpeedMps = speedMps;
+
+    // Calibrage angulaire du compas magnétique si cap GPS fiable
+    if (speedMps > 1.5 && headingDeg != null && !headingDeg.isNaN) {
       final double? phoneHeading = rawPhoneCompassHeading;
       if (phoneHeading != null) {
         final double diff = (headingDeg - phoneHeading + 540) % 360 - 180;
@@ -25634,50 +27928,92 @@ class AccelerometerBrakeDetector {
         } else {
           double delta = (diff - _calibratedCompassOffset! + 540) % 360 - 180;
           _calibratedCompassOffset =
-              (_calibratedCompassOffset! + delta * 0.2 + 360) % 360;
+              (_calibratedCompassOffset! + delta * 0.15 + 360) % 360;
         }
       }
+    }
 
-      // 2. Auto-détection de l'orientation du smartphone (Portrait / Paysage / Inversé)
-      if (_hasGravity) {
-        final gn = math.sqrt(_gx * _gx + _gy * _gy + _gz * _gz);
-        if (gn >= 1.0) {
-          final ux = _gx / gn, uy = _gy / gn, uz = _gz / gn;
+    // Initialisation et auto-orientation de l'axe longitudinal du smartphone
+    if (_hasGravity) {
+      final gn = math.sqrt(_gx * _gx + _gy * _gy + _gz * _gz);
+      if (gn >= 1.0) {
+        final ux = _gx / gn, uy = _gy / gn, uz = _gz / gn;
 
-          double candX = 0, candY = 1, candZ = 0;
-          if (uy.abs() > 0.6) {
-            // Mode Portrait (ou tête en bas dans la poche)
-            candY = uy > 0 ? 1 : -1;
-            candX = 0;
-          } else if (ux.abs() > 0.6) {
-            // Mode Paysage (horizontal sur support vélo/voiture)
-            candX = ux > 0 ? 1 : -1;
-            candY = 0;
+        // Détection de l'orientation du support :
+        // - En voiture / moto : support portrait ou paysage sur le pare-brise/grille (vers l'avant = -Z)
+        // - À plat sur la console / siège : haut du téléphone vers l'avant (+Y)
+        double candX = 0, candY = 0, candZ = 0;
+        if (_isWalking || _isTransit) {
+          candY = 1.0;
+        } else if (_isCycling) {
+          if (uy.abs() > 0.45) {
+            candZ = -1.0;
           } else {
-            // À plat
-            candY = 1;
-            candX = 0;
+            candY = 1.0;
           }
-
-          // Projection dans le plan horizontal orthogonal à la gravité
-          final double dot = candX * ux + candY * uy + candZ * uz;
-          final double fx = candX - dot * ux;
-          final double fy = candY - dot * uy;
-          final double fz = candZ - dot * uz;
-          final double fn = math.sqrt(fx * fx + fy * fy + fz * fz);
-
-          if (fn > 0.1) {
-            _axX = fx / fn;
-            _axY = fy / fn;
-            _axZ = fz / fn;
-            _axisQuality = (_axisQuality + 0.25).clamp(0.0, 1.0);
+        } else {
+          if (uy.abs() > 0.45 || ux.abs() > 0.45) {
+            candZ = -1.0; // Écran face au conducteur, dos vers la route (-Z)
+          } else {
+            candY = 1.0; // À plat sur la console (+Y)
           }
+        }
+
+        // Projection dans le plan horizontal orthogonal à la gravité
+        final double dot = candX * ux + candY * uy + candZ * uz;
+        final double fx = candX - dot * ux;
+        final double fy = candY - dot * uy;
+        final double fz = candZ - dot * uz;
+        final double fn = math.sqrt(fx * fx + fy * fy + fz * fz);
+
+        if (fn > 0.1) {
+          final double targetX = fx / fn;
+          final double targetY = fy / fn;
+          final double targetZ = fz / fn;
+
+          if (_axisQuality < 0.1) {
+            _axX = targetX;
+            _axY = targetY;
+            _axZ = targetZ;
+            _axisQuality = 0.5;
+          } else {
+            // Lissage très progressif de l'orientation de base
+            _axX = _axX * 0.92 + targetX * 0.08;
+            _axY = _axY * 0.92 + targetY * 0.08;
+            _axZ = _axZ * 0.92 + targetZ * 0.08;
+            final double renorm = math.sqrt(_axX * _axX + _axY * _axY + _axZ * _axZ);
+            if (renorm > 0.01) {
+              _axX /= renorm;
+              _axY /= renorm;
+              _axZ /= renorm;
+            }
+          }
+        }
+
+        // Calibrage fin par accélération GPS avérée :
+        // Si le véhicule accélère franchement en ligne droite (dv > 0.5 m/s et vitesse > 3 m/s)
+        if (speedMps > 3.0 && dv > 0.5 && _lastHorizontalAccelNorm > 0.4) {
+          final double hx = _lastHx / _lastHorizontalAccelNorm;
+          final double hy = _lastHy / _lastHorizontalAccelNorm;
+          final double hz = _lastHz / _lastHorizontalAccelNorm;
+
+          // Ajuster l'axe avant dans la direction de l'accélération mesurée
+          _axX = _axX * 0.85 + hx * 0.15;
+          _axY = _axY * 0.85 + hy * 0.15;
+          _axZ = _axZ * 0.85 + hz * 0.15;
+          final double renorm = math.sqrt(_axX * _axX + _axY * _axY + _axZ * _axZ);
+          if (renorm > 0.01) {
+            _axX /= renorm;
+            _axY /= renorm;
+            _axZ /= renorm;
+          }
+          _axisQuality = 1.0;
         }
       }
     }
   }
 
-  /// Cap compas brut du téléphone compensé en inclinaison (0° à 360°)
+  /// Cap compas brut du téléphone compensé en inclinaison 3D (0° à 360°)
   double? get rawPhoneCompassHeading {
     if (!_hasMag || !_hasGravity) return null;
     final gn = math.sqrt(_gx * _gx + _gy * _gy + _gz * _gz);
@@ -25685,27 +28021,50 @@ class AccelerometerBrakeDetector {
 
     final ux = _gx / gn, uy = _gy / gn, uz = _gz / gn;
 
+    // Vecteur magnétique projeté dans le plan horizontal
     final bDotU = _mx * ux + _my * uy + _mz * uz;
-    final hx = _mx - bDotU * ux;
-    final hy = _my - bDotU * uy;
-    final hz = _mz - bDotU * uz;
+    final mxH = _mx - bDotU * ux;
+    final myH = _my - bDotU * uy;
+    final mzH = _mz - bDotU * uz;
+    final mNorm = math.sqrt(mxH * mxH + myH * myH + mzH * mzH);
+    if (mNorm < 0.001) return null;
 
-    final ex = uy * hz - uz * hy;
-    final ey = uz * hx - ux * hz;
-    final ez = ux * hy - uy * hx;
+    // Nord horizontal unitaire dans le repère appareil
+    final nx = mxH / mNorm, ny = myH / mNorm, nz = mzH / mNorm;
 
-    final ny = ez * ux - ex * uz;
+    // Est horizontal unitaire : E = N x U
+    final ex = ny * uz - nz * uy;
+    final ey = nz * ux - nx * uz;
+    final ez = nx * uy - ny * ux;
 
-    // Sécurité anti-bruit : si le vecteur horizontal est quasi nul
-    if (ey.abs() < 0.001 && ny.abs() < 0.001) return null;
+    // Vecteur de visée de l'appareil projeté horizontalement
+    // Si portrait debout (uy > 0.45) : visée vers l'avant = -Z
+    // Si à plat (uz > 0.45) : visée vers l'avant = +Y
+    double targetDeviceX = 0, targetDeviceY = 1, targetDeviceZ = 0;
+    if (uy.abs() > 0.45 || ux.abs() > 0.45) {
+      targetDeviceX = 0;
+      targetDeviceY = 0;
+      targetDeviceZ = -1;
+    }
 
-    return (math.atan2(ey, ny) * 180 / math.pi + 360) % 360;
+    final double dotT = targetDeviceX * ux + targetDeviceY * uy + targetDeviceZ * uz;
+    final double tx = targetDeviceX - dotT * ux;
+    final double ty = targetDeviceY - dotT * uy;
+    final double tz = targetDeviceZ - dotT * uz;
+
+    // Projection de la visée sur Est et Nord
+    final double headingEast = tx * ex + ty * ey + tz * ez;
+    final double headingNorth = tx * nx + ty * ny + tz * nz;
+
+    if (headingEast.abs() < 0.0001 && headingNorth.abs() < 0.0001) return null;
+    return (math.atan2(headingEast, headingNorth) * 180 / math.pi + 360) % 360;
   }
 
   /// Cap voyage magnétique absolu calibré
   double? get travelHeadingDeg {
     final double? rawHeading = rawPhoneCompassHeading;
-    if (rawHeading == null || _calibratedCompassOffset == null) return null;
+    if (rawHeading == null) return _lastKnownTravelHeadingDeg;
+    if (_calibratedCompassOffset == null) return rawHeading;
     return (rawHeading + _calibratedCompassOffset! + 360) % 360;
   }
 }
@@ -25741,6 +28100,8 @@ class KinematicFilter {
   int get lastSimRouteIndex => _lastSimRouteIndex;
 
   bool _isWalking = false;
+  bool _isCycling = false;
+  bool _isTransit = false;
   bool isBackwardRecovery = false;
 
   double _lastRawAccuracy = 20.0;
@@ -25748,6 +28109,8 @@ class KinematicFilter {
   double get maxAccuracyWalking => 35.0;
   double get maxAccuracyVehicle => 50.0;
   bool get isWalking => _isWalking;
+  bool get isCycling => _isCycling;
+  bool get isTransit => _isTransit;
   double get speedMps => _vehicleSpeedMps;
   double get arrowSpeedKmh => _arrowSpeedMps * 3.6;
   double get lastGpsIntervalSeconds => _lastGpsIntervalSeconds;
@@ -25775,9 +28138,8 @@ class KinematicFilter {
       _renderS = _renderS * 0.8 + ((ms.clamp(0, 300) + 16) / 1000.0) * 0.2;
 
   bool get isStationary =>
-      !accelDetector.isAccelerating &&
-      (_stoppedForSeconds >= 1.0 ||
-          (_vehicleSpeedMps < 0.2 && _lastRawSpeedMps < 0.2));
+      (_lastRawSpeedMps < 0.35 && _vehicleSpeedMps < 0.35) ||
+      _stoppedForSeconds >= 0.8;
 
   /// Détecte si le signal GPS a du retard (Tunnel, sous un pont, grand échangeur)
   bool get isDeadReckoning {
@@ -25831,8 +28193,10 @@ class KinematicFilter {
         _fixAgeS + _procS + _renderS + _lastGpsIntervalSeconds;
 
     // Prise en compte de l'accélération mesurée (accéléromètre)
-    // UNIQUEMENT en cas de vrai freinage ou accélération franche confirmée
-    final double aLong = (accelDetector.hasAxis &&
+    // UNIQUEMENT en cas de vrai freinage ou accélération franche confirmée en véhicule
+    final bool isCar = !_isWalking && !_isCycling && !_isTransit;
+    final double aLong = (isCar &&
+            accelDetector.hasAxis &&
             (accelDetector.isBraking || accelDetector.isAccelerating))
         ? accelDetector.longitudinalAccel.clamp(-4.0, 4.0)
         : 0.0;
@@ -25864,7 +28228,10 @@ class KinematicFilter {
   void updateRealPosition(
     Position rawPos, {
     bool isWalkingMode = false,
+    bool isCyclingMode = false,
+    bool isTransitMode = false,
     List<LatLng>? routePolyline,
+    double? currentSpeedKmh,
   }) {
     final Position? oldPos = lastRealPos;
     _previousPreviousRawGps = _previousRawGps;
@@ -25872,6 +28239,8 @@ class KinematicFilter {
     _currentRawGps = rawPos;
     lastRealPos = rawPos;
     _isWalking = isWalkingMode;
+    _isCycling = isCyclingMode;
+    _isTransit = isTransitMode;
 
     _lastRawAccuracy = (rawPos.accuracy.isNaN || rawPos.accuracy.isInfinite)
         ? 20.0
@@ -25897,34 +28266,61 @@ class KinematicFilter {
       );
 
       // ─── FILTRE ANTI-SAUT ABERRANT (Glitch GPS en ville / Réflexion satellite) ───
-      // Si le saut de distance implique une vitesse démesurée et que la précision est dégradée (> 25m)
-      final double maxPhysicalDistance =
-          (_vehicleSpeedMps * dt) + (isWalkingMode ? 5.0 : 18.0) * dt;
+      final double maxPhysicalDistance = (_vehicleSpeedMps * dt) +
+          (isWalkingMode
+              ? 5.0
+              : (isCyclingMode
+                  ? 10.0
+                  : (isTransitMode ? 25.0 : 18.0))) *
+              dt;
       if (dist > maxPhysicalDistance && _lastRawAccuracy > 25.0) {
-        speedFromDist = _vehicleSpeedMps; // Ignore le pic erratique et garde la vitesse fluide
+        speedFromDist = _vehicleSpeedMps;
       } else {
         speedFromDist = dist / dt;
       }
     }
 
-    // Si la distance réelle entre les points GPS consécutifs indique une vitesse supérieure
-    // (ex: vitesse Doppler sous-estimée par le chipset GPS), on s'aligne sur la réalité de la carte
+    // ─── GESTION PRÉCISE DE LA VITESSE ET DE L'ARRÊT (Anti-avance fantôme à 0 km/h) ───
     double vInst = rawPos.speed;
-    if (vInst <= 0.0 || (speedFromDist > 1.0 && speedFromDist > vInst)) {
-      vInst = speedFromDist > 0 ? speedFromDist : vInst;
-    }
-
     if (vInst.isNaN || vInst.isInfinite || vInst < 0) vInst = 0.0;
+
+    // Si SpeedController indique explicitement 0 km/h (à l'arrêt ou sous seuil de bruit)
+    if (currentSpeedKmh != null && currentSpeedKmh <= 0.0) {
+      vInst = 0.0;
+    } else if (vInst <= 0.15) {
+      // Vitesse Doppler quasi nulle : on ignore les micromouvements de jitter GPS (1-2m)
+      if (speedFromDist > 1.2 && oldPos != null) {
+        final double realDist = Geolocator.distanceBetween(
+          oldPos.latitude,
+          oldPos.longitude,
+          rawPos.latitude,
+          rawPos.longitude,
+        );
+        if (realDist > 3.5 && _lastRawAccuracy < 15.0) {
+          vInst = speedFromDist;
+        } else {
+          vInst = 0.0;
+        }
+      } else {
+        vInst = 0.0;
+      }
+    } else if (speedFromDist > 1.5 && speedFromDist > vInst * 1.3 && _lastRawAccuracy < 20.0) {
+      vInst = speedFromDist;
+    }
 
     // Garde-fou d'accélération maximale réaliste par fix GPS (évite les téléportations)
     if (_vehicleSpeedMps > 0.5 &&
         (vInst - _vehicleSpeedMps) > 15.0 &&
         _lastRawAccuracy > 20.0) {
-      vInst = _vehicleSpeedMps + 5.0; // Augmentation progressive au lieu d'un bond instantané
+      vInst = _vehicleSpeedMps + 5.0;
     }
     vInst = vInst.clamp(0.0, 70.0);
 
-    accelDetector.setWalkingMode(isWalkingMode);
+    accelDetector.setMode(
+      isWalking: isWalkingMode,
+      isCycling: isCyclingMode,
+      isTransit: isTransitMode,
+    );
     accelDetector.onGpsFix(
       speedMps: vInst,
       headingDeg: (!rawPos.heading.isNaN && rawPos.heading >= 0)
@@ -25935,31 +28331,36 @@ class KinematicFilter {
 
     _lastRawSpeedMps = vInst;
 
-    // Pas de retard d'amortissement : mise à jour réactive
-    if (_vehicleSpeedMps <= 0.2 || (vInst - _vehicleSpeedMps).abs() > 2.5) {
-      _vehicleSpeedMps = vInst;
-      _arrowSpeedMps = vInst;
-    } else {
-      _vehicleSpeedMps = (_vehicleSpeedMps * 0.15) + (vInst * 0.85);
-    }
+    final double stopThresh = isWalkingMode
+        ? 0.2
+        : (isCyclingMode
+            ? 0.25
+            : (isTransitMode ? 0.4 : 0.35));
 
-    final double stopThresh = isWalkingMode ? 0.2 : 0.35;
-    if (vInst < stopThresh && _vehicleSpeedMps < stopThresh) {
+    if (vInst < stopThresh) {
       _stoppedForSeconds += dt;
       _vehicleSpeedMps = 0.0;
+      _arrowSpeedMps = 0.0;
+      _lastRawSpeedMps = 0.0;
     } else {
       _stoppedForSeconds = 0.0;
-    }
-
-    // Initialisation immédiate
-    if (simulatedPos == null) {
-      simulatedPos = LatLng(rawPos.latitude, rawPos.longitude);
-      _arrowSpeedMps = _vehicleSpeedMps;
+      if (_vehicleSpeedMps <= 0.2 || (vInst - _vehicleSpeedMps).abs() > 2.5) {
+        _vehicleSpeedMps = vInst;
+        _arrowSpeedMps = vInst;
+      } else {
+        _vehicleSpeedMps = (_vehicleSpeedMps * 0.15) + (vInst * 0.85);
+      }
     }
 
     // Le point bleu est calculé immédiatement à l'arrivée du fix GPS
     if (routePolyline != null && routePolyline.length >= 2) {
       _computeFixedTargetPoint(routePolyline);
+    }
+
+    // Initialisation immédiate
+    if (simulatedPos == null) {
+      simulatedPos = _snappedGpsPos ?? LatLng(rawPos.latitude, rawPos.longitude);
+      _arrowSpeedMps = _vehicleSpeedMps;
     }
   }
 
@@ -25983,23 +28384,27 @@ class KinematicFilter {
     dt = dt.clamp(0.005, 0.05); // Borne à 60-120 FPS
 
     // ─── AMÉLIORATION 1 & 2 : ACCÉLÉROMÈTRE DYNAMIQUE À 60 FPS (Intra-seconde) ───
-    final double aLong = (accelDetector.hasAxis &&
+    final bool isCar = !_isWalking && !_isCycling && !_isTransit;
+    final double aLong = (isCar &&
+            accelDetector.hasAxis &&
             (accelDetector.isBraking || accelDetector.isAccelerating))
         ? accelDetector.longitudinalAccel.clamp(-4.0, 4.0)
         : 0.0;
 
-    if (accelDetector.isAccelerating && aLong > 0.3) {
-      // 1. Décollage immédiat au feu vert dès le toucher de pédale (sans attendre le GPS)
-      _stoppedForSeconds = 0.0;
+    if (isCar &&
+        accelDetector.isAccelerating &&
+        aLong > 0.5 &&
+        !isStationary &&
+        _vehicleSpeedMps > 1.5) {
+      // Relance dynamique intra-seconde UNIQUEMENT en véhicule en mouvement réel
       final double speedBoost = aLong * dt;
-      _vehicleSpeedMps = math.max(_vehicleSpeedMps, 0.5) + speedBoost;
-      _vehicleSpeedMps = _vehicleSpeedMps.clamp(0.0, 70.0);
+      _vehicleSpeedMps = (_vehicleSpeedMps + speedBoost).clamp(0.0, 70.0);
       _arrowSpeedMps = math.max(_arrowSpeedMps, _vehicleSpeedMps);
-    } else if (accelDetector.isBraking && aLong < -0.3) {
-      // 2. Freinage d'urgence immédiat : réduit instantanément la vitesse de la flèche
+    } else if (isCar && accelDetector.isBraking && aLong < -0.4) {
+      // Freinage d'urgence immédiat : réduit la vitesse de la flèche
       final double brakeDecel = aLong.abs() * dt;
       _vehicleSpeedMps = math.max(0.0, _vehicleSpeedMps - brakeDecel);
-      _arrowSpeedMps = math.max(0.0, _arrowSpeedMps - brakeDecel * 1.3);
+      _arrowSpeedMps = math.max(0.0, _arrowSpeedMps - brakeDecel * 1.2);
     }
 
     // 1. Trouver l'index actuel de la flèche
@@ -26056,7 +28461,6 @@ class KinematicFilter {
             !isStationary;
 
     if (deadReckoningActive) {
-      // Dans le tunnel, on continue de propulser le Point Bleu le long de l'itinéraire à la vitesse estimée
       final double deadReckoningAdvance = _vehicleSpeedMps * dt;
       _targetPos = _advanceAlongRoute(
         _targetPos!,
@@ -26071,6 +28475,7 @@ class KinematicFilter {
         maxWindowMeters: 60.0,
       );
     }
+
     // 2. Distance signée le long de la route entre la flèche et le Point Bleu
     // (> 0 : la flèche est derrière le Point Bleu, <= 0 : la flèche a dépassé le Point Bleu)
     final double distToTarget = _signedRouteDistance(
@@ -26081,32 +28486,74 @@ class KinematicFilter {
       routePolyline,
     );
 
-    // 3. Ajustement de la vitesse de la flèche
-    if (isStationary) {
-      // À l'arrêt : la flèche s'immobilise et ne recule JAMAIS
-      if (distToTarget <= 0.3) {
+    // 3. Ajustement de la vitesse et de la position de la flèche (bidirectionnel : avance, ralentissement, recul)
+    if (isStationary || _vehicleSpeedMps <= 0.05) {
+      // 🛑 À L'ARRÊT (0 km/h) : Le GPS est certain de la position d'arrêt.
+      if (distToTarget.abs() <= 0.25) {
+        // Parfaitement calé sur le point cible (à 25 cm près) : arrêt net !
+        simulatedPos = _targetPos;
         _arrowSpeedMps = 0.0;
+        return simulatedPos;
+      } else if (distToTarget < -0.25) {
+        // 🔙 TROP EN AVANCE À L'ARRÊT : La flèche REVIENT EN ARRIÈRE (recule) vers le point d'arrêt réel !
+        final double reculSpeed = (distToTarget.abs() / 0.4).clamp(0.3, 2.5);
+        final double maxBackwardMove = distToTarget.abs();
+        final double moveDist = -math.min(reculSpeed * dt, maxBackwardMove);
+        simulatedPos = _advanceAlongRoute(
+          simulatedPos!,
+          moveDist,
+          routePolyline,
+          simIndex,
+        );
+        _arrowSpeedMps = 0.0;
+        return simulatedPos;
       } else {
-        // Si elle avait un retard minime, elle finit de glisser très doucement vers l'avant
-        _arrowSpeedMps = (distToTarget / 0.8).clamp(0.0, 1.0);
+        // ⏩ EN RETARD À L'ARRÊT : La flèche finit d'avancer doucement pour rejoindre le point d'arrêt sans dépasser
+        final double catchupSpeed = (distToTarget / 0.4).clamp(0.3, 2.0);
+        final double maxForwardMove = distToTarget;
+        final double moveDist = math.min(catchupSpeed * dt, maxForwardMove);
+        if (moveDist > 0.0001) {
+          simulatedPos = _advanceAlongRoute(
+            simulatedPos!,
+            moveDist,
+            routePolyline,
+            simIndex,
+          );
+        }
+        _arrowSpeedMps = 0.0;
+        return simulatedPos;
       }
     } else {
       double targetSpeed;
 
-      if (distToTarget <= 0.0) {
-        // 🚀 La flèche a atteint ou DÉPASSÉ le Point Bleu :
-        // Le Point Bleu reste fixe à sa place, et la flèche continue d'avancer
-        // droit devant à la vitesse du véhicule sans ralentir ni s'arrêter !
-        targetSpeed = math.max(_vehicleSpeedMps, _arrowSpeedMps);
+      if (distToTarget < -5.0) {
+        // 🔙 VRAIMENT TROP EN AVANCE EN ROULANT (> 5m d'avance) :
+        // La flèche recule doucement le long de la route pour se repositionner sur la projection GPS réelle
+        final double backwardSpeed = (distToTarget.abs() / 0.6).clamp(0.5, 3.5);
+        final double moveBack = -math.min(backwardSpeed * dt, distToTarget.abs());
+        simulatedPos = _advanceAlongRoute(
+          simulatedPos!,
+          moveBack,
+          routePolyline,
+          simIndex,
+        );
+        targetSpeed = _vehicleSpeedMps * 0.1;
+      } else if (distToTarget < -1.0) {
+        // ⏸️ MODÉRÉMENT EN AVANCE (1m à 5m d'avance) :
+        // La flèche ralentit fortement pour laisser le GPS réel la rattraper
+        targetSpeed = _vehicleSpeedMps * 0.25;
+      } else if (distToTarget <= 0.0) {
+        // Légère avance (0 à 1m) : elle s'aligne à la vitesse réelle
+        targetSpeed = _vehicleSpeedMps * 0.85;
       } else {
-        // La flèche est encore derrière le Point Bleu : elle avance pour le rejoindre
+        // ⏩ EN RETARD : La flèche accélère pour rattraper la projection du GPS !
         final double timeRemaining = deadReckoningActive
             ? 0.5
             : (_lastGpsIntervalSeconds - elapsedSinceFix)
                 .clamp(0.15, _lastGpsIntervalSeconds);
 
-        // Si le retard dépasse 12 mètres (ex: démarrage brusque), saut amorti
-        if (distToTarget > 12.0) {
+        if (distToTarget > 15.0) {
+          // Décrochage important : on comble immédiatement la moitié de la distance
           simulatedPos = _advanceAlongRoute(
             simulatedPos!,
             distToTarget * 0.5,
@@ -26118,27 +28565,29 @@ class KinematicFilter {
         targetSpeed = distToTarget / timeRemaining;
       }
 
-      targetSpeed = targetSpeed.clamp(0.0, _vehicleSpeedMps * 2.2 + 2.0);
+      final double maxAllowedSpeed =
+          _vehicleSpeedMps <= 0.1 ? 0.0 : (_vehicleSpeedMps * 1.8 + 0.5);
+      targetSpeed = targetSpeed.clamp(0.0, maxAllowedSpeed);
 
       final double maxAcc = isWalking ? 8.0 : 16.0;
       final double maxSpeedChange = maxAcc * dt;
       final double speedDiff = targetSpeed - _arrowSpeedMps;
       _arrowSpeedMps += speedDiff.clamp(-maxSpeedChange, maxSpeedChange);
       _arrowSpeedMps = _arrowSpeedMps.clamp(0.0, 60.0);
-    }
 
-    // 4. Avancement continu de la flèche
-    final double moveDistance = _arrowSpeedMps * dt;
-    if (moveDistance.abs() > 0.0001) {
-      simulatedPos = _advanceAlongRoute(
-        simulatedPos!,
-        moveDistance,
-        routePolyline,
-        simIndex,
-      );
-    }
+      // 4. Avancement continu de la flèche uniquement en roulant
+      final double moveDistance = _arrowSpeedMps * dt;
+      if (_arrowSpeedMps > 0.01 && moveDistance > 0.0001) {
+        simulatedPos = _advanceAlongRoute(
+          simulatedPos!,
+          moveDistance,
+          routePolyline,
+          simIndex,
+        );
+      }
 
-    return simulatedPos;
+      return simulatedPos;
+    }
   }
 
   double _distanceWithAccel(double v, double a, double h) {
@@ -26364,6 +28813,7 @@ class KinematicFilter {
 
   void reset() {
     accelDetector.stop();
+    accelDetector.resetState();
     simulatedPos = null;
     lastRealPos = null;
     _currentRawGps = null;
@@ -26376,7 +28826,7 @@ class KinematicFilter {
     _vehicleSpeedMps = 0.0;
     _arrowSpeedMps = 0.0;
     _lastRawSpeedMps = 0.0;
-    _stoppedForSeconds = 0.0;
+    _stoppedForSeconds = 2.0;
     _lastGpsIntervalSeconds = 1.0;
     _lastSimRouteIndex = 0;
     lastRouteIndex = -1;
@@ -26385,13 +28835,166 @@ class KinematicFilter {
     _procS = 0.015;
     _renderS = 0.035;
   }
+
+  void onRouteRecalculated(List<LatLng> newRoute, LatLng currentPos) {
+    if (newRoute.length < 2) return;
+    int nearestIdx = _findRouteIndex(
+      currentPos,
+      newRoute,
+      0,
+      maxWindowMeters: 500.0,
+    );
+    if (nearestIdx >= newRoute.length - 1) {
+      nearestIdx = newRoute.length - 2;
+    }
+    _lastSimRouteIndex = nearestIdx;
+    lastRouteIndex = nearestIdx;
+    displaySnapIndex = nearestIdx;
+
+    final LatLng proj = _projectOnSegment(
+      currentPos,
+      newRoute[nearestIdx],
+      newRoute[nearestIdx + 1],
+    );
+    simulatedPos = proj;
+    _computeFixedTargetPoint(newRoute);
+  }
+}
+
+/// Popup stratégique de notation à 5 étoiles (avec boutons "Plus tard" et "Ne plus afficher")
+Future<void> maybeShowAppRatingDialog(BuildContext context) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool('app_rating_never_show') ?? false) return;
+
+    final int laterUntil = prefs.getInt('app_rating_later_until') ?? 0;
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs < laterUntil) return;
+
+    final int tripCount = (prefs.getInt('app_rating_trip_count') ?? 0) + 1;
+    await prefs.setInt('app_rating_trip_count', tripCount);
+    // Déclenchement stratégique après le 2e trajet/défi réussi (puis tous les 5 si "Plus tard")
+    if (tripCount < 2) return;
+
+    if (!context.mounted) return;
+    int selectedStars = 0;
+
+    await showDialog(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Row(
+            children: [
+              Icon(Icons.star_rounded, color: Colors.amber, size: 30),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Vous aimez WalkMoney ?',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Touchez une étoile pour noter votre expérience et nous aider à planter encore plus d\'arbres !',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 14, color: Colors.black87),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: List.generate(5, (index) {
+                  final starValue = index + 1;
+                  final isFilled = starValue <= selectedStars;
+                  return IconButton(
+                    iconSize: 36,
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    constraints: const BoxConstraints(),
+                    icon: Icon(
+                      isFilled ? Icons.star_rounded : Icons.star_border_rounded,
+                      color: isFilled ? Colors.amber : Colors.grey.shade400,
+                    ),
+                    onPressed: () async {
+                      setDialogState(() => selectedStars = starValue);
+                      await prefs.setBool('app_rating_never_show', true);
+                      await Future.delayed(const Duration(milliseconds: 250));
+                      if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                      if (starValue >= 4) {
+                        final Uri playUri = Uri.parse(
+                            'https://play.google.com/store/apps/details?id=com.parrel.walkmoney');
+                        await launchUrl(playUri,
+                            mode: LaunchMode.externalApplication);
+                      } else if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                                'Merci pour votre retour ! Nous continuons d\'améliorer l\'app.'),
+                            backgroundColor: Colors.green,
+                          ),
+                        );
+                      }
+                    },
+                  );
+                }),
+              ),
+            ],
+          ),
+          actionsAlignment: MainAxisAlignment.spaceBetween,
+          actions: [
+            TextButton(
+              onPressed: () async {
+                await prefs.setBool('app_rating_never_show', true);
+                if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+              },
+              child: const Text(
+                'Ne plus afficher',
+                style: TextStyle(color: Colors.grey),
+              ),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: primaryGreen,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10)),
+              ),
+              onPressed: () async {
+                final snoozeUntil = DateTime.now()
+                    .add(const Duration(days: 5))
+                    .millisecondsSinceEpoch;
+                await prefs.setInt('app_rating_later_until', snoozeUntil);
+                if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+              },
+              child: const Text('Plus tard'),
+            ),
+          ],
+        ),
+      ),
+    );
+  } catch (e) {
+    debugPrint('Erreur popup notation: $e');
+  }
 }
 
 /// Réinitialise l'état des contrôleurs GetX lors de la déconnexion
 void resetAppControllers() {
   try {
+    if (Get.isRegistered<NavigationController>()) {
+      Get.find<NavigationController>().stopNavigation();
+    }
     if (Get.isRegistered<HomeController>()) {
       Get.find<HomeController>().clearDestination();
+    }
+    if (Get.isRegistered<LeaderboardController>()) {
+      final lb = Get.find<LeaderboardController>();
+      lb.friendIds.clear();
+      lb.userCountry.value = 'Monde';
     }
   } catch (_) {}
 }
