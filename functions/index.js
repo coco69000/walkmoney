@@ -115,6 +115,42 @@ function calculateLevelFromLame(totalLameEarned) {
                 .replace(/[^a-z0-9]/g, '');
         }
 
+        // Helper : Parse une date extraite d'un ticket (JJ/MM/AAAA, JJ-MM-AA, AAAA-MM-JJ) -> { year, month, day } ou null
+        function parseReceiptDate(dateStr) {
+            if (!dateStr || typeof dateStr !== 'string') return null;
+            const trimmed = dateStr.trim();
+            // Format JJ/MM/AAAA, JJ-MM-AAAA, JJ.MM.AAAA ou JJ/MM/AA
+            let m = trimmed.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})$/);
+            let day, month, year;
+            if (m) {
+                day = parseInt(m[1], 10);
+                month = parseInt(m[2], 10);
+                year = parseInt(m[3], 10);
+                if (year < 100) year += 2000;
+            } else {
+                // Format ISO AAAA-MM-JJ ou AAAA/MM/JJ
+                m = trimmed.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})$/);
+                if (!m) return null;
+                year = parseInt(m[1], 10);
+                month = parseInt(m[2], 10);
+                day = parseInt(m[3], 10);
+            }
+            if (year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+                return null;
+            }
+            const d = new Date(Date.UTC(year, month - 1, day));
+            if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
+                return null;
+            }
+            return {
+                year,
+                month,
+                day,
+                iso: `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+                utcMidnightMs: d.getTime()
+            };
+        }
+
         // Helper : Vérification de la validité de la série de connexion (nextLevelBoost)
         function getEffectiveStreakMultiplier(userData, statsData) {
             const lastLoginTimestamp = statsData?.last_login_date || userData?.last_login_date;
@@ -218,8 +254,8 @@ function calculateLevelFromLame(totalLameEarned) {
                 return { valid: false, reason: 'Clé API NVIDIA non configurée sur le serveur.', extractedText: '', amount: null, storeNameFound: '' };
             }
 
-            // Nettoyer le nom du magasin pour le prompt
-            const safeStoreName = (storeName || 'Commerce').replace(/[^a-zA-Z0-9\s\-\.\'\&]/g, '').trim().substring(0, 50) || 'Commerce';
+            // Nettoyer le nom du magasin pour le prompt (en conservant les accents français / lettres Unicode)
+            const safeStoreName = (storeName || 'Commerce').replace(/[^\p{L}\p{N}\s\-.'&]/gu, '').trim().substring(0, 50) || 'Commerce';
 
             const prompt = `Tu es un expert strict en vérification de tickets de caisse et en détection de fraude pour une application de cashback. Ton but est de valider l'authenticité du ticket et d'exclure toute tentative de falsification ou de triche.
 
@@ -295,7 +331,7 @@ Règles absolues :
 
                 if (!response.ok) {
                     console.error(`❌ Erreur NVIDIA API: ${response.status}`);
-                    return { valid: false, reason: 'Service d\'analyse indisponible ou erreur serveur.', extractedText: '', amount: null, storeNameFound: '' };
+                    return { valid: false, technicalError: true, reason: 'Service d\'analyse indisponible ou erreur serveur.', extractedText: '', amount: null, storeNameFound: '' };
                 }
 
                 const data = await response.json();
@@ -327,18 +363,25 @@ Règles absolues :
                     };
                 }
 
-                // Validation stricte des champs
+                // Validation stricte des champs (avec tolérance string -> number pour le montant)
                 const isValid = (parsed.valid === true && parsed.isReceipt === true);
                 const reason = (parsed.reason && parsed.reason.trim().length > 0)
                     ? parsed.reason
                     : (isValid ? 'OK' : 'Le ticket ne respecte pas les critères de validation (magasin, authenticité ou montant).');
+
+                const parsedAmount = typeof parsed.amount === 'number'
+                    ? parsed.amount
+                    : (typeof parsed.amount === 'string'
+                        ? parseFloat(parsed.amount.replace(',', '.').replace(/[^0-9.]/g, ''))
+                        : NaN);
+                const finalAmount = (!isNaN(parsedAmount) && parsedAmount > 0) ? parsedAmount : null;
 
                 return {
                     valid: isValid,
                     reason: reason,
                     extractedText: parsed.extractedText || '',
                     storeNameFound: parsed.storeNameFound || 'Inconnu',
-                    amount: typeof parsed.amount === 'number' ? parsed.amount : null,
+                    amount: finalAmount,
                     date: parsed.date || null,
                     time: parsed.time || null,
                     receiptNumber: parsed.receiptNumber || parsed.receipt_number || null
@@ -347,10 +390,10 @@ Règles absolues :
             } catch (err) {
                 if (err.name === 'AbortError') {
                     console.error("⏱️ Timeout requête NVIDIA NIM (60s)");
-                    return { valid: false, reason: 'Délai d\'attente dépassé lors de l\'analyse du ticket. Veuillez réessayer.', extractedText: '', amount: null, storeNameFound: '' };
+                    return { valid: false, technicalError: true, reason: 'Délai d\'attente dépassé lors de l\'analyse du ticket. Veuillez réessayer.', extractedText: '', amount: null, storeNameFound: '' };
                 }
                 console.error("❌ Erreur critique NVIDIA NIM:", err.message);
-                return { valid: false, reason: 'Erreur de connexion au service d\'analyse.', extractedText: '', amount: null, storeNameFound: '' };
+                return { valid: false, technicalError: true, reason: 'Erreur de connexion au service d\'analyse.', extractedText: '', amount: null, storeNameFound: '' };
             } finally {
                 clearTimeout(timeoutId);
             }
@@ -372,7 +415,8 @@ Règles absolues :
             const mimeType = data.mimeType || 'image/jpeg';
             const rawStoreName = data.storeName || '';
             const storeId = (typeof data.storeId === 'string' && data.storeId.trim().length > 0) ? data.storeId.trim() : null;
-            const safeStoreName = rawStoreName.replace(/[^a-zA-Z0-9\s\-\.\'\&]/g, '').trim().substring(0, 50) || 'Commerce';
+            const challengeId = (typeof data.challengeId === 'string' && data.challengeId.trim().length > 0) ? data.challengeId.trim() : null;
+            const safeStoreName = rawStoreName.replace(/[^\p{L}\p{N}\s\-.'&]/gu, '').trim().substring(0, 50) || 'Commerce';
 
             if (!imageBase64) {
                 throw new HttpsError('invalid-argument', 'Image base64 manquante');
@@ -410,36 +454,100 @@ Règles absolues :
                 // Appel à NVIDIA NIM (OCR + Analyse en une requête)
                 const analysis = await analyzeReceiptWithNvidia(imageBase64, mimeType, safeStoreName);
 
+                // Si l'appel NVIDIA a échoué pour une erreur technique (timeout/réseau/5xx),
+                // ne pas pénaliser l'utilisateur avec le cooldown de 30s.
+                if (analysis.technicalError === true) {
+                    await statsRef.set({
+                        last_ocr_timestamp: admin.firestore.FieldValue.delete(),
+                        updated_at: admin.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true }).catch(() => {});
+                }
+
                 console.log(`✅ Analyse terminée. Valid: ${analysis.valid}, Montant: ${analysis.amount}`);
 
                 // Création du jeton de validation si valide
                 let receiptToken = null;
+                let challengeProofVerified = false;
                 if (analysis.valid) {
                     receiptToken = crypto.randomBytes(16).toString('hex');
                     const imageHash = crypto.createHash('sha256').update(imageBase64).digest('hex');
                     const expiresAt = admin.firestore.Timestamp.fromDate(new Date(Date.now() + 5 * 60 * 1000));
+                    const ocrDocRef = admin.firestore().collection('ocr_validations').doc(receiptToken);
 
-                    await admin.firestore().collection('ocr_validations').doc(receiptToken).set({
-                        user_id: userId,
-                        store_id: storeId,
-                        store_name: safeStoreName,
-                        extracted_text: analysis.extractedText,
-                        extracted_amount: analysis.amount,
-                        extracted_date: analysis.date,
-                        extracted_time: analysis.time || null,
-                        extracted_receipt_number: analysis.receiptNumber || null,
-                        image_hash: imageHash,
-                        store_name_found: analysis.storeNameFound,
-                        created_at: admin.firestore.FieldValue.serverTimestamp(),
-                        expires_at: expiresAt,
-                        used: false
-                    });
-                    console.log(`🔑 Jeton généré : ${receiptToken}`);
+                    if (challengeId) {
+                        // Flux défi avec preuve d'achat : valider et consommer la preuve côté serveur immédiatement
+                        // pour éviter l'expiration du jeton (5 min) avant le clic sur "Récupérer la récompense".
+                        const proofClaimRef = admin.firestore().collection('challenge_proof_claims').doc(`img_${imageHash}`);
+                        const userChallengeRef = admin.firestore().collection('user_challenges').doc(`${userId}_${challengeId}`);
+
+                        await admin.firestore().runTransaction(async (transaction) => {
+                            const proofClaimDoc = await transaction.get(proofClaimRef);
+                            if (proofClaimDoc.exists) {
+                                throw new HttpsError('already-exists', 'Cette photo de ticket de caisse a déjà été utilisée pour un défi.');
+                            }
+
+                            transaction.set(ocrDocRef, {
+                                user_id: userId,
+                                store_id: storeId,
+                                store_name: safeStoreName,
+                                extracted_text: analysis.extractedText,
+                                extracted_amount: analysis.amount,
+                                extracted_date: analysis.date,
+                                extracted_time: analysis.time || null,
+                                extracted_receipt_number: analysis.receiptNumber || null,
+                                image_hash: imageHash,
+                                store_name_found: analysis.storeNameFound,
+                                created_at: admin.firestore.FieldValue.serverTimestamp(),
+                                expires_at: expiresAt,
+                                used: true,
+                                used_for_challenge_id: challengeId,
+                                claimed_at: admin.firestore.FieldValue.serverTimestamp()
+                            });
+
+                            transaction.set(proofClaimRef, {
+                                user_id: userId,
+                                challenge_id: challengeId,
+                                store_id: storeId,
+                                receipt_token: receiptToken,
+                                created_at: admin.firestore.FieldValue.serverTimestamp()
+                            });
+
+                            transaction.set(userChallengeRef, {
+                                user_id: userId,
+                                challenge_id: challengeId,
+                                proof_verified: true,
+                                proof_verified_at: admin.firestore.FieldValue.serverTimestamp(),
+                                verified_proof_count: admin.firestore.FieldValue.increment(1),
+                                last_verified_receipt_token: receiptToken
+                            }, { merge: true });
+                        });
+
+                        challengeProofVerified = true;
+                        console.log(`🔑 Preuve défi validée côté serveur pour ${challengeId} (jeton: ${receiptToken})`);
+                    } else {
+                        await ocrDocRef.set({
+                            user_id: userId,
+                            store_id: storeId,
+                            store_name: safeStoreName,
+                            extracted_text: analysis.extractedText,
+                            extracted_amount: analysis.amount,
+                            extracted_date: analysis.date,
+                            extracted_time: analysis.time || null,
+                            extracted_receipt_number: analysis.receiptNumber || null,
+                            image_hash: imageHash,
+                            store_name_found: analysis.storeNameFound,
+                            created_at: admin.firestore.FieldValue.serverTimestamp(),
+                            expires_at: expiresAt,
+                            used: false
+                        });
+                        console.log(`🔑 Jeton généré : ${receiptToken}`);
+                    }
                 }
 
                 return {
                     success: true,
                     receiptToken: receiptToken,
+                    proofVerified: challengeProofVerified,
                     text: analysis.extractedText,
                     valid: analysis.valid,
                     reason: analysis.reason,
@@ -450,6 +558,7 @@ Règles absolues :
                 };
 
             } catch (error) {
+                if (error instanceof HttpsError) throw error;
                 console.error("❌ Erreur NVIDIA NIM:", error.message);
                 throw new HttpsError('internal', 'Erreur d\'analyse. Veuillez réessayer.');
             }
@@ -561,10 +670,6 @@ Règles absolues :
                     const clientChallengeType = String(data.challengeType || '').trim();
                     if (clientChallengeType === 'purchaseScanProof' || clientChallengeType === 'partnerStoreVisit') {
                         challengeRequiresReceipt = true;
-                    }
-
-                    if (challengeRequiresReceipt && !receiptToken) {
-                        throw new HttpsError('failed-precondition', 'Une preuve d\'achat (jeton OCR valide) est requise pour valider ce défi.');
                     }
                 }
 
@@ -760,25 +865,13 @@ Règles absolues :
                             }
                         }
 
-                            // Lecture atomique du jeton OCR AVANT toute écriture dans la transaction
+                            // Lecture atomique du jeton OCR (si fourni) AVANT toute écriture dans la transaction
                             let ocrRefToConsume = null;
-                            if (isVerifiedChallenge && challengeRequiresReceipt) {
-                                const ocrRef = admin.firestore().collection('ocr_validations').doc(receiptToken);
-                                const ocrDoc = await transaction.get(ocrRef);
-                                if (!ocrDoc.exists) {
-                                    throw new HttpsError('not-found', 'Jeton de preuve d\'achat introuvable ou expiré.');
-                                }
-                                const ocrData = ocrDoc.data();
-                                if (ocrData.user_id !== userId) {
-                                    throw new HttpsError('permission-denied', 'Ce jeton de preuve d\'achat ne vous appartient pas.');
-                                }
-                                if (ocrData.used === true) {
-                                    throw new HttpsError('already-exists', 'Cette preuve d\'achat a déjà été utilisée.');
-                                }
-                                if (ocrData.expires_at && ocrData.expires_at.toMillis() < Date.now()) {
-                                    throw new HttpsError('deadline-exceeded', 'La preuve d\'achat a expiré. Veuillez rescanner le ticket.');
-                                }
-                                ocrRefToConsume = ocrRef;
+                            let ocrRefCandidate = null;
+                            let ocrDocCandidate = null;
+                            if (isVerifiedChallenge && challengeRequiresReceipt && receiptToken) {
+                                ocrRefCandidate = admin.firestore().collection('ocr_validations').doc(receiptToken);
+                                ocrDocCandidate = await transaction.get(ocrRefCandidate);
                             }
 
                             // 🚨 FIX 3 : VÉRIFICATION QUE L'UTILISATEUR A BIEN COMMENCÉ LE DÉFI DANS user_challenges
@@ -799,6 +892,29 @@ Règles absolues :
                                     return lastDay !== today;
                                 };
 
+                                const verifyChallengeReceiptIfRequired = (ucData) => {
+                                    if (!challengeRequiresReceipt) return;
+                                    // 1. Preuve déjà vérifiée côté serveur par processReceiptOCR (ne dépend plus du TTL 5 min)
+                                    if (ucData && ucData.proof_verified === true) {
+                                        return;
+                                    }
+                                    // 2. Fallback rétro-compatible : jeton OCR éphémère fourni directement à validateTrip
+                                    if (!receiptToken || !ocrDocCandidate || !ocrDocCandidate.exists) {
+                                        throw new HttpsError('failed-precondition', 'Une preuve d\'achat valide est requise pour valider ce défi.');
+                                    }
+                                    const ocrData = ocrDocCandidate.data();
+                                    if (ocrData.user_id !== userId) {
+                                        throw new HttpsError('permission-denied', 'Ce jeton de preuve d\'achat ne vous appartient pas.');
+                                    }
+                                    if (ocrData.used === true) {
+                                        throw new HttpsError('already-exists', 'Cette preuve d\'achat a déjà été utilisée.');
+                                    }
+                                    if (ocrData.expires_at && ocrData.expires_at.toMillis() < Date.now()) {
+                                        throw new HttpsError('deadline-exceeded', 'La preuve d\'achat a expiré. Veuillez rescanner le ticket.');
+                                    }
+                                    ocrRefToConsume = ocrRefCandidate;
+                                };
+
                                 if (challengeId.startsWith('poi_')) {
                                     if (!userChallengeDoc.exists) {
                                         throw new HttpsError('permission-denied', 'Défi POI non commencé ou introuvable dans vos défis.');
@@ -808,10 +924,12 @@ Règles absolues :
                                     if (!isNewDailyAttempt && (ucData.reward_already_credited === true || ucData.completed === true)) {
                                         throw new HttpsError('already-exists', 'Ce défi a déjà été validé et récompensé.');
                                     }
+                                    verifyChallengeReceiptIfRequired(ucData);
                                     transaction.set(userChallengeRef, {
                                         user_id: userId,
                                         challenge_id: challengeId,
                                         reward_already_credited: true,
+                                        proof_verified: false,
                                         status: 'rewardClaimed',
                                         completed_at: admin.firestore.FieldValue.serverTimestamp()
                                     }, { merge: true });
@@ -824,10 +942,12 @@ Règles absolues :
                                     if (!isNewDailyAttempt && (ucData.reward_already_credited === true || ucData.completed === true)) {
                                         throw new HttpsError('already-exists', 'Ce défi a déjà été validé et récompensé.');
                                     }
+                                    verifyChallengeReceiptIfRequired(ucData);
                                     transaction.set(userChallengeRef, {
                                         user_id: userId,
                                         challenge_id: challengeId,
                                         reward_already_credited: true,
+                                        proof_verified: false,
                                         status: 'rewardClaimed',
                                         completed_at: admin.firestore.FieldValue.serverTimestamp()
                                     }, { merge: true });
@@ -2584,16 +2704,22 @@ Règles absolues :
                         const amount = Math.min(rawAmount, 100.0); // Plafond anti-triche 100€
 
                         // Empreinte anti-rejeu déterministe et robuste (ne JAMAIS utiliser receiptToken aléatoire)
-                        const cleanDate = (ocrData.extracted_date || '').toString().trim();
-                        const cleanTime = (ocrData.extracted_time || '').toString().trim();
-                        const receiptNumber = (ocrData.extracted_receipt_number || ocrData.receipt_number || '').toString().trim();
+                        const parsedReceiptDate = parseReceiptDate(ocrData.extracted_date);
+                        const cleanDate = parsedReceiptDate
+                            ? parsedReceiptDate.iso
+                            : (ocrData.extracted_date || '').toString().replace(/[^0-9]/g, '');
+                        const cleanTime = (ocrData.extracted_time || '').toString().replace(/[^0-9]/g, '');
+                        const receiptNumber = (ocrData.extracted_receipt_number || ocrData.receipt_number || '')
+                            .toString()
+                            .replace(/[^a-zA-Z0-9]/g, '')
+                            .toLowerCase();
                         const imageHash = (ocrData.image_hash || '').toString().trim();
                         const uniqueReceiptKey = receiptNumber
                             ? `num_${receiptNumber}`
                             : (cleanDate && cleanTime
                                 ? `dt_${cleanDate}_${cleanTime}`
                                 : (cleanDate
-                                    ? `d_${cleanDate}_${userId}`
+                                    ? `d_${cleanDate}`
                                     : (imageHash ? `img_${imageHash}` : `u_${userId}_nodate`)));
                         const receiptHash = crypto.createHash('sha256')
                             .update(`${storeId}_${amount.toFixed(2)}_${uniqueReceiptKey}`)
@@ -2625,6 +2751,24 @@ Règles absolues :
                         const userData = userDoc.data();
                         const statsData = statsDoc.exists ? statsDoc.data() : {};
                         const storeData = storeDoc.data();
+
+                        // Sécurité anti-fraude : Vérification de la fraîcheur de la date du ticket (vieux tickets rejetés)
+                        if (!parsedReceiptDate) {
+                            throw new HttpsError('invalid-argument', 'Date du ticket introuvable ou illisible. Veuillez reprendre une photo montrant clairement la date.');
+                        }
+                        const todayParisStr = new Date().toLocaleDateString('fr-CA', { timeZone: 'Europe/Paris' });
+                        const [tYear, tMonth, tDay] = todayParisStr.split('-').map(Number);
+                        const todayParisMidnightMs = Date.UTC(tYear, tMonth - 1, tDay);
+                        const ageDays = Math.round((todayParisMidnightMs - parsedReceiptDate.utcMidnightMs) / (24 * 60 * 60 * 1000));
+                        const maxReceiptAgeDays = userData.is_vip === true ? 2 : 1; // 24h (aujourd'hui/hier) standard, 48h VIP
+                        if (ageDays < -1) {
+                            console.warn(`⚠️ [ANTI-FRAUDE DATE] Ticket dans le futur (${parsedReceiptDate.iso}) pour ${userId}`);
+                            throw new HttpsError('invalid-argument', 'La date figurant sur le ticket est invalide (date future).');
+                        }
+                        if (ageDays > maxReceiptAgeDays) {
+                            console.warn(`⚠️ [ANTI-FRAUDE DATE] Ticket trop ancien (${parsedReceiptDate.iso}, ${ageDays}j > ${maxReceiptAgeDays}j) pour ${userId}`);
+                            throw new HttpsError('failed-precondition', `Ce ticket date du ${ocrData.extracted_date} et est trop ancien pour du cashback (limite : ${maxReceiptAgeDays === 2 ? '48h pour les VIP' : '24h'}).`);
+                        }
 
                         // Sécurité anti-fraude : Le commerçant ne peut pas réclamer de cashback dans sa propre boutique
                         if (storeData.owner_id === userId || storeData.user_id === userId) {

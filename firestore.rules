@@ -150,13 +150,23 @@ service cloud.firestore {
       allow create: if isAuthenticated() 
         && request.resource.data.user_id == request.auth.uid
         && (!('reward_already_credited' in request.resource.data) || request.resource.data.reward_already_credited == false)
+        && (!('proof_verified' in request.resource.data) || request.resource.data.proof_verified == false)
+        && (!('verified_proof_count' in request.resource.data) || request.resource.data.verified_proof_count == 0)
+        && !('proof_verified_at' in request.resource.data)
+        && !('last_verified_receipt_token' in request.resource.data)
         && (!('status' in request.resource.data) || request.resource.data.status != 'rewardClaimed');
 
-      // Le client peut progresser, mais seul le serveur (validateTrip) peut valider la récompense
+      // Le client peut progresser, mais seul le serveur (processReceiptOCR / validateTrip) peut certifier la preuve ou valider la récompense
       allow update: if isAuthenticated() 
         && request.resource.data.user_id == request.auth.uid
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['reward_already_credited'])
             || request.resource.data.reward_already_credited == false)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'proof_verified',
+            'proof_verified_at',
+            'verified_proof_count',
+            'last_verified_receipt_token'
+        ])
         && (!('status' in request.resource.data) || request.resource.data.status != 'rewardClaimed' || (resource != null && resource.data.status == 'rewardClaimed'));
       allow delete: if isAdmin();
     }

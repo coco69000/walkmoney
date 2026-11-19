@@ -29,7 +29,6 @@ import 'package:geolocator/geolocator.dart';
 import 'package:get/get.dart';
 import 'package:google_directions_api/google_directions_api.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:google_generative_ai/google_generative_ai.dart';
 import 'package:google_maps_utils/google_maps_utils.dart';
 import 'package:google_maps_utils/google_maps_utils.dart' as gmaps_utils
     show Point, PolyUtils;
@@ -14474,9 +14473,11 @@ class _DefisCardState extends State<DefisCard> {
     try {
       final XFile? picked = await picker.pickImage(
         source: source,
-        maxWidth: 1200,
-        maxHeight: 1600,
-        imageQuality: 70,
+        // Paramètres cohérents avec _startReceiptScan : JPEG 800x1100 q=35 (~40-85 Ko)
+        // reste sous la limite base64 180k de NVIDIA NIM sans fallback PNG flou.
+        maxWidth: 800,
+        maxHeight: 1100,
+        imageQuality: 35,
       );
       if (picked == null || !mounted) return;
 
@@ -14534,10 +14535,11 @@ class _DefisCardState extends State<DefisCard> {
       String base64Image = base64Encode(rawBytes);
       String mimeType = 'image/jpeg';
 
-      // Compression progressive si > 178 000 caractères (limite API NVIDIA NIM)
+      // Compression de secours si > 178 000 caractères (limite API NVIDIA NIM)
+      // On évite de descendre sous 420px pour conserver la lisibilité du ticket.
       if (base64Image.length > 178000) {
         bool fitted = false;
-        for (final int targetWidth in [560, 440, 340, 260]) {
+        for (final int targetWidth in [640, 520, 420]) {
           try {
             final codec = await ui.instantiateImageCodec(
               rawBytes,
@@ -14563,23 +14565,30 @@ class _DefisCardState extends State<DefisCard> {
           return {
             'isValid': false,
             'error':
-                'La photo est trop lourde pour l\'analyse IA. Reprenez le ticket de plus près.',
+                'La photo est trop lourde pour l\'analyse IA. Reprenez le ticket de plus près, bien cadré.',
           };
         }
       }
 
       // Contrôle OCR/IA réel côté serveur via processReceiptOCR
+      // Envoi de challengeId pour que le serveur certifie proof_verified: true dans user_challenges
       final storeName = widget.challenge.selectedStore ??
           widget.associatedPartnerStore?.name ??
           widget.challenge.title;
       final ocrCallable =
           FirebaseFunctions.instance.httpsCallable('processReceiptOCR');
-      final ocrResponse = await ocrCallable.call({
+      final Map<String, dynamic> ocrPayload = {
         'imageBase64': base64Image,
         'mimeType': mimeType,
         'storeName': storeName,
+        'challengeId': widget.challenge.id,
         'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
-      });
+      };
+      if (widget.associatedPartnerStore?.id != null &&
+          widget.associatedPartnerStore!.id.isNotEmpty) {
+        ocrPayload['storeId'] = widget.associatedPartnerStore!.id;
+      }
+      final ocrResponse = await ocrCallable.call(ocrPayload);
 
       final data = ocrResponse.data != null
           ? Map<String, dynamic>.from(ocrResponse.data as Map)
@@ -22305,10 +22314,10 @@ class _StoreCardState extends State<StoreCard> {
     final XFile? photo = await picker.pickImage(
       source: ImageSource.camera,
       // L'API NVIDIA limite l'image base64 à ~180 000 caractères (~133 Ko bruts) :
-      // 800x1100 à qualité 38 produit généralement 45-95 Ko tout en restant net pour l'OCR.
+      // 800x1100 à qualité 35 produit généralement 40-85 Ko tout en restant net pour l'OCR.
       maxWidth: 800,
       maxHeight: 1100,
-      imageQuality: 38,
+      imageQuality: 35,
       preferredCameraDevice: CameraDevice.rear,
     );
 
@@ -22320,21 +22329,32 @@ class _StoreCardState extends State<StoreCard> {
       return;
     }
 
-    // 1. Affichage du loader
+    // 1. Affichage du loader (capture du BuildContext dédié pour fermer uniquement le dialogue)
+    BuildContext? loaderContext;
     showDialog(
       context: context,
       barrierDismissible: false, // Empêche de fermer en cliquant dehors
-      builder: (c) => AlertDialog(
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const CircularProgressIndicator(),
-            const SizedBox(height: 16),
-            Text('analyzingReceiptAi'.tr),
-          ],
-        ),
-      ),
+      builder: (c) {
+        loaderContext = c;
+        return AlertDialog(
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(height: 16),
+              Text('analyzingReceiptAi'.tr),
+            ],
+          ),
+        );
+      },
     );
+
+    void closeLoader() {
+      if (loaderContext != null && loaderContext!.mounted) {
+        Navigator.of(loaderContext!).pop();
+        loaderContext = null;
+      }
+    }
 
     try {
       // 2. Appel à l'IA
@@ -22347,18 +22367,13 @@ class _StoreCardState extends State<StoreCard> {
       final double? extractedAmount = (ocrResult['amount'] as num?)?.toDouble();
       final String? storeNameFound = ocrResult['storeNameFound'] as String?;
 
-      // 3. FERMETURE DU LOADER ICI (CRUCIAL)
-      // On vérifie si une dialog est ouverte et on la ferme
-      if (mounted && Navigator.canPop(context)) {
-        Navigator.of(context).pop();
-      } else if (Get.isDialogOpen ?? false) {
-        Get.back();
-      }
+      // 3. FERMETURE DU LOADER ICI (ferme uniquement le dialogue de chargement)
+      closeLoader();
 
       if (!mounted) return;
 
       // 4. Vérification finale
-      final check = await _verifyReceiptWithGemini(
+      final check = await _verifyReceiptAnalysis(
         rawText,
         serverValid,
         serverReason,
@@ -22383,11 +22398,7 @@ class _StoreCardState extends State<StoreCard> {
       }
     } catch (e) {
       // Sécurité : fermer le loader en cas d'erreur critique
-      if (mounted && Navigator.canPop(context)) {
-        Navigator.of(context).pop();
-      } else if (Get.isDialogOpen ?? false) {
-        Get.back();
-      }
+      closeLoader();
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -22405,8 +22416,9 @@ class _StoreCardState extends State<StoreCard> {
     if (b64.length <= 178000) {
       return (base64: b64, mimeType: 'image/jpeg');
     }
-    // Redimensionnement progressif via dart:ui si la photo JPEG initiale dépasse 133 Ko
-    for (final int targetWidth in [560, 440, 340, 260]) {
+    // Redimensionnement de secours via dart:ui si la photo JPEG initiale dépasse 133 Ko
+    // (on évite de descendre sous 420px pour conserver la lisibilité du ticket).
+    for (final int targetWidth in [640, 520, 420]) {
       try {
         final codec = await ui.instantiateImageCodec(
           rawBytes,
@@ -22498,8 +22510,8 @@ class _StoreCardState extends State<StoreCard> {
     }
   }
 
-  /// Vérification finale simplifiée : L'IA serveur est la seule source de vérité
-  Future<Map<String, dynamic>> _verifyReceiptWithGemini(
+  /// Vérification finale simplifiée : L'IA serveur (NVIDIA NIM) est la seule source de vérité
+  Future<Map<String, dynamic>> _verifyReceiptAnalysis(
     String rawText,
     bool serverValid,
     String serverReason, {
