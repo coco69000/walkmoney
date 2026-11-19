@@ -430,21 +430,29 @@ class SpeedController extends GetxController {
 
     double speedInMs = 0.0;
 
-// 1. Priorité à la vitesse native du GPS (Doppler)
-    if (position.speed > 0 && position.speed != 1.0) {
+    // 1. Priorité à la vitesse native du GPS (Doppler)
+    if (position.speed >= 0 &&
+        !position.speed.isNaN &&
+        !position.speed.isInfinite) {
       speedInMs = position.speed;
     }
-// 2. Fallback : Calcul manuel
-    else if (_lastPosition != null && _lastPositionTime != null) {
-      double distanceMeters = Geolocator.distanceBetween(
-          _lastPosition!.latitude,
-          _lastPosition!.longitude,
-          position.latitude,
-          position.longitude);
-      int timeDiffSeconds =
-          DateTime.now().difference(_lastPositionTime!).inSeconds;
-      if (timeDiffSeconds > 0) {
-        speedInMs = distanceMeters / timeDiffSeconds;
+    // 2. Fallback : Calcul manuel uniquement si speed <= 0 et vrai déplacement
+    if (speedInMs <= 0.0 && _lastPosition != null && _lastPositionTime != null) {
+      final double distanceMeters = Geolocator.distanceBetween(
+        _lastPosition!.latitude,
+        _lastPosition!.longitude,
+        position.latitude,
+        position.longitude,
+      );
+      final int dtMs = position.timestamp
+          .difference(_lastPosition!.timestamp)
+          .inMilliseconds;
+      final double dtSec = dtMs > 200
+          ? dtMs / 1000.0
+          : DateTime.now().difference(_lastPositionTime!).inMilliseconds /
+              1000.0;
+      if (dtSec > 0.2 && distanceMeters > 2.0) {
+        speedInMs = distanceMeters / dtSec;
       }
     }
 
@@ -542,11 +550,53 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   AnimationController? _movementController;
   double _lastBearing = 0;
   double _smoothedCameraBearing = 0.0;
+  bool _hasCameraBearing = false;
+  Duration? _lastTickerElapsed;
   double _smoothedCameraZoom = 18.0;
   double _smoothedCameraTilt = 50.0;
   LatLng? _currentAnimatedPos;
   DateTime _lastMapRenderTime = DateTime.now();
   LatLng _lastMapRenderPos = const LatLng(0, 0);
+
+  // Cache O(1) des distances cumulées le long de la polyline
+  List<double> _cumulativeRouteDist = <double>[];
+  int _cumulativeRouteLen = 0;
+  LatLng? _cumulativeRouteFirst;
+  LatLng? _cumulativeRouteLast;
+
+  void _ensureCumulativeRouteDist() {
+    final int len = polylineCoordinates.length;
+    if (len == 0) {
+      _cumulativeRouteDist = <double>[];
+      _cumulativeRouteLen = 0;
+      _cumulativeRouteFirst = null;
+      _cumulativeRouteLast = null;
+      return;
+    }
+    final LatLng first = polylineCoordinates.first;
+    final LatLng last = polylineCoordinates.last;
+    if (_cumulativeRouteLen == len &&
+        _cumulativeRouteDist.length == len &&
+        _cumulativeRouteFirst == first &&
+        _cumulativeRouteLast == last) {
+      return;
+    }
+    final List<double> cum = List<double>.filled(len, 0.0);
+    double acc = 0.0;
+    for (int i = 1; i < len; i++) {
+      acc += Geolocator.distanceBetween(
+        polylineCoordinates[i - 1].latitude,
+        polylineCoordinates[i - 1].longitude,
+        polylineCoordinates[i].latitude,
+        polylineCoordinates[i].longitude,
+      );
+      cum[i] = acc;
+    }
+    _cumulativeRouteDist = cum;
+    _cumulativeRouteLen = len;
+    _cumulativeRouteFirst = first;
+    _cumulativeRouteLast = last;
+  }
 
   // 🔧 CORRECTIF CAP : historique de la trajectoire réelle de la flèche
   // (~0.9s) pour calculer un cap stable, fiable même à 3-4 km/h.
@@ -811,15 +861,14 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       }
     }
 
-    // 2. Additionner la distance de tous les points restants jusqu'à l'arrivée
-    double remainingDistanceMeters = 0;
-    for (int i = closestIndex; i < polylineCoordinates.length - 1; i++) {
-      remainingDistanceMeters += Geolocator.distanceBetween(
-          polylineCoordinates[i].latitude,
-          polylineCoordinates[i].longitude,
-          polylineCoordinates[i + 1].latitude,
-          polylineCoordinates[i + 1].longitude);
-    }
+    // 2. Distance restante en O(1) grâce au tableau précalculé des distances cumulées
+    _ensureCumulativeRouteDist();
+    final double remainingDistanceMeters =
+        (_cumulativeRouteDist.isNotEmpty &&
+                closestIndex < _cumulativeRouteDist.length)
+            ? (_cumulativeRouteDist.last - _cumulativeRouteDist[closestIndex])
+                .clamp(0.0, double.infinity)
+            : 0.0;
 
     // 3. Mettre à jour le texte de la distance (en m ou km)
     if (remainingDistanceMeters >= 1000) {
@@ -1444,9 +1493,11 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   double? _stableRouteBearing(LatLng pos) {
     if (polylineCoordinates.length < 2) return null;
 
-    int idx = kinematicFilter.displaySnapIndex >= 0
-        ? kinematicFilter.displaySnapIndex
-        : kinematicFilter.lastRouteIndex;
+    int idx = kinematicFilter.lastSimRouteIndex >= 0
+        ? kinematicFilter.lastSimRouteIndex
+        : (kinematicFilter.displaySnapIndex >= 0
+            ? kinematicFilter.displaySnapIndex
+            : kinematicFilter.lastRouteIndex);
 
     // Si aucun index connu, on cherche le point le plus proche.
     if (idx < 0) {
@@ -1507,12 +1558,19 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   // 🚀 LANCE LA BOUCLE D'ANIMATION (Synchronisée avec l'écran via VSync)
   void startFluidNavigation() {
     _navigationTicker?.dispose();
+    _lastTickerElapsed = null;
 
     _navigationTicker = createTicker((Duration elapsed) {
       if (mapStatus.value != Constants.onDestination) {
         _navigationTicker?.stop();
         return;
       }
+
+      final double frameDt = _lastTickerElapsed == null
+          ? (1.0 / 60.0)
+          : ((elapsed - _lastTickerElapsed!).inMicroseconds / 1000000.0)
+              .clamp(0.005, 0.05);
+      _lastTickerElapsed = elapsed;
 
       // 1. Le filtre avance de manière fluide et continue le long de l'axe de la route
       final LatLng? predictedPos =
@@ -1559,14 +1617,16 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
           }
         }
 
-        // Rotation caméra ultra-fluide avec réactivité accrue en virage (via Gyroscope)
-        if (_smoothedCameraBearing == 0.0) {
+        // Rotation caméra ultra-fluide indépendante du framerate (60/120 Hz)
+        final double gyroYaw = kinematicFilter.accelDetector.yawRateDegPerSec;
+        final double turnRate = gyroYaw.abs() > 8.0 ? 11.0 : 6.0;
+        final double alpha = 1.0 - math.exp(-turnRate * frameDt);
+        if (!_hasCameraBearing) {
           _smoothedCameraBearing = targetBearing;
+          _hasCameraBearing = true;
         } else {
-          final double gyroYaw = kinematicFilter.accelDetector.yawRateDegPerSec;
-          final double lerpFactor = gyroYaw.abs() > 8.0 ? 0.16 : 0.08;
-          _smoothedCameraBearing = lerpAngle(_smoothedCameraBearing,
-              targetBearing, 0.08 + (lerpFactor - 0.08));
+          _smoothedCameraBearing =
+              lerpAngle(_smoothedCameraBearing, targetBearing, alpha);
         }
 
         // IMPORTANT : predictedPos est DÉJÀ projeté sur la polyline.
@@ -1648,7 +1708,9 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
     _navigationTicker?.stop();
     _navigationTicker?.dispose();
     _navigationTicker = null;
+    _lastTickerElapsed = null;
     _smoothedCameraBearing = 0.0;
+    _hasCameraBearing = false;
     _smoothedCameraZoom = 18.0;
     _smoothedCameraTilt = 50.0;
     _arrowTrail.clear();
@@ -2362,7 +2424,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
         final List<LatLng> smoothRoute = _smoothRouteForDisplay(
           rawRoute,
           maxSegmentMeters: 10.0,
-          chaikinIterations: 2,
+          chaikinIterations: 1,
         );
 
         // On utilise la route lissée pour le snapping / animation / distance restante
@@ -3281,18 +3343,24 @@ class NavigationController extends GetxController {
     // 🔄 RECALCUL D'ITINÉRAIRE FIABLE ET UNIFIÉ (VOITURE, VÉLO, PIÉTON)
     if (!_isDeviationDialogOpen && homeController.polylineCoordinates.isNotEmpty) {
       final double offRouteThreshold = isWalking ? 30.0 : (isCycling ? 35.0 : 45.0);
-      if (distanceDeviation > offRouteThreshold) {
-        LatLng referencePoint = _lastOnRoutePosition ?? snappedPos;
-        double distSinceLastOnRoute = Geolocator.distanceBetween(
-          rawPos.latitude,
-          rawPos.longitude,
-          referencePoint.latitude,
-          referencePoint.longitude,
-        );
-        if (distSinceLastOnRoute > _cumulatedDeviationMeters) {
-          _cumulatedDeviationMeters = distSinceLastOnRoute;
+      final bool hasReliableFix =
+          !position.accuracy.isNaN && position.accuracy <= 35.0;
+      if (distanceDeviation > offRouteThreshold && hasReliableFix) {
+        _offRouteConsecutiveCount++;
+        if (_offRouteConsecutiveCount >= 3) {
+          final LatLng referencePoint = _lastOnRoutePosition ?? snappedPos;
+          final double distSinceLastOnRoute = Geolocator.distanceBetween(
+            rawPos.latitude,
+            rawPos.longitude,
+            referencePoint.latitude,
+            referencePoint.longitude,
+          );
+          if (distSinceLastOnRoute > _cumulatedDeviationMeters) {
+            _cumulatedDeviationMeters = distSinceLastOnRoute;
+          }
         }
-      } else {
+      } else if (distanceDeviation <= offRouteThreshold) {
+        _offRouteConsecutiveCount = 0;
         _lastOnRoutePosition = snappedPos;
         _lastOnRouteTime = DateTime.now();
         _cumulatedDeviationMeters = 0.0;
@@ -3564,13 +3632,12 @@ class NavigationController extends GetxController {
         'bg_destination_lng', homeController.destinationCoordinates.longitude);
     // ----------------------------------------------------
 
-    // Démarrer le service de fond s'il n'est pas déjà actif, puis attendre que l'isolat écoute
+    // Démarrer le service de fond s'il n'est pas déjà actif, mais laisser son flux GPS
+    // en pause tant que l'application est au premier plan (évite le double stream GPS).
     await FlutterBackgroundService().startService();
     await Future.delayed(const Duration(milliseconds: 500));
-    FlutterBackgroundService().invoke("start_navigation_tracking", {
-      'travel_mode': bgModeStr,
-    });
-    print("📡 Envoi signal: start_navigation_tracking (Service démarré)");
+    FlutterBackgroundService().invoke("pause_navigation_tracking");
+    print("📡 Service démarré en veille (flux GPS background activé uniquement en arrière-plan)");
 
     // Dessiner le cercle rouge si c'est un défi "Rester sur place"
     if (activeChallenge != null &&
@@ -3591,6 +3658,7 @@ class NavigationController extends GetxController {
     _highSpeedWindowStart = null;
     _highSpeedBurstStartTime = null;
     _cumulatedDeviationMeters = 0.0;
+    _offRouteConsecutiveCount = 0;
     _lastOnRoutePosition = null;
     _lastOnRouteTime = DateTime.now();
     _isDeviationDialogOpen = false;
@@ -4298,6 +4366,7 @@ class NavigationController extends GetxController {
         );
         if (newBearing < 0) newBearing += 360;
         homeController._smoothedCameraBearing = newBearing;
+        homeController._hasCameraBearing = true;
         homeController._lastBearing = newBearing;
         homeController._updateDriverMarker(snappedOnNew, newBearing);
       }
@@ -8889,7 +8958,21 @@ void onBackgroundServiceStart(ServiceInstance service) async {
     });
   };
 
-  startBackgroundTracking(false);
+  final initialPrefs = await SharedPreferences.getInstance();
+  final bool appInitiallyInForeground =
+      initialPrefs.getBool('is_app_in_foreground') ?? false;
+  if (!appInitiallyInForeground) {
+    startBackgroundTracking(false);
+  }
+
+  service.on('pause_navigation_tracking').listen((event) async {
+    bgTimer?.cancel();
+    bgPositionStream?.cancel();
+    iosKeepAliveStream?.cancel();
+    bgPositionStream = null;
+    iosKeepAliveStream = null;
+    print('[BG] Flux GPS arrière-plan mis en pause (app au premier plan)');
+  });
 
   service.on('start_navigation_tracking').listen((event) async {
     startBackgroundTracking(true);
@@ -10833,11 +10916,23 @@ class _MainScreenControllerState extends State<MainScreenController>
         prefs.setBool('is_app_in_foreground', true);
         prefs.setInt('fg_heartbeat_ms', DateTime.now().millisecondsSinceEpoch);
       });
+      if (_homeController.mapStatus.value == Constants.onDestination) {
+        FlutterBackgroundService().invoke('pause_navigation_tracking');
+      }
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden) {
       SharedPreferences.getInstance()
           .then((prefs) => prefs.setBool('is_app_in_foreground', false));
+      if (_homeController.mapStatus.value == Constants.onDestination) {
+        final TravelMode navMode = _homeController.currentTravelMode.value;
+        final String bgModeStr = navMode == TravelMode.transit
+            ? 'transit'
+            : (navMode == TravelMode.bicycling ? 'bicycling' : 'walking');
+        FlutterBackgroundService().invoke('start_navigation_tracking', {
+          'travel_mode': bgModeStr,
+        });
+      }
     }
   }
 
@@ -29377,6 +29472,7 @@ class AccelerometerBrakeDetector {
   bool _isCycling = false;
   bool _isTransit = false;
 
+  bool get isListening => _listening;
   bool get isWalking => _isWalking;
   bool get isCycling => _isCycling;
   bool get isTransit => _isTransit;
@@ -29401,10 +29497,11 @@ class AccelerometerBrakeDetector {
   double _aLong = 0.0;
   double _energy2 = 0.0;
 
-  double _lastHx = 0.0;
-  double _lastHy = 0.0;
-  double _lastHz = 0.0;
-  double _lastHorizontalAccelNorm = 0.0;
+  double _sumHx = 0.0;
+  double _sumHy = 0.0;
+  double _sumHz = 0.0;
+  int _horizSampleCount = 0;
+  DateTime? _stillSince;
 
   double _lastPeakAccel = 0.0;
   String _lastTriggerType = 'Aucun';
@@ -29417,7 +29514,10 @@ class AccelerometerBrakeDetector {
 
   double get longitudinalAccel => (_isGpsStopped || _isWalking) ? 0.0 : _aLong;
   double get axisQuality => _axisQuality;
-  bool get hasAxis => _hasGravity && _axisQuality > 0.1;
+  // En transit (bus/tram), le téléphone peut être tenu dans n'importe quel sens :
+  // on n'autorise la projection longitudinale qu'après un vrai calibrage par accélération GPS (_axisQuality >= 0.9).
+  bool get hasAxis =>
+      _hasGravity && (_isTransit ? _axisQuality >= 0.9 : _axisQuality > 0.1);
 
   bool get isBraking =>
       !_isWalking &&
@@ -29434,16 +29534,22 @@ class AccelerometerBrakeDetector {
   double get deceleration => isBraking ? _aLong.abs() : 0.0;
   double get acceleration => isAccelerating ? _aLong : 0.0;
 
-  // Immobilité physique réelle : à l'arrêt GPS ou énergie vibratoire basse
+  double get _stillEnergyThreshold => _isWalking
+      ? 0.12
+      : (_isCycling ? 0.10 : (_isTransit ? 0.20 : 0.15));
+
+  // Immobilité physique réelle : à l'arrêt GPS ou énergie vibratoire basse (indépendant de l'orientation du téléphone)
   bool get isStill =>
       _hasGravity &&
-      (_isGpsStopped ||
-          math.sqrt(_energy2) <
-              (_isWalking
-                  ? 0.12
-                  : (_isCycling
-                      ? 0.10
-                      : (_isTransit ? 0.20 : 0.15))));
+      (_isGpsStopped || math.sqrt(_energy2) < _stillEnergyThreshold);
+
+  /// Immobilité vibratoire confirmée pendant au moins 350ms (permet de figer la flèche
+  /// instantanément à un feu rouge / arrêt bus sans attendre le délai GPS).
+  bool get isConfirmedStill =>
+      _listening &&
+      _hasGravity &&
+      _stillSince != null &&
+      DateTime.now().difference(_stillSince!).inMilliseconds >= 350;
 
   String get lastTriggerText {
     if (_lastTriggerTime == null) return "Aucun";
@@ -29477,9 +29583,9 @@ class AccelerometerBrakeDetector {
     _isCycling = isCycling;
     _isTransit = isTransit;
 
-    // Économie de batterie : en Marche et Vélo, l'accélération longitudinale IMU n'est pas utilisée.
-    // On n'active les capteurs (à fréquence modérée uiInterval) qu'en mode Transports en commun (Bus/Tram).
-    if (!isTransit) {
+    // Économie de batterie : en Marche et Vélo, l'IMU est trop bruité par les pas / guidon.
+    // On active les capteurs (à fréquence modérée uiInterval) en mode Transports (Bus/Tram) et Voiture.
+    if (isWalking || isCycling) {
       if (_listening) stop();
       return;
     }
@@ -29492,7 +29598,7 @@ class AccelerometerBrakeDetector {
         accelerometerEventStream(samplingPeriod: SensorInterval.uiInterval)
             .listen(_onGravity, onError: (e) => debugPrint("Acc err: $e"));
 
-    // 2. Accélération linéaire sans gravité (freinage / relance bus)
+    // 2. Accélération linéaire sans gravité (immobilité vibratoire / freinage / relance)
     _linSub = userAccelerometerEventStream(
             samplingPeriod: SensorInterval.uiInterval)
         .listen(_onLinear, onError: (e) => debugPrint("Lin err: $e"));
@@ -29500,6 +29606,11 @@ class AccelerometerBrakeDetector {
     // 3. Gyroscope (vitesse de rotation en virage)
     _gyroSub = gyroscopeEventStream(samplingPeriod: SensorInterval.uiInterval)
         .listen(_onGyro, onError: (e) => debugPrint("Gyro err: $e"));
+
+    // 4. Magnétomètre (compas compensé 3D et HUD Mag:)
+    _magSub =
+        magnetometerEventStream(samplingPeriod: SensorInterval.uiInterval)
+            .listen(_onMagnetometer, onError: (e) => debugPrint("Mag err: $e"));
   }
 
   void stop() {
@@ -29519,8 +29630,9 @@ class AccelerometerBrakeDetector {
     _yawRateDegPerSec = 0.0;
     _calibratedCompassOffset = null;
     _lastKnownTravelHeadingDeg = null;
-    _lastHx = _lastHy = _lastHz = 0.0;
-    _lastHorizontalAccelNorm = 0.0;
+    _sumHx = _sumHy = _sumHz = 0.0;
+    _horizSampleCount = 0;
+    _stillSince = null;
   }
 
   void resetState() {
@@ -29532,6 +29644,9 @@ class AccelerometerBrakeDetector {
     _lastTriggerTime = null;
     _isGpsStopped = true;
     _lastGpsSpeedMps = 0.0;
+    _sumHx = _sumHy = _sumHz = 0.0;
+    _horizSampleCount = 0;
+    _stillSince = null;
   }
 
   void dispose() => stop();
@@ -29583,6 +29698,12 @@ class AccelerometerBrakeDetector {
     final double instEnergy = e.x * e.x + e.y * e.y + e.z * e.z;
     _energy2 = _energy2 * 0.9 + instEnergy * 0.1;
 
+    if (math.sqrt(_energy2) < _stillEnergyThreshold) {
+      _stillSince ??= now;
+    } else {
+      _stillSince = null;
+    }
+
     // En marche à pied, le téléphone oscille avec chaque foulée : ne pas perturber la navigation
     if (_isWalking) {
       _aLong = 0.0;
@@ -29600,10 +29721,11 @@ class AccelerometerBrakeDetector {
         final double hy = e.y - aVert * uy;
         final double hz = e.z - aVert * uz;
 
-        _lastHx = hx;
-        _lastHy = hy;
-        _lastHz = hz;
-        _lastHorizontalAccelNorm = math.sqrt(hx * hx + hy * hy + hz * hz);
+        // Accumulation sur la dernière seconde (évite qu'un nid-de-poule fausse le calibrage)
+        _sumHx += hx;
+        _sumHy += hy;
+        _sumHz += hz;
+        _horizSampleCount++;
 
         // 2. Si le véhicule est à l'arrêt GPS (feu rouge, stop) :
         // L'accélération physique est strictement nulle, on ignore l'inclinaison de pente et vibrations moteur
@@ -29718,41 +29840,50 @@ class AccelerometerBrakeDetector {
             _axY = targetY;
             _axZ = targetZ;
             _axisQuality = 0.5;
-          } else {
-            // Lissage très progressif de l'orientation de base
-            _axX = _axX * 0.92 + targetX * 0.08;
-            _axY = _axY * 0.92 + targetY * 0.08;
-            _axZ = _axZ * 0.92 + targetZ * 0.08;
-            final double renorm = math.sqrt(_axX * _axX + _axY * _axY + _axZ * _axZ);
-            if (renorm > 0.01) {
-              _axX /= renorm;
-              _axY /= renorm;
-              _axZ /= renorm;
-            }
           }
         }
 
-        // Calibrage fin par accélération GPS avérée :
+        // Calibrage fin par accélération GPS avérée sur la moyenne de la dernière seconde :
         // Si le véhicule accélère franchement en ligne droite (dv > 0.5 m/s et vitesse > 3 m/s)
-        if (speedMps > 3.0 && dv > 0.5 && _lastHorizontalAccelNorm > 0.4) {
-          final double hx = _lastHx / _lastHorizontalAccelNorm;
-          final double hy = _lastHy / _lastHorizontalAccelNorm;
-          final double hz = _lastHz / _lastHorizontalAccelNorm;
+        if (_horizSampleCount >= 3 && speedMps > 3.0 && dv > 0.5) {
+          final double avgHx = _sumHx / _horizSampleCount;
+          final double avgHy = _sumHy / _horizSampleCount;
+          final double avgHz = _sumHz / _horizSampleCount;
+          final double avgNorm =
+              math.sqrt(avgHx * avgHx + avgHy * avgHy + avgHz * avgHz);
 
-          // Ajuster l'axe avant dans la direction de l'accélération mesurée
-          _axX = _axX * 0.85 + hx * 0.15;
-          _axY = _axY * 0.85 + hy * 0.15;
-          _axZ = _axZ * 0.85 + hz * 0.15;
-          final double renorm = math.sqrt(_axX * _axX + _axY * _axY + _axZ * _axZ);
-          if (renorm > 0.01) {
-            _axX /= renorm;
-            _axY /= renorm;
-            _axZ /= renorm;
+          if (avgNorm > 0.4) {
+            final double hx = avgHx / avgNorm;
+            final double hy = avgHy / avgNorm;
+            final double hz = avgHz / avgNorm;
+
+            if (_axisQuality < 0.9) {
+              // Premier calibrage réel : on adopte directement l'axe mesuré
+              _axX = hx;
+              _axY = hy;
+              _axZ = hz;
+            } else {
+              // Affinage progressif de l'axe calibré
+              _axX = _axX * 0.85 + hx * 0.15;
+              _axY = _axY * 0.85 + hy * 0.15;
+              _axZ = _axZ * 0.85 + hz * 0.15;
+              final double renorm =
+                  math.sqrt(_axX * _axX + _axY * _axY + _axZ * _axZ);
+              if (renorm > 0.01) {
+                _axX /= renorm;
+                _axY /= renorm;
+                _axZ /= renorm;
+              }
+            }
+            _axisQuality = 1.0;
           }
-          _axisQuality = 1.0;
         }
       }
     }
+
+    // Réinitialiser la fenêtre d'accumulation horizontale pour le prochain intervalle GPS
+    _sumHx = _sumHy = _sumHz = 0.0;
+    _horizSampleCount = 0;
   }
 
   /// Cap compas brut du téléphone compensé en inclinaison 3D (0° à 360°)
@@ -29881,7 +30012,11 @@ class KinematicFilter {
 
   bool get isStationary =>
       (_lastRawSpeedMps < 0.35 && _vehicleSpeedMps < 0.35) ||
-      _stoppedForSeconds >= 0.8;
+      _stoppedForSeconds >= 0.8 ||
+      (!_isWalking &&
+          !_isCycling &&
+          accelDetector.isConfirmedStill &&
+          _vehicleSpeedMps < 3.0);
 
   /// Détecte si le signal GPS a du retard (Tunnel, sous un pont, grand échangeur)
   bool get isDeadReckoning {
@@ -29935,9 +30070,9 @@ class KinematicFilter {
         _fixAgeS + _procS + _renderS + _lastGpsIntervalSeconds;
 
     // Prise en compte de l'accélération mesurée (accéléromètre)
-    // UNIQUEMENT en cas de vrai freinage ou accélération franche confirmée en véhicule
-    final bool isCar = !_isWalking && !_isCycling && !_isTransit;
-    final double aLong = (isCar &&
+    // UNIQUEMENT en cas de vrai freinage ou accélération franche confirmée en véhicule / transit calibré
+    final bool useImuAccel = !_isWalking && !_isCycling;
+    final double aLong = (useImuAccel &&
             accelDetector.hasAxis &&
             (accelDetector.isBraking || accelDetector.isAccelerating))
         ? accelDetector.longitudinalAccel.clamp(-4.0, 4.0)
@@ -29990,7 +30125,16 @@ class KinematicFilter {
 
     final DateTime now = DateTime.now();
     double dt = 1.0;
-    if (_lastGpsUpdateTime != null) {
+    if (oldPos != null) {
+      final int gpsDtMs =
+          rawPos.timestamp.difference(oldPos.timestamp).inMilliseconds;
+      if (gpsDtMs >= 200 && gpsDtMs <= 5000) {
+        dt = gpsDtMs / 1000.0;
+      } else if (_lastGpsUpdateTime != null) {
+        dt = (now.difference(_lastGpsUpdateTime!).inMilliseconds / 1000.0)
+            .clamp(0.2, 3.0);
+      }
+    } else if (_lastGpsUpdateTime != null) {
       dt = (now.difference(_lastGpsUpdateTime!).inMilliseconds / 1000.0)
           .clamp(0.2, 3.0);
     }
@@ -30125,29 +30269,6 @@ class KinematicFilter {
     _lastPredictTime = now;
     dt = dt.clamp(0.005, 0.05); // Borne à 60-120 FPS
 
-    // ─── ACCÉLÉROMÈTRE DYNAMIQUE EN MODE TRANSIT (Bus/Tram) ───
-    final double aLong = (_isTransit &&
-            accelDetector.hasAxis &&
-            (accelDetector.isBraking || accelDetector.isAccelerating))
-        ? accelDetector.longitudinalAccel.clamp(-4.0, 4.0)
-        : 0.0;
-
-    if (_isTransit &&
-        accelDetector.isAccelerating &&
-        aLong > 0.5 &&
-        !isStationary &&
-        _vehicleSpeedMps > 1.5) {
-      // Relance dynamique intra-seconde en bus/tram en mouvement réel
-      final double speedBoost = aLong * dt;
-      _vehicleSpeedMps = (_vehicleSpeedMps + speedBoost).clamp(0.0, 70.0);
-      _arrowSpeedMps = math.max(_arrowSpeedMps, _vehicleSpeedMps);
-    } else if (_isTransit && accelDetector.isBraking && aLong < -0.4) {
-      // Freinage bus/tram : réduit la vitesse de la flèche
-      final double brakeDecel = aLong.abs() * dt;
-      _vehicleSpeedMps = math.max(0.0, _vehicleSpeedMps - brakeDecel);
-      _arrowSpeedMps = math.max(0.0, _arrowSpeedMps - brakeDecel * 1.2);
-    }
-
     // 1. Trouver l'index actuel de la flèche
     final int simIndex = _findRouteIndex(
       simulatedPos!,
@@ -30269,7 +30390,9 @@ class KinematicFilter {
             : (_lastGpsIntervalSeconds - elapsedSinceFix)
                 .clamp(0.15, _lastGpsIntervalSeconds);
 
-        if (distToTarget > 15.0) {
+        final double jumpThreshold = math.max(
+            25.0, _vehicleSpeedMps * _lastGpsIntervalSeconds * 1.8);
+        if (distToTarget > jumpThreshold) {
           // Décrochage important : on comble immédiatement la moitié de la distance
           simulatedPos = _advanceAlongRoute(
             simulatedPos!,
