@@ -195,7 +195,7 @@ class AuthController extends GetxController {
       if (!hasMinLength || !hasLetter || !hasDigit) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(l10n.passwordMinLength),
+            content: Text('passwordMinLength'.tr),
             backgroundColor: Colors.orange,
           ),
         );
@@ -239,8 +239,7 @@ class AuthController extends GetxController {
           if (context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
-                content: Text(
-                    'Ce pseudo est déjà pris. Veuillez en choisir un autre.'),
+                content: Text('usernameUnavailable'.tr),
                 backgroundColor: Colors.red,
               ),
             );
@@ -290,18 +289,24 @@ class AuthController extends GetxController {
           debugPrint("Erreur RevenueCat logIn : $e");
         }
 
-        // 4. Détection de pays en tâche de fond
-        IpGeoService.getCountryName().then((detectedCountry) {
-          final batch = FirebaseFirestore.instance.batch();
-          batch.set(FirebaseFirestore.instance.collection('users').doc(uid),
-              {'country': detectedCountry}, SetOptions(merge: true));
-          batch.set(
-              FirebaseFirestore.instance.collection('public_profiles').doc(uid),
-              {'country': detectedCountry},
-              SetOptions(merge: true));
-          batch.commit().catchError((e) {
-            debugPrint("Erreur commit pays : $e");
-          });
+        // 4. Détection de pays en tâche de fond (écritures séparées pour éviter l'échec du batch si public_profiles est protégé)
+        IpGeoService.getCountryName().then((detectedCountry) async {
+          try {
+            await FirebaseFirestore.instance
+                .collection('users')
+                .doc(uid)
+                .set({'country': detectedCountry}, SetOptions(merge: true));
+          } catch (e) {
+            debugPrint("Erreur sauvegarde pays users : $e");
+          }
+          try {
+            await FirebaseFirestore.instance
+                .collection('public_profiles')
+                .doc(uid)
+                .set({'country': detectedCountry}, SetOptions(merge: true));
+          } catch (e) {
+            debugPrint("Erreur sauvegarde pays public_profiles : $e");
+          }
         }).catchError((_) {});
 
         try {
@@ -808,7 +813,9 @@ class AuthScreen extends StatelessWidget {
                                       ),
                                     ],
                                   ),
-                                );
+                                ).whenComplete(() {
+                                  resetEmailController.dispose();
+                                });
                               },
                               child: Text(
                                 l10n.forgotPassword,

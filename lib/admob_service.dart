@@ -9,11 +9,14 @@ import 'package:google_mobile_ads/google_mobile_ads.dart';
 class AdMobService {
   static RewardedAd? _rewardedAd;
   static bool _isAdLoading = false;
+  static bool _canRequestAds = false;
+  static bool _sdkInitialized = false;
   static final List<VoidCallback> _pendingOnLoaded = [];
   static final List<Function(LoadAdError)> _pendingOnFailed = [];
 
   /// ID de bloc d'annonces vidéo avec récompense (Rewarded Video)
   static String get rewardedAdUnitId {
+    if (kIsWeb) return '';
     final envId = Platform.isAndroid
         ? dotenv.env['ADMOB_REWARDED_ANDROID']
         : dotenv.env['ADMOB_REWARDED_IOS'];
@@ -34,12 +37,13 @@ class AdMobService {
 
   /// Demande le consentement RGPD/UMP (EEE/UK) puis initialise le SDK Google Mobile Ads
   static Future<void> initialize() async {
+    if (kIsWeb) return;
     try {
       await _requestUmpConsent();
-      final bool canRequestAds =
-          await ConsentInformation.instance.canRequestAds();
-      if (canRequestAds) {
+      _canRequestAds = await ConsentInformation.instance.canRequestAds();
+      if (_canRequestAds) {
         await MobileAds.instance.initialize();
+        _sdkInitialized = true;
         debugPrint('✅ AdMob: SDK initialisé avec succès');
         loadRewardedAd(); // Pré-charge la première publicité
       } else {
@@ -47,6 +51,48 @@ class AdMobService {
       }
     } catch (e) {
       debugPrint('❌ AdMob: Erreur initialisation SDK: $e');
+    }
+  }
+
+  /// Indique si le bouton "Modifier mes choix publicitaires" (RGPD UMP) est requis
+  static Future<bool> isPrivacyOptionsRequired() async {
+    if (kIsWeb) return false;
+    try {
+      final status = await ConsentInformation.instance
+          .getPrivacyOptionsRequirementStatus();
+      return status == PrivacyOptionsRequirementStatus.required;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Ouvre le formulaire officiel Google UMP pour modifier les choix publicitaires
+  static Future<void> showPrivacyOptionsForm() async {
+    if (kIsWeb) return;
+    final completer = Completer<void>();
+    try {
+      ConsentForm.showPrivacyOptionsForm((FormError? formError) async {
+        if (formError != null) {
+          debugPrint('⚠️ AdMob UMP privacyOptions error: ${formError.message}');
+        }
+        try {
+          _canRequestAds = await ConsentInformation.instance.canRequestAds();
+          if (_canRequestAds && !_sdkInitialized) {
+            await MobileAds.instance.initialize();
+            _sdkInitialized = true;
+            loadRewardedAd();
+          }
+        } catch (_) {}
+        if (!completer.isCompleted) completer.complete();
+      });
+      await completer.future.timeout(
+        const Duration(seconds: 15),
+        onTimeout: () {
+          if (!completer.isCompleted) completer.complete();
+        },
+      );
+    } catch (e) {
+      debugPrint('⚠️ AdMob UMP showPrivacyOptionsForm exception: $e');
     }
   }
 
@@ -99,6 +145,18 @@ class AdMobService {
     if (onLoaded != null) _pendingOnLoaded.add(onLoaded);
     if (onFailed != null) _pendingOnFailed.add(onFailed);
     if (_isAdLoading) return;
+
+    if (!_canRequestAds || !_sdkInitialized) {
+      final err = LoadAdError(-2, 'AdMobService',
+          'Consentement publicitaire non accordé ou SDK non initialisé', null);
+      final failedCbs = List<Function(LoadAdError)>.from(_pendingOnFailed);
+      _pendingOnLoaded.clear();
+      _pendingOnFailed.clear();
+      for (final cb in failedCbs) {
+        cb(err);
+      }
+      return;
+    }
 
     final unitId = rewardedAdUnitId;
     if (unitId.isEmpty) {
@@ -210,32 +268,37 @@ class AdMobService {
     }
 
     // Afficher un loader pendant le chargement rapide
+    BuildContext? dialogContext;
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (_) => Center(
-        child: Card(
-          color: Colors.white,
-          shape: const RoundedRectangleBorder(
-              borderRadius: BorderRadius.all(Radius.circular(16))),
-          child: Padding(
-            padding:
-                const EdgeInsets.symmetric(horizontal: 28.0, vertical: 20.0),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const CircularProgressIndicator(color: Color(0xFF2E7D32)),
-                const SizedBox(height: 16),
-                Text(
-                  'adLoading'.tr,
-                  style: const TextStyle(
-                      fontWeight: FontWeight.bold, fontSize: 14),
-                ),
-              ],
+      useRootNavigator: true,
+      builder: (ctx) {
+        dialogContext = ctx;
+        return Center(
+          child: Card(
+            color: Colors.white,
+            shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.all(Radius.circular(16))),
+            child: Padding(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 28.0, vertical: 20.0),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const CircularProgressIndicator(color: Color(0xFF2E7D32)),
+                  const SizedBox(height: 16),
+                  Text(
+                    'adLoading'.tr,
+                    style: const TextStyle(
+                        fontWeight: FontWeight.bold, fontSize: 14),
+                  ),
+                ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
 
     final completer = Completer<bool>();
@@ -255,8 +318,8 @@ class AdMobService {
       onTimeout: () => false,
     );
 
-    if (context.mounted && Navigator.canPop(context)) {
-      Navigator.pop(context); // Ferme le loader
+    if (dialogContext != null && dialogContext!.mounted) {
+      Navigator.of(dialogContext!, rootNavigator: true).pop(); // Ferme uniquement le loader
     }
 
     if (loaded && _rewardedAd != null) {

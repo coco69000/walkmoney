@@ -80,6 +80,8 @@ class IpGeoService {
               'country_code': data['country_code'],
               'city': data['city'],
               'country': data['country'],
+              'latitude': data['latitude'],
+              'longitude': data['longitude'],
             };
             _memoryCache = normalized;
             await prefs.setString(_prefKeyData, json.encode(normalized));
@@ -125,9 +127,12 @@ class IpGeoService {
   static Future<String> getCountryCode({String fallback = "FR"}) async {
     final geo = await getGeoData();
     if (geo != null) {
-      final code = geo['country_code'] ?? geo['country'];
-      if (code != null && code.toString().trim().isNotEmpty) {
-        return code.toString().trim().toUpperCase();
+      final rawCode = geo['country_code'] ?? geo['country'];
+      if (rawCode != null) {
+        final code = rawCode.toString().trim().toUpperCase();
+        if (code.length == 2 && RegExp(r'^[A-Z]{2}$').hasMatch(code)) {
+          return code;
+        }
       }
     }
     return fallback;
