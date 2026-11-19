@@ -1,70 +1,60 @@
-import 'dart:math' as gmaps_utils show Point;
-import 'package:cloud_functions/cloud_functions.dart';
-import 'package:flutter/foundation.dart'
-    show kIsWeb, kDebugMode; // Pour détecter si on est sur le Web / debug
-import 'package:flutter/services.dart'; // Pour MethodChannel
-import 'dart:io'; // Pour Platform
-import 'package:google_maps_utils/google_maps_utils.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
-import 'dart:math' as math;
 import 'dart:math';
-// MODIFIÉ: Alias pour éviter les conflits de noms.
-import 'package:google_maps_utils/google_maps_utils.dart' as gmaps_utils
-    show Point, PolyUtils;
+import 'dart:math' as math;
+import 'dart:math' as gmaps_utils show Point;
+import 'dart:ui' as ui;
+
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:firebase_app_check/firebase_app_check.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_auth/firebase_auth.dart' as fb_auth;
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show kIsWeb, kDebugMode;
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart'
-    hide Priority; // <--- AJOUT POUR LE TICKER VSYNC
+import 'package:flutter/scheduler.dart' hide Priority;
 import 'package:flutter/services.dart';
+import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:get/get.dart';
-import 'app_translations.dart';
-import 'l10n/app_localizations.dart';
 import 'package:google_directions_api/google_directions_api.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:google_generative_ai/google_generative_ai.dart';
+import 'package:google_maps_utils/google_maps_utils.dart';
+import 'package:google_maps_utils/google_maps_utils.dart' as gmaps_utils
+    show Point, PolyUtils;
 import 'package:http/http.dart' as http;
-import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart' as latlong;
+import 'package:maplibre_gl/maplibre_gl.dart';
+import 'package:maps_toolkit/maps_toolkit.dart' as toolkit;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:url_launcher/url_launcher.dart';
-import 'package:maps_toolkit/maps_toolkit.dart' as toolkit;
-import 'package:firebase_auth/firebase_auth.dart' as fb_auth;
-import 'firebase_options.dart';
-import 'dart:async';
-import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:cached_network_image/cached_network_image.dart';
-import 'package:latlong2/latlong.dart' as latlong;
-// --- CONSTANTES MISES À JOUR ---
-import 'package:shared_preferences/shared_preferences.dart';
-// --- SERVICE OSRM (NOUVEAU) ---
-// --- SERVICES ---
-import 'package:flutter_background_service/flutter_background_service.dart';
-import 'package:flutter_local_notifications/flutter_local_notifications.dart'; // IMPORTANT POUR LA NOTIF
-import 'package:google_generative_ai/google_generative_ai.dart';
-import 'auth_screen.dart';
-import 'package:sensors_plus/sensors_plus.dart'; // ← AJOUTER CETTE LIGNE
 import 'package:purchases_flutter/purchases_flutter.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'ip_geo_service.dart';
+import 'package:sensors_plus/sensors_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
+
 import 'admob_service.dart';
+import 'app_translations.dart';
+import 'auth_screen.dart';
+import 'firebase_options.dart';
+import 'ip_geo_service.dart';
+import 'l10n/app_localizations.dart';
 
 /// Helper pour sécuriser le stockage local anti-triche via Android Keystore / iOS Keychain
 class SecureBgStorage {
@@ -714,18 +704,14 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
   Future<void> defineHomeAddress(String address, LatLng coordinates) async {
     try {
-      String userId = FirebaseAuth.instance.currentUser!.uid;
-
-      // 1. Sauvegarde Firebase (Cloud) avec timestamp de modification
-      await FirebaseFirestore.instance.collection('users').doc(userId).update({
-        'home_address_string': address,
-        'home_address_coordinates': {
-          'latitude': coordinates.latitude,
-          'longitude': coordinates.longitude
-        },
-        'last_address_update_time':
-            FieldValue.serverTimestamp(), // Restriction 1 fois/an
-        'updated_at': FieldValue.serverTimestamp(),
+      // 1. Sauvegarde sécurisée via Cloud Function (respecte la limite 1x/an côté serveur)
+      final callable =
+          FirebaseFunctions.instance.httpsCallable('updateHomeAddress');
+      await callable.call({
+        'address': address,
+        'latitude': coordinates.latitude,
+        'longitude': coordinates.longitude,
+        'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
       });
 
       // 2. Sauvegarde Locale pour le Background Service (CRUCIAL)
@@ -733,11 +719,10 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       await prefs.setDouble('user_home_lat', coordinates.latitude);
       await prefs.setDouble('user_home_lng', coordinates.longitude);
 
-      // Mettre à jour le profil localement si nécessaire
       Get.snackbar('success'.tr, 'homeAddressSet'.tr,
           backgroundColor: Colors.green, colorText: Colors.white);
     } catch (e) {
-      Get.snackbar('error'.tr, "${'cannotSaveHomeAddress'.tr}: $e",
+      Get.snackbar('error'.tr, "${'cannotSaveHomeAddress'.tr}: ${cleanErrorMessage(e)}",
           backgroundColor: Colors.red, colorText: Colors.white);
     }
   }
@@ -879,18 +864,29 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
     }
 
     // 4. Estimer le temps restant selon le mode de transport
-    double speedKmh = 5.0; // Marche par défaut
     String modeStr = currentTravelMode.value.toString().toLowerCase();
+    double remainingSeconds;
 
-    if (modeStr.contains('driving'))
-      speedKmh = 40.0;
-    else if (modeStr.contains('bicycling') || modeStr.contains('cycling'))
-      speedKmh = 15.0;
-    else if (modeStr.contains('transit'))
-      speedKmh = 30.0; // Vitesse moyenne bus/métro
-
-    double speedMps = speedKmh / 3.6;
-    double remainingSeconds = remainingDistanceMeters / speedMps;
+    if (modeStr.contains('transit') &&
+        activeRouteRawDurationSeconds.value > 0 &&
+        _cumulativeRouteDist.isNotEmpty &&
+        _cumulativeRouteDist.last > 0) {
+      // Préserver l'horaire réel Google Transit (arrêts + correspondances + marche)
+      final double progressRatio =
+          (remainingDistanceMeters / _cumulativeRouteDist.last).clamp(0.0, 1.0);
+      remainingSeconds = activeRouteRawDurationSeconds.value * progressRatio;
+    } else {
+      double speedKmh = 5.0; // Marche par défaut
+      if (modeStr.contains('driving')) {
+        speedKmh = 40.0;
+      } else if (modeStr.contains('bicycling') || modeStr.contains('cycling')) {
+        speedKmh = 15.0;
+      } else if (modeStr.contains('transit')) {
+        speedKmh = 20.0;
+      }
+      double speedMps = speedKmh / 3.6;
+      remainingSeconds = remainingDistanceMeters / speedMps;
+    }
 
     // 5. Mettre à jour le texte du temps
     int mins = (remainingSeconds / 60).round();
@@ -2214,6 +2210,12 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
     destination.value = name;
     destinationCoordinates = coords;
     if (mode != null) currentTravelMode.value = normalizeTravelMode(mode);
+    try {
+      if (Get.isRegistered<SpeedController>()) {
+        Get.find<SpeedController>()
+            .setExpectedTravelMode(currentTravelMode.value);
+      }
+    } catch (_) {}
     isNavigatingToStore.value = isStore;
     mapStatus.value = Constants.route;
     arrived.value = false;
@@ -2545,6 +2547,8 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
         walkingRouteSourceId, {"type": "FeatureCollection", "features": []});
     await _setSafeGeoJsonSource(
         destSourceId, {"type": "FeatureCollection", "features": []});
+    await _setSafeGeoJsonSource(
+        radiusSourceId, {"type": "FeatureCollection", "features": []});
 
     stopFluidNavigation();
     _movementController?.stop();
@@ -2668,6 +2672,8 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 class NavigationController extends GetxController {
   StreamSubscription? _bgArrivalSub;
   StreamSubscription? _bgCheatSub;
+  bool _pendingForegroundArrivalRecap = false;
+  String? activeStoreId;
 
   @override
   void onInit() {
@@ -2675,11 +2681,18 @@ class NavigationController extends GetxController {
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
       _bgArrivalSub =
           FlutterBackgroundService().on('bg_arrival_detected').listen((event) {
-        SharedPreferences.getInstance()
-            .then((prefs) => prefs.remove('bg_pending_arrival_json'));
         if (!homeController.arrived.value) {
-          homeController.arrived.value = true;
-          _finishTripWithRecap();
+          final isResumed =
+              WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+          if (isResumed) {
+            SharedPreferences.getInstance()
+                .then((prefs) => prefs.remove('bg_pending_arrival_json'));
+            homeController.arrived.value = true;
+            _finishTripWithRecap();
+          } else {
+            // L'app est en arrière-plan : différer l'affichage des dialogues au retour en foreground
+            _pendingForegroundArrivalRecap = true;
+          }
         }
       });
       _bgCheatSub =
@@ -2696,6 +2709,30 @@ class NavigationController extends GetxController {
           );
         }
       });
+    }
+  }
+
+  /// Appelé au retour au premier plan (AppLifecycleState.resumed) pour traiter une arrivée détectée en pause
+  void flushPendingForegroundArrival() {
+    if (_pendingForegroundArrivalRecap && !homeController.arrived.value) {
+      _pendingForegroundArrivalRecap = false;
+      SharedPreferences.getInstance()
+          .then((prefs) => prefs.remove('bg_pending_arrival_json'));
+      homeController.arrived.value = true;
+      _finishTripWithRecap();
+    }
+  }
+
+  /// Met en pause ou reprend le stream GPS premier plan pour éviter le double GPS en arrière-plan
+  void pauseForegroundPositionStream() {
+    if (positionStream != null && !positionStream!.isPaused) {
+      positionStream!.pause();
+    }
+  }
+
+  void resumeForegroundPositionStream() {
+    if (positionStream != null && positionStream!.isPaused) {
+      positionStream!.resume();
     }
   }
 
@@ -2723,8 +2760,11 @@ class NavigationController extends GetxController {
   var gpsProcessingMs = 0.obs; // Temps que met le code à s'exécuter
   DateTime? _lastGpsReceiveTime;
 
-// ── VARIABLES DÉVIATION DE ROUTE ──────────────────────────────────────────
-  double _cumulatedDeviationMeters = 0.0;
+// ── VARIABLES DÉVIATION DE ROUTE (Observables pour TransitStatusWidget) ────
+  final RxDouble _cumulatedDeviationMetersRx = 0.0.obs;
+  double get _cumulatedDeviationMeters => _cumulatedDeviationMetersRx.value;
+  set _cumulatedDeviationMeters(double v) =>
+      _cumulatedDeviationMetersRx.value = v;
   LatLng? _lastOnRoutePosition;
   DateTime? _lastOnRouteTime;
   bool _isDeviationDialogOpen = false;
@@ -2754,12 +2794,22 @@ class NavigationController extends GetxController {
   String? _lastCompletedTripId;
   LatLng? _tripStartPos;
 
-  // Variables spécifiques Arrêt de Bus
-  LatLng? _targetBusStopLocation;
+  // Variables spécifiques Arrêt de Bus (Observables pour TransitStatusWidget)
+  final Rxn<LatLng> _targetBusStopLocationRx = Rxn<LatLng>();
+  LatLng? get _targetBusStopLocation => _targetBusStopLocationRx.value;
+  set _targetBusStopLocation(LatLng? v) => _targetBusStopLocationRx.value = v;
+
   LatLng? _alightingBusStopLocation;
-  DateTime? _targetBusStopSchedule;
+
+  final Rxn<DateTime> _targetBusStopScheduleRx = Rxn<DateTime>();
+  DateTime? get _targetBusStopSchedule => _targetBusStopScheduleRx.value;
+  set _targetBusStopSchedule(DateTime? v) => _targetBusStopScheduleRx.value = v;
+
   DateTime? _busStopArrivalTime; // Ajout pour la détection d'arrêt de bus
-  bool _hasReachedBusStop = false;
+
+  final RxBool _hasReachedBusStopRx = false.obs;
+  bool get _hasReachedBusStop => _hasReachedBusStopRx.value;
+  set _hasReachedBusStop(bool v) => _hasReachedBusStopRx.value = v;
 
   // Variables lissage mouvement
   DateTime? _lastPositionTime;
@@ -2926,15 +2976,30 @@ class NavigationController extends GetxController {
             homeController.activeRouteRawDurationSeconds.value);
         if (activeChallenge?.id != null) {
           await prefs.setString('bg_active_challenge_id', activeChallenge!.id);
+          if (activeChallenge?.latitude != null &&
+              activeChallenge?.longitude != null) {
+            await prefs.setDouble(
+                'bg_active_poi_lat', (activeChallenge!.latitude as num).toDouble());
+            await prefs.setDouble(
+                'bg_active_poi_lng', (activeChallenge!.longitude as num).toDouble());
+          }
         } else {
           await prefs.remove('bg_active_challenge_id');
+          await prefs.remove('bg_active_poi_lat');
+          await prefs.remove('bg_active_poi_lng');
         }
         if (homeController.isNavigatingToStore.value &&
             homeController.destination.value.isNotEmpty) {
           await prefs.setString(
               'bg_active_store_name', homeController.destination.value);
+          if (activeStoreId != null && activeStoreId!.isNotEmpty) {
+            await prefs.setString('bg_active_store_id', activeStoreId!);
+          } else {
+            await prefs.remove('bg_active_store_id');
+          }
         } else {
           await prefs.remove('bg_active_store_name');
+          await prefs.remove('bg_active_store_id');
         }
       } else {
         _activeTripId = null;
@@ -3089,24 +3154,28 @@ class NavigationController extends GetxController {
 
   void setTargetTransitStop(LatLng location, DateTime? schedule,
       {LatLng? alightingLocation}) {
+    isOnBus.value = false;
     _targetBusStopLocation = location;
     _alightingBusStopLocation = alightingLocation;
     _targetBusStopSchedule = schedule;
     _hasReachedBusStop = false;
+    _busStopArrivalTime = null;
   }
 
   void clearTargetTransitStop() {
+    isOnBus.value = false;
     _targetBusStopLocation = null;
     _alightingBusStopLocation = null;
     _targetBusStopSchedule = null;
     _hasReachedBusStop = false;
+    _busStopArrivalTime = null;
   }
 
-  // Getters publics pour accéder aux états du transit (à partir des widgets)
-  LatLng? get targetBusStopLocation => _targetBusStopLocation;
-  DateTime? get targetBusStopSchedule => _targetBusStopSchedule;
-  bool get hasReachedBusStop => _hasReachedBusStop;
-  double get cumulatedDeviationMeters => _cumulatedDeviationMeters;
+  // Getters publics pour accéder aux états du transit (réactifs via Rx pour TransitStatusWidget)
+  LatLng? get targetBusStopLocation => _targetBusStopLocationRx.value;
+  DateTime? get targetBusStopSchedule => _targetBusStopScheduleRx.value;
+  bool get hasReachedBusStop => _hasReachedBusStopRx.value;
+  double get cumulatedDeviationMeters => _cumulatedDeviationMetersRx.value;
 
   void startNavigation() {
     navigateToDestination();
@@ -3418,8 +3487,8 @@ class NavigationController extends GetxController {
           _targetBusStopLocation!.latitude,
           _targetBusStopLocation!.longitude);
 
-      // Détection d'arrêt de bus et vérification horaire (retard / avance / bus manqué)
-      if (distanceToStop <= 15.0 && !_hasReachedBusStop && !_isScheduleDialogOpen) {
+      // Détection d'arrêt de bus (rayon urbain réaliste de 35m) et vérification horaire
+      if (distanceToStop <= 35.0 && !_hasReachedBusStop && !_isScheduleDialogOpen) {
         isOnBus.value = false;
         _busStopArrivalTime = DateTime.now();
         _checkBusStopArrivalLogic();
@@ -3428,7 +3497,7 @@ class NavigationController extends GetxController {
       // Détection du départ du bus
       if (_hasReachedBusStop &&
           !isOnBus.value &&
-          distanceToStop > 30.0 &&
+          distanceToStop > 45.0 &&
           currentSpeedKmh > 8.0) {
         isOnBus.value = true;
         _hasReachedBusStop = false;
@@ -3443,21 +3512,22 @@ class NavigationController extends GetxController {
         );
       }
 
-      // --- CORRECTION LOGIQUE RETARD BUS ---
+      // --- CORRECTION LOGIQUE RETARD BUS (évite la double alerte immédiate) ---
       if (_busStopArrivalTime != null &&
           _hasReachedBusStop &&
-          distanceToStop <= 15.0) {
+          distanceToStop <= 35.0) {
+        final int waitedAtStopSeconds =
+            DateTime.now().difference(_busStopArrivalTime!).inSeconds;
         bool isDelayed = false;
 
         if (_targetBusStopSchedule != null) {
-          // Le bus est en retard SI on a dépassé l'heure prévue de plus de 5 minutes
-          isDelayed =
-              DateTime.now().difference(_targetBusStopSchedule!).inSeconds >
-                  300;
+          // Ne montrer la modale bloquante qu'après au moins 5 min d'attente réelle à l'arrêt
+          // ET plus de 15 min de retard sur l'horaire prévu
+          isDelayed = waitedAtStopSeconds >= 300 &&
+              DateTime.now().difference(_targetBusStopSchedule!).inSeconds > 900;
         } else {
           // Fallback: 15 minutes d'attente minimum avant de le considérer en retard
-          isDelayed =
-              DateTime.now().difference(_busStopArrivalTime!).inSeconds > 900;
+          isDelayed = waitedAtStopSeconds > 900;
         }
 
         if (isDelayed) {
@@ -3478,7 +3548,7 @@ class NavigationController extends GetxController {
           rawPos.longitude,
           _alightingBusStopLocation!.latitude,
           _alightingBusStopLocation!.longitude);
-      if (distanceToAlight <= 25.0 && currentSpeedKmh < 8.0) {
+      if (distanceToAlight <= 35.0 && currentSpeedKmh < 8.0) {
         isOnBus.value = false;
         _alightingBusStopLocation = null;
         _busStopArrivalTime = DateTime.now();
@@ -3492,8 +3562,12 @@ class NavigationController extends GetxController {
       }
     }
 
-    // Détection d'écart du tracé (transit) — reste actif même après la montée dans le bus
+    // Détection d'écart du tracé (transit) — uniquement une fois à bord du bus et avec un fix GPS fiable (<= 35m)
+    final bool hasReliableTransitGps =
+        !position.accuracy.isNaN && position.accuracy <= 35.0;
     if (homeController.currentTravelMode.value == TravelMode.transit &&
+        isOnBus.value &&
+        hasReliableTransitGps &&
         _transitMonitor != null &&
         homeController.polylineCoordinates.isNotEmpty) {
       bool isOnRoute = _transitMonitor!.checkPosition(
@@ -3871,11 +3945,10 @@ class NavigationController extends GetxController {
         if (_highSpeedBurstStartTime == null)
           _highSpeedBurstStartTime = DateTime.now();
         Duration burst = DateTime.now().difference(_highSpeedBurstStartTime!);
-        // Tolérance plus longue en descente (dénivelé élevé)
+        // Montée (elevFactor < 0.95) = moins de tolérance (15s), plat/descente = plus de tolérance (30s)
         Duration toleranceDuration = elevFactor < 0.95
-            ? const Duration(
-                seconds: 30) // Montée = moins de tolérance sur dépassement
-            : const Duration(seconds: 20);
+            ? const Duration(seconds: 15)
+            : const Duration(seconds: 30);
         if (burst > toleranceDuration) {
           return _handleSpeedViolation(speedKmh, mode);
         }
@@ -3980,8 +4053,14 @@ class NavigationController extends GetxController {
       return true;
     }
 
-    // ── CAS : Mode Vélo, dépassement modéré → harmonisé avec elevFactor en descente ─
-    if (mode == TravelMode.bicycling && speed <= 80) {
+    // ── CAS : Mode Vélo, vitesse voiture (>70 km/h maintenu) → triche ────────
+    if (mode == TravelMode.bicycling && speed > 70) {
+      _triggerCarDetected();
+      return true;
+    }
+
+    // ── CAS : Mode Vélo, dépassement modéré (<= 70 km/h) → harmonisé avec elevFactor ─
+    if (mode == TravelMode.bicycling && speed <= 70) {
       final double bikeCarThreshold =
           math.max(60.0, 55.0 * _getElevationSpeedFactor() + 10.0);
       if (speed > bikeCarThreshold) {
@@ -3994,12 +4073,6 @@ class NavigationController extends GetxController {
         backgroundColor: Colors.orange.shade700,
       );
       return false;
-    }
-
-    // ── CAS : Mode Vélo, vitesse voiture (>70 km/h maintenu) → triche ────────
-    if (mode == TravelMode.bicycling && speed > 70) {
-      _triggerCarDetected();
-      return true;
     }
 
     // ── CAS : Vitesse absolument impossible (>80 km/h) ─────────────
@@ -4464,30 +4537,39 @@ class NavigationController extends GetxController {
     // CAS GOOGLE DIRECTIONS / TRANSIT (avec end_location, start_location)
     // ──────────────────────────────────────────────────────────────────
     if (!isOsrmRoute) {
-      // ── 1. Trouver l'étape la plus proche DEVANT nous (fenêtre limitée aux 3 prochaines étapes pour éviter les sauts en boucle) ──
-      int bestStep = _currentStepIndex;
-      double bestDist = double.maxFinite;
-      final int searchLimit = math.min(_currentStepIndex + 3, directions.length - 1);
-
-      for (int i = _currentStepIndex; i <= searchLimit; i++) {
-        final step = directions[i];
-        final endLoc = step['end_location'];
-        if (endLoc == null) continue;
-
-        double endLat = (endLoc['lat'] as num?)?.toDouble() ?? 0.0;
-        double endLng = (endLoc['lng'] as num?)?.toDouble() ?? 0.0;
-
-        double distToEnd = Geolocator.distanceBetween(
-            userPos.latitude, userPos.longitude, endLat, endLng);
-
-        if (distToEnd < bestDist) {
-          bestDist = distToEnd;
-          bestStep = i;
-        }
+      // ── 1. Progression séquentielle robuste (évite les sauts prématurés sur boucles / trajets en L) ──
+      int bestStep = _currentStepIndex.clamp(0, directions.length - 1);
+      final currentStep = directions[bestStep];
+      final currentEnd = currentStep['end_location'];
+      double distToCurrentEnd = double.maxFinite;
+      if (currentEnd != null) {
+        distToCurrentEnd = Geolocator.distanceBetween(
+          userPos.latitude,
+          userPos.longitude,
+          (currentEnd['lat'] as num?)?.toDouble() ?? 0.0,
+          (currentEnd['lng'] as num?)?.toDouble() ?? 0.0,
+        );
       }
 
-      if (bestDist < 20.0 && bestStep + 1 < directions.length) {
+      if (distToCurrentEnd < 30.0 && bestStep + 1 < directions.length) {
+        // L'utilisateur a atteint la fin de l'étape courante : passer à la suivante
         bestStep++;
+      } else if (bestStep + 1 < directions.length) {
+        // Ne sauter à l'étape suivante que si l'utilisateur est nettement dans le segment suivant
+        // (proche de son start_location ou end_location ET plus éloigné du start_location courant)
+        final nextStep = directions[bestStep + 1];
+        final nextEnd = nextStep['end_location'];
+        if (nextEnd != null) {
+          final double distToNextEnd = Geolocator.distanceBetween(
+            userPos.latitude,
+            userPos.longitude,
+            (nextEnd['lat'] as num?)?.toDouble() ?? 0.0,
+            (nextEnd['lng'] as num?)?.toDouble() ?? 0.0,
+          );
+          if (distToNextEnd < 25.0 && distToNextEnd < distToCurrentEnd) {
+            bestStep++;
+          }
+        }
       }
 
       // ── 3. Snackbars de transition lors du changement d'étape ───────
@@ -5398,16 +5480,18 @@ class NavigationController extends GetxController {
     independentStayStream?.cancel();
     independentStayTimer?.cancel();
 
-    // 1. Minuteur périodique (1 seconde) garantissant le décompte même si l'utilisateur est parfaitement immobile
+    // 1. Minuteur périodique (1 seconde) — UNIQUE source de décompte (évite le double décompte 2x trop rapide)
     independentStayTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!isStayTimerActive.value) return;
       if (isUserInStayZone.value) {
         int now = DateTime.now().millisecondsSinceEpoch;
-        int elapsedSinceLast = _lastInZoneTimestamp != null
-            ? ((now - _lastInZoneTimestamp!) / 1000).floor()
-            : 1;
-        if (elapsedSinceLast < 1) elapsedSinceLast = 1;
-        _lastInZoneTimestamp = now;
+        if (_lastInZoneTimestamp == null) {
+          _lastInZoneTimestamp = now;
+          return;
+        }
+        int elapsedSinceLast = ((now - _lastInZoneTimestamp!) / 1000).floor();
+        if (elapsedSinceLast <= 0) return;
+        _lastInZoneTimestamp = _lastInZoneTimestamp! + (elapsedSinceLast * 1000);
 
         int remaining = staySecondsRemaining.value - elapsedSinceLast;
         if (remaining < 0) remaining = 0;
@@ -5427,7 +5511,7 @@ class NavigationController extends GetxController {
       }
     });
 
-    // 2. Flux GPS indépendant
+    // 2. Flux GPS indépendant (met uniquement à jour isUserInStayZone sans décrémenter en double)
     independentStayStream = Geolocator.getPositionStream(
       locationSettings: LocationSettings(
           accuracy: LocationAccuracy.bestForNavigation,
@@ -5445,27 +5529,9 @@ class NavigationController extends GetxController {
         _showStayChallengeNotification(
             'backInZone'.tr, 'timerResumes'.tr);
       } else if (!isNowInZone && wasInZone) {
+        _lastInZoneTimestamp = null;
         _showStayChallengeNotification(
             '⚠️ ' + 'outOfZoneWarning'.tr, 'returnToContinueChallenge'.tr);
-      }
-
-      // Synchronisation au point GPS si dans la zone
-      if (isUserInStayZone.value && _lastInZoneTimestamp != null) {
-        int now = DateTime.now().millisecondsSinceEpoch;
-        int delta = ((now - _lastInZoneTimestamp!) / 1000).floor();
-        if (delta > 0) {
-          _lastInZoneTimestamp = now;
-          int remaining = staySecondsRemaining.value - delta;
-          if (remaining < 0) remaining = 0;
-
-          if (staySecondsRemaining.value != remaining) {
-            staySecondsRemaining.value = remaining;
-          }
-
-          if (remaining <= 0) {
-            _completeStayChallenge(challenge);
-          }
-        }
       }
     });
   }
@@ -5566,10 +5632,11 @@ class TransitMonitor {
   final Function(String) onWarning;
   final Function()? onBackOnRoute;
   TransitIssue _lastWarningSent = TransitIssue.none;
+  DateTime? _parallelWalkStart;
 
   TransitMonitor({required this.onWarning, this.onBackOnRoute});
 
-  // ✅ AJOUT DU PARAMÈTRE currentSpeedKmh
+  // ✅ Vérification tracé + anti-exploit trottoir parallèle (sur le tracé à allure piéton prolongée)
   bool checkPosition(
       LatLng userPosition, List<LatLng> routePolyline, double currentSpeedKmh) {
     // 1. Tolérance urbaine réaliste de 50m (précision GPS 15-40m + tracés Google Transit simplifiés)
@@ -5581,38 +5648,41 @@ class TransitMonitor {
         false,
         50.0);
 
-    // 2. 🔥 ANTI-EXPLOIT TROTTOIR PARALLÈLE
-    if (!isOnRoute) {
-      // Si l'utilisateur est hors route ET qu'il se déplace à une vitesse de marcheur (entre 1 et 8 km/h)
-      // Alors il n'est pas dans le bus, il marche à côté.
-      if (currentSpeedKmh > 1.0 && currentSpeedKmh < 8.0) {
-        if (_lastWarningSent != TransitIssue.offRoute) {
-          onWarning(
-              "⚠️ ${'parallelWalkingTransitWarning'.tr}");
-          _lastWarningSent = TransitIssue.offRoute;
+    // 2. 🔥 ANTI-EXPLOIT TROTTOIR PARALLÈLE (uniquement lorsque sur le tracé à vitesse de marche soutenue > 90s)
+    if (isOnRoute) {
+      if (currentSpeedKmh >= 2.0 && currentSpeedKmh <= 7.5) {
+        _parallelWalkStart ??= DateTime.now();
+        if (DateTime.now().difference(_parallelWalkStart!).inSeconds >= 90) {
+          if (_lastWarningSent != TransitIssue.offRoute) {
+            onWarning("⚠️ ${'parallelWalkingTransitWarning'.tr}");
+            _lastWarningSent = TransitIssue.offRoute;
+          }
+          return false;
         }
-        return false; // Retourne false pour déclencher le timer de triche de 60s
+      } else {
+        _parallelWalkStart = null;
       }
-    }
 
-    // 3. Logique d'avertissement standard
-    if (!isOnRoute) {
-      if (_lastWarningSent != TransitIssue.offRoute) {
-        onWarning('transitDeviatedWarning'.tr);
-        _lastWarningSent = TransitIssue.offRoute;
-      }
-    } else {
       if (_lastWarningSent == TransitIssue.offRoute) {
         _lastWarningSent = TransitIssue.none;
         onBackOnRoute?.call();
       }
+      return true;
     }
 
-    return isOnRoute;
+    // 3. Hors itinéraire
+    _parallelWalkStart = null;
+    if (_lastWarningSent != TransitIssue.offRoute) {
+      onWarning('transitDeviatedWarning'.tr);
+      _lastWarningSent = TransitIssue.offRoute;
+    }
+
+    return false;
   }
 
   void reset() {
     _lastWarningSent = TransitIssue.none;
+    _parallelWalkStart = null;
   }
 
   void dispose() {
@@ -7284,10 +7354,25 @@ class UserProfile {
       username: data['username'] as String? ?? 'Utilisateur Anonyme',
       currentLevel:
           _parseFirestoreInt(data['current_level'], 1, 'current_level'),
-      nextLevelBoost: _parseFirestoreDouble(
-          statsData?['next_level_boost'] ?? data['next_level_boost'],
-          1.0,
-          'next_level_boost'),
+      nextLevelBoost: () {
+        final rawBoost = _parseFirestoreDouble(
+            statsData?['next_level_boost'] ?? data['next_level_boost'],
+            1.0,
+            'next_level_boost');
+        final lastLoginTs = (statsData?['last_login_date'] ??
+            data['last_login_date']) as Timestamp?;
+        if (rawBoost > 1.0 && lastLoginTs != null) {
+          final nowUtc = DateTime.now().toUtc();
+          final todayUtc = DateTime.utc(nowUtc.year, nowUtc.month, nowUtc.day);
+          final lastDate = lastLoginTs.toDate().toUtc();
+          final lastUtc =
+              DateTime.utc(lastDate.year, lastDate.month, lastDate.day);
+          if (todayUtc.difference(lastUtc).inDays > 1) {
+            return 1.0;
+          }
+        }
+        return rawBoost;
+      }(),
       updatedAt: data['updated_at'] as Timestamp?,
       homeAddressString: data['home_address_string'] as String?,
       homeAddressCoordinates:
@@ -8431,10 +8516,18 @@ void onBackgroundServiceStart(ServiceInstance service) async {
     return {'lat': ax + t * (bx - ax), 'lng': ay + t * (by - ay)};
   }
 
+  // Initialisation unique du plugin de notifications dans cet isolat background
+  final FlutterLocalNotificationsPlugin bgNotificationsPlugin =
+      FlutterLocalNotificationsPlugin();
+  try {
+    const InitializationSettings bgInitSettings = InitializationSettings(
+      android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+    );
+    await bgNotificationsPlugin.initialize(bgInitSettings);
+  } catch (_) {}
+
   // Notifier l'utilisateur pour le forcer à ouvrir l'appli (remplace la popup)
   Future<void> _showBackgroundWarning(String title, String body) async {
-    final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
-        FlutterLocalNotificationsPlugin();
     const AndroidNotificationDetails androidDetails =
         AndroidNotificationDetails(
       'walkmoney_warning_channel',
@@ -8443,7 +8536,7 @@ void onBackgroundServiceStart(ServiceInstance service) async {
       priority: Priority.high,
       icon: '@mipmap/ic_launcher',
     );
-    await flutterLocalNotificationsPlugin.show(
+    await bgNotificationsPlugin.show(
         999, title, body, const NotificationDetails(android: androidDetails));
   }
 
@@ -8628,7 +8721,7 @@ void onBackgroundServiceStart(ServiceInstance service) async {
           position.longitude,
         );
         double dtSeconds =
-            position.timestamp.difference(_lastNavTime!).inMilliseconds /
+            position.timestamp.toUtc().difference(_lastNavTime!.toUtc()).inMilliseconds /
                 1000.0;
         // Ne calculer que si le delta temps est cohérent (> 0.5s)
         if (dtSeconds > 0.5) {
@@ -8705,26 +8798,32 @@ void onBackgroundServiceStart(ServiceInstance service) async {
               await triggerBgCheat('vehicle_speed_violation');
               return;
             }
-          } else if (speedKmh > MAX_WALK_SPEED_KMH) {
+          } else if (speedKmh > maxSpeedWalk) {
             bgCarSpeedHits.clear();
-            // CORRECTION 2 : Absence de Pop-up -> Notification + Pause (sans .tr car isolat séparé)
+            if (bgHighSpeedBurstStartTime == null) {
+              bgHighSpeedBurstStartTime = DateTime.now();
+              await SecureBgStorage.setInt('bg_high_speed_burst_start',
+                  bgHighSpeedBurstStartTime!.millisecondsSinceEpoch);
+            }
+            final int burstSeconds =
+                DateTime.now().difference(bgHighSpeedBurstStartTime!).inSeconds;
+
             if (speedKmh <= WARNING_SPEED_THRESHOLD_KMH) {
-              _showBackgroundWarning(
-                  isEnBg ? "High speed detected ⚠️" : "Vitesse élevée détectée ⚠️",
-                  isEnBg
-                      ? "You are moving fast (${speedKmh.toStringAsFixed(0)} km/h). Are you cycling? Switch to Bike mode in the app."
-                      : "Vous avancez vite (${speedKmh.toStringAsFixed(0)} km/h). Êtes-vous à vélo ? Basculez en mode Vélo dans l'app.");
+              if (burstSeconds <= 5) {
+                _showBackgroundWarning(
+                    isEnBg ? "High speed detected ⚠️" : "Vitesse élevée détectée ⚠️",
+                    isEnBg
+                        ? "You are moving fast (${speedKmh.toStringAsFixed(0)} km/h). Are you cycling? Switch to Bike mode in the app."
+                        : "Vous avancez vite (${speedKmh.toStringAsFixed(0)} km/h). Êtes-vous à vélo ? Basculez en mode Vélo dans l'app.");
+              }
+              // Même en arrière-plan, bloquer si vitesse > maxSpeedWalk maintenue > 25s
+              if (burstSeconds > 25) {
+                await triggerBgCheat('speed_violation_burst');
+                return;
+              }
             } else {
               // Si > 60km/h pendant plus de 15s en marchant (Grosse triche)
-              if (bgHighSpeedBurstStartTime == null) {
-                bgHighSpeedBurstStartTime = DateTime.now();
-                await SecureBgStorage.setInt('bg_high_speed_burst_start',
-                    bgHighSpeedBurstStartTime!.millisecondsSinceEpoch);
-              }
-              if (DateTime.now()
-                      .difference(bgHighSpeedBurstStartTime!)
-                      .inSeconds >
-                  15) {
+              if (burstSeconds > 15) {
                 await triggerBgCheat('speed_violation_burst');
                 return;
               }
@@ -8740,8 +8839,8 @@ void onBackgroundServiceStart(ServiceInstance service) async {
               await SecureBgStorage.setInt('bg_high_speed_burst_start',
                   bgHighSpeedBurstStartTime!.millisecondsSinceEpoch);
             }
-            int tolerance =
-                elevFactor < 0.95 ? 30 : 20; // Plus tolérant en descente
+            // Montée (elevFactor < 0.95) = moins de tolérance (15s), plat/descente = plus de tolérance (30s)
+            int tolerance = elevFactor < 0.95 ? 15 : 30;
             if (DateTime.now()
                     .difference(bgHighSpeedBurstStartTime!)
                     .inSeconds >
@@ -8785,9 +8884,11 @@ void onBackgroundServiceStart(ServiceInstance service) async {
           }
         }
 
-        // CORRECTION 4 : Triche spécifique aux Transports en commun (tolérance urbaine 55m / 90s)
+        // CORRECTION 4 : Triche spécifique aux Transports en commun (tolérance urbaine 55m / 90s, uniquement si GPS fiable <= 35m)
         if (modeStr == 'transit') {
-          if (minDistToRoute > 55.0) {
+          final bool reliableBgFix =
+              !position.accuracy.isNaN && position.accuracy <= 35.0;
+          if (reliableBgFix && minDistToRoute > 55.0) {
             if (bgTransitOffRouteSince == null) {
               bgTransitOffRouteSince = DateTime.now();
               await SecureBgStorage.setInt('bg_transit_off_route_since',
@@ -8798,7 +8899,7 @@ void onBackgroundServiceStart(ServiceInstance service) async {
               await triggerBgCheat('transit_off_route');
               return;
             }
-          } else {
+          } else if (minDistToRoute <= 55.0) {
             bgTransitOffRouteSince = null;
             await SecureBgStorage.remove('bg_transit_off_route_since');
           }
@@ -8860,6 +8961,8 @@ void onBackgroundServiceStart(ServiceInstance service) async {
             final pendingTripId = prefs.getString('bg_active_trip_id');
             final pendingChallengeId = prefs.getString('bg_active_challenge_id');
             final pendingStoreId = prefs.getString('bg_active_store_id');
+            final pendingPoiLat = prefs.getDouble('bg_active_poi_lat');
+            final pendingPoiLng = prefs.getDouble('bg_active_poi_lng');
             final pendingGain = prefs.getInt('bg_estimated_gain') ?? 0;
             final pendingDist = prefs.getDouble('bg_estimated_distance') ?? 0.0;
             final pendingDur = bgElapsedSec.toDouble();
@@ -8869,6 +8972,8 @@ void onBackgroundServiceStart(ServiceInstance service) async {
                 'tripId': pendingTripId,
                 'challengeId': pendingChallengeId,
                 'storeId': pendingStoreId,
+                'poiLat': pendingPoiLat,
+                'poiLng': pendingPoiLng,
                 'gain': pendingGain,
                 'distanceMeters': pendingDist,
                 'durationSeconds': pendingDur,
@@ -8904,7 +9009,7 @@ void onBackgroundServiceStart(ServiceInstance service) async {
       });
 
       _lastNavPosition = LatLng(position.latitude, position.longitude);
-      _lastNavTime = DateTime.now();
+      _lastNavTime = DateTime.now().toUtc();
     } catch (e) {
       print('[BG] Erreur navigation: $e');
     }
@@ -8938,6 +9043,7 @@ void onBackgroundServiceStart(ServiceInstance service) async {
             : LocationAccuracy.medium,
         distanceFilter: isNavigating ? 15 : 20,
         pauseLocationUpdatesAutomatically: !isNavigating,
+        allowBackgroundLocationUpdates: isNavigating,
         activityType: isNavigating ? ActivityType.fitness : ActivityType.other,
       );
     } else {
@@ -8977,23 +9083,28 @@ void onBackgroundServiceStart(ServiceInstance service) async {
   service.on('start_navigation_tracking').listen((event) async {
     startBackgroundTracking(true);
 
-    bgRecentSpeeds.clear();
-    bgTransitOffRouteSince = null;
-    bgCumulatedDeviationMeters = 0.0;
-    bgLastOnRoutePosition = null;
-    bgHighSpeedBurstStartTime = null;
+    // Ne réinitialiser les compteurs anti-triche QUE lors d'un NOUVEAU trajet (reset_counters == true),
+    // jamais lors d'un simple passage en arrière-plan (empêche l'exploit de remise à zéro).
+    final bool shouldResetCounters = event?['reset_counters'] == true;
+    if (shouldResetCounters) {
+      bgRecentSpeeds.clear();
+      bgTransitOffRouteSince = null;
+      bgCumulatedDeviationMeters = 0.0;
+      bgLastOnRoutePosition = null;
+      bgHighSpeedBurstStartTime = null;
 
-    final prefs = await SharedPreferences.getInstance();
-    await SecureBgStorage.remove('bg_cumulated_deviation');
-    await SecureBgStorage.remove('bg_high_speed_burst_start');
-    await SecureBgStorage.remove('bg_transit_off_route_since');
-    await SecureBgStorage.remove('bg_recent_speeds');
-    await prefs.remove('bg_cumulated_deviation');
-    await prefs.remove('bg_recent_speeds');
-    await prefs.remove('bg_high_speed_burst_start');
-    await prefs.remove('bg_transit_off_route_since');
+      final prefs = await SharedPreferences.getInstance();
+      await SecureBgStorage.remove('bg_cumulated_deviation');
+      await SecureBgStorage.remove('bg_high_speed_burst_start');
+      await SecureBgStorage.remove('bg_transit_off_route_since');
+      await SecureBgStorage.remove('bg_recent_speeds');
+      await prefs.remove('bg_cumulated_deviation');
+      await prefs.remove('bg_recent_speeds');
+      await prefs.remove('bg_high_speed_burst_start');
+      await prefs.remove('bg_transit_off_route_since');
+    }
 
-    print('[BG] Navigation démarrée (surveillance accrue)');
+    print('[BG] Navigation démarrée (surveillance accrue, reset=$shouldResetCounters)');
   });
 
   service.on('stop_navigation_tracking').listen((event) async {
@@ -10918,19 +11029,25 @@ class _MainScreenControllerState extends State<MainScreenController>
       });
       if (_homeController.mapStatus.value == Constants.onDestination) {
         FlutterBackgroundService().invoke('pause_navigation_tracking');
+        _navigationController.resumeForegroundPositionStream();
       }
+      // Traiter une éventuelle arrivée détectée pendant que l'app était en arrière-plan
+      _navigationController.flushPendingForegroundArrival();
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden) {
       SharedPreferences.getInstance()
           .then((prefs) => prefs.setBool('is_app_in_foreground', false));
       if (_homeController.mapStatus.value == Constants.onDestination) {
+        // Mettre en pause le flux GPS premier plan pour éviter le double GPS (batterie x2 + conflits)
+        _navigationController.pauseForegroundPositionStream();
         final TravelMode navMode = _homeController.currentTravelMode.value;
         final String bgModeStr = navMode == TravelMode.transit
             ? 'transit'
             : (navMode == TravelMode.bicycling ? 'bicycling' : 'walking');
         FlutterBackgroundService().invoke('start_navigation_tracking', {
           'travel_mode': bgModeStr,
+          'reset_counters': false,
         });
       }
     }
@@ -11059,6 +11176,16 @@ class _MainScreenControllerState extends State<MainScreenController>
         if (mounted) {
           setState(() => _userProfile = updatedProfile);
           _userProfileNotifier.value = updatedProfile;
+        }
+
+        // Resynchroniser les coordonnées du domicile dans SharedPreferences pour checkHomeDistance (réinstallation / changement de téléphone)
+        if (updatedProfile.homeAddressCoordinates != null) {
+          SharedPreferences.getInstance().then((prefs) {
+            prefs.setDouble('user_home_lat',
+                updatedProfile.homeAddressCoordinates!.latitude);
+            prefs.setDouble('user_home_lng',
+                updatedProfile.homeAddressCoordinates!.longitude);
+          }).catchError((_) {});
         }
 
         // Synchroniser et rattraper les badges rétroactivement depuis le serveur
@@ -11191,6 +11318,10 @@ class _MainScreenControllerState extends State<MainScreenController>
       final String? tripId = data['tripId']?.toString();
       final String? challengeId = data['challengeId']?.toString();
       final String? storeId = data['storeId']?.toString();
+      final double? arrivalLat = (data['lat'] as num?)?.toDouble();
+      final double? arrivalLng = (data['lng'] as num?)?.toDouble();
+      final double? poiLat = (data['poiLat'] as num?)?.toDouble();
+      final double? poiLng = (data['poiLng'] as num?)?.toDouble();
 
       if (storeId != null && storeId.isNotEmpty) {
         final pendingIds =
@@ -11201,7 +11332,16 @@ class _MainScreenControllerState extends State<MainScreenController>
         }
       }
 
-      if (gain > 0 && dist > 0) {
+      if (gain > 0 && (dist > 0 || challengeId != null)) {
+        final Map<String, double>? userLocationMap =
+            (arrivalLat != null && arrivalLng != null)
+                ? {'latitude': arrivalLat, 'longitude': arrivalLng}
+                : null;
+        final Map<String, double>? poiLocationMap =
+            (poiLat != null && poiLng != null)
+                ? {'latitude': poiLat, 'longitude': poiLng}
+                : null;
+
         await _addLame(
           gain,
           source: challengeId != null
@@ -11215,6 +11355,8 @@ class _MainScreenControllerState extends State<MainScreenController>
           distanceMeters: dist,
           durationSeconds: dur > 0 ? dur : 60.0,
           travelMode: mode,
+          userLocation: userLocationMap,
+          poiLocation: poiLocationMap,
         );
       }
     } catch (e) {
@@ -12698,6 +12840,7 @@ class _DefisScreenState extends State<DefisScreen> {
           "Zone mise à jour : ${pickedName ?? 'nouvelle position'} ($newUsed/$maxChanges)",
           backgroundColor: primaryGreen);
     }
+    locationCtrl.dispose();
   }
 
   void _showSnackBar(String message,
@@ -13145,8 +13288,15 @@ class _DefisScreenState extends State<DefisScreen> {
     return list;
   }
 
+  bool _pendingForceRefreshLocalPois = false;
+
   Future<void> _fetchLocalPoisAsChallenges({bool forceRefresh = false}) async {
-    if (_isLoadingLocalPois) return;
+    if (_isLoadingLocalPois) {
+      if (forceRefresh) {
+        _pendingForceRefreshLocalPois = true;
+      }
+      return;
+    }
     if (!mounted) return;
 
     if (forceRefresh) {
@@ -13401,6 +13551,10 @@ out center 20;
       }
     } finally {
       if (mounted) setState(() => _isLoadingLocalPois = false);
+      if (_pendingForceRefreshLocalPois && mounted) {
+        _pendingForceRefreshLocalPois = false;
+        Future.microtask(() => _fetchLocalPoisAsChallenges(forceRefresh: true));
+      }
     }
   }
 
@@ -14148,9 +14302,12 @@ class _DefisCardState extends State<DefisCard> {
     super.dispose();
   }
 
-  /// Lance le suivi de position pour le défi "rester sur place"
+  /// Lance le suivi de position pour le défi "rester sur place" (délégué à NavigationController pour survivre au scroll/changement d'onglet)
   void _startStayTracking() {
-    // Éviter le double timer si NavigationController exécute déjà le timer indépendant pour ce défi
+    if (widget.challenge.latitude == null ||
+        widget.challenge.longitude == null) {
+      return;
+    }
     if (widget.navigationController.isStayTimerActive.value &&
         widget.navigationController.stayChallenge?.id == widget.challenge.id) {
       _showSnackBar(
@@ -14160,76 +14317,25 @@ class _DefisCardState extends State<DefisCard> {
       );
       return;
     }
-    _stayPositionStream?.cancel();
-    if (_isStayTimerRunning) return;
-    if (widget.challenge.latitude != null &&
-        widget.challenge.longitude != null) {
-      widget.homeController.drawCircleOnMap(
-          LatLng(widget.challenge.latitude!, widget.challenge.longitude!),
-          15.0);
-    }
-    _stayPositionStream = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 2,
-      ),
-    ).listen((pos) {
-      if (!mounted) return;
-      if (widget.challenge.latitude == null) return;
-
-      double dist = Geolocator.distanceBetween(
-        pos.latitude,
-        pos.longitude,
-        widget.challenge.latitude!,
-        widget.challenge.longitude!,
-      );
-
-      bool inZone = dist <= 15.0;
-      if (inZone && !_isStayTimerRunning) {
-        setState(() {
-          _isInStayZone = true;
-          _isStayTimerRunning = true;
-        });
-        _stayTimer?.cancel();
-        _stayTimer = Timer.periodic(const Duration(seconds: 1), (t) {
-          if (!mounted) {
-            t.cancel();
-            return;
-          }
-          // Mettre en pause le décompte tant que l'utilisateur est hors de la zone
-          if (!_isInStayZone) return;
-
-          setState(() => _staySecondsElapsed++);
-
-          // CORRECTION : Défi complété !
-          if (_staySecondsElapsed >=
-              (widget.challenge.stayDurationSeconds ?? 180)) {
-            t.cancel();
-            _stayPositionStream?.cancel();
-            setState(() {
-              _isStayTimerRunning = false;
-            });
-
-            int nextStep = widget.challenge.currentStep + 1;
-            int total =
-                widget.challenge.visitCount ?? widget.challenge.totalSteps;
-            // CORRECTION : On vérifie si c'est la dernière étape pour changer le statut !
-            ChallengeStatus nextStatus = nextStep >= total
-                ? ChallengeStatus.completedPendingReward
-                : ChallengeStatus.inProgress;
-            widget.onAction(widget.challenge, nextStatus, newStep: nextStep);
-          }
-        });
-      } else if (inZone && _isStayTimerRunning && !_isInStayZone) {
-        setState(() {
-          _isInStayZone = true;
-        });
-      } else if (!inZone && _isStayTimerRunning && _isInStayZone) {
-        setState(() {
-          _isInStayZone = false;
-        });
+    widget.navigationController
+        .setOnChallengeDestinationReachedCallback((completedChallenge) {
+      if (completedChallenge is Challenge &&
+          completedChallenge.id == widget.challenge.id) {
+        int nextStep = widget.challenge.currentStep + 1;
+        int total =
+            widget.challenge.visitCount ?? widget.challenge.totalSteps;
+        ChallengeStatus nextStatus = nextStep >= total
+            ? ChallengeStatus.completedPendingReward
+            : ChallengeStatus.inProgress;
+        widget.onAction(widget.challenge, nextStatus, newStep: nextStep);
       }
     });
+    widget.navigationController.startIndependentStayTimer(widget.challenge);
+    _showSnackBar(
+      context,
+      "Décompte démarré (${widget.challenge.stayDurationSeconds ?? 180}s). Restez dans la zone !",
+      backgroundColor: Colors.teal,
+    );
   }
 
   void _showSnackBar(BuildContext context, String message,
@@ -14732,8 +14838,8 @@ class _DefisCardState extends State<DefisCard> {
               ],
               if (visitCount > 1)
                 _buildDetailRowDialog(
-                    "${'multiVisitMultiplier'.tr} (x$visitCount) :",
-                    "x$visitCount",
+                    "${'multiVisitMultiplier'.tr} ($visitCount visites) :",
+                    "x${2 * visitCount}",
                     valueColor: Colors.purple,
                     isBold: true),
               const Divider(height: 30),
@@ -15834,6 +15940,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           _activeChallenge = null;
           _activeStoreTrip = null;
         });
+        navigationController.activeChallenge = null;
+        navigationController.activeStoreId = null;
         navigationController.onStoreDestinationReached = null;
         homeController.isNavigatingToStore.value = false;
       }
@@ -16144,6 +16252,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     navigationController.activeChallenge = null;
     navigationController.activeWorkCommuteType = null;
+    navigationController.activeStoreId = tripData.store.id;
 
     // Callback récompense magasin : afficher popup avec bouton Valider ticket
     navigationController.setOnStoreDestinationReachedCallback(() async {
@@ -16639,8 +16748,16 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           _calculateUserLevel(widget.userProfile.totalLameEarned ?? 0);
       totalPoints *= 1.0 + ((levelData['currentLevel'] as int) * 0.01);
       if (widget.userProfile.adPoints >= 10) totalPoints *= 1.2;
+      if (_activeStoreTrip != null &&
+          _activeStoreTrip!.lamePointMultiplier > 1.0) {
+        totalPoints *= _activeStoreTrip!.lamePointMultiplier;
+      }
+      if (widget.userProfile.activeShopBoostMultiplier > 1.0) {
+        totalPoints *= widget.userProfile.activeShopBoostMultiplier;
+      }
 
       int finalGain = totalPoints.round();
+      if (finalGain > 1500) finalGain = 1500;
       return (finalGain <= 0 && durationMinutes > 0) ? 1 : finalGain;
     } catch (e) {
       print("Erreur calcul gain transit: $e");
@@ -20346,7 +20463,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                       .map((e) => Map<String, dynamic>.from(e))
                       .toList();
                   if (routes.isEmpty) {
-                    return Center(child: Text('noFavoriteTrips'.tr));
+                    return Center(child: Text('noFavoriteTripHint'.tr));
                   }
                   return ListView.builder(
                     itemCount: routes.length,
@@ -20434,10 +20551,27 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       String startAddress, String destination, bool useCurrentLocation) async {
     Navigator.pop(context); // Fermer le dialog
 
+    // Préserver ou recalculer lat/lng lors de la modification d'un trajet favori
+    double? destLat = (oldRoute['lat'] as num?)?.toDouble();
+    double? destLng = (oldRoute['lng'] as num?)?.toDouble();
+    if (destination != oldRoute['destination'] ||
+        destLat == null ||
+        destLng == null) {
+      try {
+        final place = await PhotonService().geocode(destination);
+        if (place != null) {
+          destLat = double.tryParse(place['lat']?.toString() ?? '');
+          destLng = double.tryParse(place['lon']?.toString() ?? '');
+        }
+      } catch (_) {}
+    }
+
     Map<String, dynamic> updatedRoute = {
       'name': name,
       'start_address': startAddress,
       'destination': destination,
+      if (destLat != null && destLng != null) 'lat': destLat,
+      if (destLat != null && destLng != null) 'lng': destLng,
       'use_current_location': useCurrentLocation,
       'created_at':
           oldRoute['created_at'], // Garder la date de création originale
@@ -22320,6 +22454,7 @@ class _StoreCardState extends State<StoreCard> {
       final response = await callable.call({
         'imageBase64': compressed.base64,
         'mimeType': compressed.mimeType,
+        'storeId': widget.store.id,
         'storeName': widget.store.name, // Nom réel pour comparaison anti-triche
         'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
       });
@@ -22963,11 +23098,9 @@ class ShopScreen extends StatelessWidget {
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
       stream: _firestore.collection('users').doc(userProfile.id).snapshots(),
       builder: (context, userSnap) {
-        final int liveLamePoints = (userSnap.data?.data()?['lame_balance']
-                    as num?)
-                ?.toInt() ??
+        final int liveLamePoints =
             (userSnap.data?.data()?['lame_points'] as num?)?.toInt() ??
-            userProfile.lamePoints;
+                userProfile.lamePoints;
         return Scaffold(
           appBar: AppBar(
             title: Text('ecoNavStore'.tr),
@@ -23129,7 +23262,8 @@ class ProfileBottomSheet extends StatelessWidget {
                   _pickAndUploadPhoto(context, ImageSource.gallery);
                 },
               ),
-              if (userProfile.photoUrl != null && userProfile.photoUrl!.isNotEmpty)
+              if (_currentProfile.photoUrl != null &&
+                  _currentProfile.photoUrl!.isNotEmpty)
                 ListTile(
                   leading: const Icon(Icons.delete_outline, color: Colors.red),
                   title: Text('deletePhoto'.tr,
@@ -23166,22 +23300,21 @@ class ProfileBottomSheet extends StatelessWidget {
       final storageRef = FirebaseStorage.instance
           .ref()
           .child('user_avatars')
-          .child('${userProfile.id}.jpg');
+          .child('${_currentProfile.id}.jpg');
 
       await storageRef.putFile(File(image.path));
       final String downloadUrl = await storageRef.getDownloadURL();
 
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(_currentProfile.id)
-          .update({'photo_url': downloadUrl});
-
       try {
+        await FirebaseFunctions.instance
+            .httpsCallable('updatePublicProfile')
+            .call({'photoUrl': downloadUrl});
+      } catch (_) {
         await FirebaseFirestore.instance
-            .collection('public_profiles')
+            .collection('users')
             .doc(_currentProfile.id)
-            .set({'photo_url': downloadUrl}, SetOptions(merge: true));
-      } catch (_) {}
+            .update({'photo_url': downloadUrl});
+      }
 
       await FirebaseAuth.instance.currentUser?.updatePhotoURL(downloadUrl);
 
@@ -23327,7 +23460,7 @@ class ProfileBottomSheet extends StatelessWidget {
                     "Cette adresse sert de point de référence pour démarrer et valider vos trajets automatiques.",
                     style: TextStyle(fontSize: 13, color: Colors.grey),
                   ),
-                  if (!userProfile.isVip)
+                  if (!profile.isVip)
                     Container(
                       margin: const EdgeInsets.only(top: 8),
                       padding: const EdgeInsets.all(8),
@@ -23522,6 +23655,7 @@ class ProfileBottomSheet extends StatelessWidget {
 
   // --- NOUVEAU : MENU DES PARAMÈTRES (Engrenage) ---
   void _showSettingsSheet(BuildContext context) {
+    final profile = _currentProfile;
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -23612,13 +23746,13 @@ class ProfileBottomSheet extends StatelessWidget {
               ),
               ListTile(
                 leading: const Icon(Icons.home_rounded, color: primaryGreen),
-                title: Text(userProfile.homeAddressString != null &&
-                        userProfile.homeAddressString!.isNotEmpty
+                title: Text(profile.homeAddressString != null &&
+                        profile.homeAddressString!.isNotEmpty
                     ? 'modifyHomeAddress'.tr
                     : 'setHomeAddress'.tr),
-                subtitle: userProfile.homeAddressString != null
+                subtitle: profile.homeAddressString != null
                     ? Text(
-                        userProfile.homeAddressString!,
+                        profile.homeAddressString!,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       )
@@ -23660,7 +23794,7 @@ class ProfileBottomSheet extends StatelessWidget {
               ListTile(
                 leading: const Icon(Icons.badge_outlined, color: primaryGreen),
                 title: Text('changeUsername'.tr),
-                subtitle: Text("${userProfile.username} • ${'onceAMonthMax'.tr}",
+                subtitle: Text("${profile.username} • ${'onceAMonthMax'.tr}",
                     style: const TextStyle(fontSize: 11, color: Colors.grey)),
                 onTap: () {
                   Navigator.pop(ctx);
@@ -23800,12 +23934,13 @@ class ProfileBottomSheet extends StatelessWidget {
     }
 
     // 2. Dialogue de saisie du nouveau pseudo
-    final controller = TextEditingController(text: userProfile.username);
+    final currentUsername = _currentProfile.username;
+    final controller = TextEditingController(text: currentUsername);
     String? errorText;
     bool isLoading = false;
 
     if (context.mounted) {
-      showDialog(
+      await showDialog(
         context: context,
         builder: (dialogCtx) => StatefulBuilder(
           builder: (stCtx, setDialogState) => AlertDialog(
@@ -23853,7 +23988,7 @@ class ProfileBottomSheet extends StatelessWidget {
                           return;
                         }
                         if (newPseudo.toLowerCase() ==
-                            userProfile.username.toLowerCase()) {
+                            currentUsername.toLowerCase()) {
                           Navigator.pop(dialogCtx);
                           return;
                         }
@@ -23910,6 +24045,7 @@ class ProfileBottomSheet extends StatelessWidget {
         ),
       );
     }
+    controller.dispose();
   }
 
   // --- 2. MODIFIER L'ADRESSE E-MAIL ---
@@ -25099,7 +25235,7 @@ class ProfileBottomSheet extends StatelessWidget {
           );
         },
       ),
-    );
+    ).whenComplete(() => usernameController.dispose());
   }
 
   void _showFriendRequestsDialog(

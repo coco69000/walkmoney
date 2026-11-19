@@ -264,12 +264,23 @@ class AuthController extends GetxController {
         }
         final uid = user.uid;
 
+        // Détection préalable du pays (timeout court 2s) pour initialiser public_profiles.country dès la création
+        String initialCountry = 'Monde';
+        try {
+          initialCountry = await IpGeoService.getCountryName()
+              .timeout(const Duration(seconds: 2));
+        } catch (_) {}
+
         // 1. Réservation atomique du pseudo ET initialisation complète du profil côté serveur
         // (évite toute erreur permission-denied sur les champs protégés par les règles Firestore)
         try {
           final callable =
               FirebaseFunctions.instance.httpsCallable('claimInitialUsername');
           await callable.call({'username': username});
+          await callable.call({
+            'username': username,
+            'country': initialCountry,
+          });
         } catch (claimErr) {
           // Nettoyer le compte Auth nouvellement créé si le pseudo vient d'être pris
           try {
@@ -308,6 +319,20 @@ class AuthController extends GetxController {
             debugPrint("Erreur sauvegarde pays public_profiles : $e");
           }
         }).catchError((_) {});
+        // 4. Fallback en tâche de fond via Cloud Function sécurisée si le pays était 'Monde'
+        if (initialCountry == 'Monde') {
+          IpGeoService.getCountryName().then((detectedCountry) async {
+            if (detectedCountry != 'Monde') {
+              try {
+                await FirebaseFunctions.instance
+                    .httpsCallable('updatePublicProfile')
+                    .call({'country': detectedCountry});
+              } catch (e) {
+                debugPrint("Erreur sauvegarde pays via updatePublicProfile : $e");
+              }
+            }
+          }).catchError((_) {});
+        }
 
         try {
           await user.sendEmailVerification();
@@ -415,8 +440,22 @@ class AuthController extends GetxController {
   }
 }
 
-class OnboardingGuard extends StatelessWidget {
+class OnboardingGuard extends StatefulWidget {
   const OnboardingGuard({super.key});
+
+  @override
+  State<OnboardingGuard> createState() => _OnboardingGuardState();
+}
+
+class _OnboardingGuardState extends State<OnboardingGuard> {
+  late final Stream<fb_auth.User?> _authStateStream;
+  bool _hasResetControllers = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _authStateStream = fb_auth.FirebaseAuth.instance.authStateChanges();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -438,7 +477,7 @@ class OnboardingGuard extends StatelessWidget {
       }
 
       return StreamBuilder<fb_auth.User?>(
-        stream: fb_auth.FirebaseAuth.instance.authStateChanges(),
+        stream: _authStateStream,
         builder: (context, snapshot) {
           if (snapshot.connectionState == ConnectionState.waiting ||
               isRegistering) {
@@ -448,12 +487,16 @@ class OnboardingGuard extends StatelessWidget {
             );
           }
           if (snapshot.hasData && snapshot.data != null) {
+            _hasResetControllers = false;
             return MainScreenController();
           }
-          // L'utilisateur est déconnecté : réinitialise les contrôleurs après la frame pour éviter setState during build
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            resetAppControllers();
-          });
+          // L'utilisateur est déconnecté : réinitialise les contrôleurs une seule fois par déconnexion
+          if (!_hasResetControllers) {
+            _hasResetControllers = true;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              resetAppControllers();
+            });
+          }
           return const AuthScreen();
         },
       );

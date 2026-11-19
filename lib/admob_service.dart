@@ -17,6 +17,13 @@ class AdMobService {
   /// ID de bloc d'annonces vidéo avec récompense (Rewarded Video)
   static String get rewardedAdUnitId {
     if (kIsWeb) return '';
+    // Toujours utiliser les IDs de test officiels Google en mode Debug / Profile (!kReleaseMode)
+    // pour éviter toute suspension du compte AdMob pour trafic invalide.
+    if (!kReleaseMode) {
+      return Platform.isAndroid
+          ? 'ca-app-pub-3940256099942544/5224354917'
+          : 'ca-app-pub-3940256099942544/1712485313';
+    }
     final envId = Platform.isAndroid
         ? dotenv.env['ADMOB_REWARDED_ANDROID']
         : dotenv.env['ADMOB_REWARDED_IOS'];
@@ -25,10 +32,6 @@ class AdMobService {
     }
     if (Platform.isAndroid) {
       return 'ca-app-pub-6212521202047182/9758852702';
-    }
-    // Sur iOS : ne jamais utiliser l'ID de test Google en production silencieusement
-    if (!kReleaseMode) {
-      return 'ca-app-pub-3940256099942544/1712485313';
     }
     debugPrint(
         '❌ AdMob iOS: ADMOB_REWARDED_IOS manquant dans .env en mode Release !');
@@ -267,14 +270,43 @@ class AdMobService {
       return;
     }
 
+    // Vérifier AVANT d'ouvrir le loader si les pubs peuvent réellement être chargées
+    if (!_canRequestAds || !_sdkInitialized || rewardedAdUnitId.isEmpty) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('adNotAvailableCurrently'.tr),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      }
+      return;
+    }
+
     // Afficher un loader pendant le chargement rapide
     BuildContext? dialogContext;
+    bool loaderShouldBeClosed = false;
+    bool loaderClosed = false;
+
+    void closeLoaderSafely() {
+      loaderShouldBeClosed = true;
+      if (!loaderClosed && dialogContext != null && dialogContext!.mounted) {
+        loaderClosed = true;
+        Navigator.of(dialogContext!, rootNavigator: true).pop();
+      }
+    }
+
     showDialog(
       context: context,
       barrierDismissible: false,
       useRootNavigator: true,
       builder: (ctx) {
         dialogContext = ctx;
+        if (loaderShouldBeClosed && !loaderClosed) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            closeLoaderSafely();
+          });
+        }
         return Center(
           child: Card(
             color: Colors.white,
@@ -318,9 +350,7 @@ class AdMobService {
       onTimeout: () => false,
     );
 
-    if (dialogContext != null && dialogContext!.mounted) {
-      Navigator.of(dialogContext!, rootNavigator: true).pop(); // Ferme uniquement le loader
-    }
+    closeLoaderSafely();
 
     if (loaded && _rewardedAd != null) {
       showRewardedAd(
