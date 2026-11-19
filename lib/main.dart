@@ -68,7 +68,9 @@ import 'admob_service.dart';
 
 /// Helper pour sécuriser le stockage local anti-triche via Android Keystore / iOS Keychain
 class SecureBgStorage {
-  static const _storage = FlutterSecureStorage();
+  static const _storage = FlutterSecureStorage(
+    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+  );
 
   static Future<void> setDouble(String key, double value) async {
     await _storage.write(key: key, value: value.toString());
@@ -519,6 +521,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   var validationCountdown = Rx<Duration?>(null);
   var showTransitOptions = false.obs;
   var transitRouteOptions = [].obs;
+  var selectedTransitRouteIndex = 0.obs;
   var activeRouteEstimatedGain = 0.obs;
   var activeRouteRawDistanceMeters = 0.0.obs;
   var activeRouteRawDurationSeconds = 0.0.obs;
@@ -1067,6 +1070,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
   void selectAndDrawTransitRoute(int index) async {
     if (index >= transitRouteOptions.length) return;
+    selectedTransitRouteIndex.value = index;
 
     gettingRoute.value = true;
     polylineCoordinates.clear();
@@ -3182,8 +3186,9 @@ class NavigationController extends GetxController {
       double deviationLimitMeters = isPremium ? 6000.0 : 3000.0;
       double autoRecalculateLimitMeters = isWalking ? 45.0 : (isCycling ? 60.0 : 80.0);
 
-      // Recalcul automatique régulier avec un cooldown de 8 secondes
-      if (_cumulatedDeviationMeters >= autoRecalculateLimitMeters &&
+      // Recalcul automatique régulier avec un cooldown de 8 secondes (hors mode transit géré par TransitMonitor)
+      if (homeController.currentTravelMode.value != TravelMode.transit &&
+          _cumulatedDeviationMeters >= autoRecalculateLimitMeters &&
           !_isDeviationDialogOpen &&
           !_isRecalculatingRoute) {
         bool canAutoRecalculate = _lastAutoRecalculateTime == null ||
@@ -3228,19 +3233,11 @@ class NavigationController extends GetxController {
           _targetBusStopLocation!.latitude,
           _targetBusStopLocation!.longitude);
 
-      // Détection d'arrêt de bus
-      if (distanceToStop <= 15.0 && !_hasReachedBusStop) {
-        _hasReachedBusStop = true;
+      // Détection d'arrêt de bus et vérification horaire (retard / avance / bus manqué)
+      if (distanceToStop <= 15.0 && !_hasReachedBusStop && !_isScheduleDialogOpen) {
         isOnBus.value = false;
         _busStopArrivalTime = DateTime.now();
-        currentInstructionText.value =
-            'busStopReachedWaiting'.tr;
-        homeController._safeSnackbar(
-          'busStopReachedWaiting'.tr,
-          'stayNearStop'.tr,
-          backgroundColor: Colors.blue.shade700,
-          duration: const Duration(seconds: 4),
-        );
+        _checkBusStopArrivalLogic();
       }
 
       // Détection du départ du bus
@@ -3287,13 +3284,6 @@ class NavigationController extends GetxController {
         }
       }
       // --------------------------------------
-
-      // Gestion du pop-up horaire du bus (retard / avance)
-      if (distanceToStop <= 10.0 &&
-          !_isScheduleDialogOpen &&
-          !_hasReachedBusStop) {
-        _checkBusStopArrivalLogic();
-      }
     }
 
     // Arrivée à l'arrêt de descente (si déjà dans le bus)
@@ -4138,6 +4128,13 @@ class NavigationController extends GetxController {
       currentBearing = realPos.heading;
     }
 
+    // Sauvegarder la distance/durée totale initiale avant recalcul pour ne pas l'écraser
+    // avec la seule distance restante (sinon stats fausses + rejet anti-triche serveur)
+    final double previousTotalMeters =
+        homeController.activeRouteRawDistanceMeters.value;
+    final double previousTotalSeconds =
+        homeController.activeRouteRawDurationSeconds.value;
+
     // 4. Calculer le nouvel itinéraire depuis le point jaune SANS effacer la polyline actuelle au préalable
     final bool success = await homeController.drawRoute(
       destination,
@@ -4147,6 +4144,12 @@ class NavigationController extends GetxController {
     );
 
     if (success && homeController.polylineCoordinates.isNotEmpty) {
+      if (previousTotalMeters > homeController.activeRouteRawDistanceMeters.value) {
+        homeController.activeRouteRawDistanceMeters.value = previousTotalMeters;
+      }
+      if (previousTotalSeconds > homeController.activeRouteRawDurationSeconds.value) {
+        homeController.activeRouteRawDurationSeconds.value = previousTotalSeconds;
+      }
       // 5. Mettre à jour immédiatement les index du filtre cinématique depuis le point jaune
       homeController.kinematicFilter.onRouteRecalculated(
         homeController.polylineCoordinates,
@@ -5056,7 +5059,7 @@ class NavigationController extends GetxController {
     double maxAvgAllowed = mode == TravelMode.walking
         ? 12.0
         : (mode == TravelMode.bicycling
-            ? 38.0 / _getElevationSpeedFactor()
+            ? 38.0 * _getElevationSpeedFactor()
             : 1000.0);
 
     if (avgSpeed > maxAvgAllowed && mode != TravelMode.transit) {
@@ -5246,15 +5249,8 @@ class NavigationController extends GetxController {
       prefs.remove('active_nav_running');
     });
 
-    // Seuls les trajets classiques (hors défis) déclenchent le popup "Lames ajoutées"
-    if (!isChallenge) {
-      Future.delayed(const Duration(milliseconds: 150), () {
-        Get.snackbar('congratulations'.tr, 'lamesAdded'.tr,
-            backgroundColor: Colors.green,
-            colorText: Colors.white,
-            duration: const Duration(seconds: 3));
-      });
-    }
+    // Le snackbar de succès est affiché uniquement après confirmation serveur (validateTrip)
+    // pour éviter d'afficher "Lames ajoutées !" en cas de rejet serveur.
   }
 }
 
@@ -6705,27 +6701,7 @@ class MapPage extends StatelessWidget {
             ),
           ),
         ),
-
-// --- BOUTON RECENTRER ---
-        Obx(() {
-// On cache le bouton si la caméra est verrouillée en mode navigation
-          bool isNavLocked = home.mapStatus.value == Constants.onDestination &&
-              home.isNavigationCameraLocked.value;
-
-          if (isNavLocked) return const SizedBox.shrink();
-
-          return Positioned(
-            right: 20,
-// Remonte le bouton si on est en navigation (pour ne pas être caché par le panneau)
-            bottom: home.mapStatus.value == Constants.onDestination ? 200 : 250,
-            child: FloatingActionButton(
-              heroTag: "recenter_map_page",
-              backgroundColor: Colors.white,
-              child: Icon(Icons.my_location, color: Colors.blueAccent),
-              onPressed: () => home.recenterMap(),
-            ),
-          );
-        }),
+        // Le bouton de recentrage est géré par MainHomeScreen (btn_locate_me / btn_recenter_nav)
       ],
     );
   }
@@ -8075,6 +8051,7 @@ void onBackgroundServiceStart(ServiceInstance service) async {
 
   // --- VARIABLES D'ÉTAT BACKGROUND (Pour l'anti-triche) ---
   List<double> bgRecentSpeeds = [];
+  List<DateTime> bgCarSpeedHits = [];
   DateTime? bgTransitOffRouteSince;
   double bgCumulatedDeviationMeters = 0.0;
   Map<String, double>? bgLastOnRoutePosition;
@@ -8337,10 +8314,20 @@ void onBackgroundServiceStart(ServiceInstance service) async {
 
         if (modeStr == 'walking') {
           if (speedKmh > carSuspectThreshold) {
-            await _safeServiceInvoke(service, 'cheat_detected',
-                {'reason': 'vehicle_speed_violation'});
-            return;
+            // Filtrer les glitches GPS isolés (sortie de bâtiment/tunnel) :
+            // exiger au moins 3 mesures > 70 km/h dans une fenêtre de 30 secondes
+            final now = DateTime.now();
+            bgCarSpeedHits
+                .removeWhere((t) => now.difference(t).inSeconds > 30);
+            bgCarSpeedHits.add(now);
+            if (bgCarSpeedHits.length >= 3) {
+              bgCarSpeedHits.clear();
+              await _safeServiceInvoke(service, 'cheat_detected',
+                  {'reason': 'vehicle_speed_violation'});
+              return;
+            }
           } else if (speedKmh > MAX_WALK_SPEED_KMH) {
+            bgCarSpeedHits.clear();
             // CORRECTION 2 : Absence de Pop-up -> Notification + Pause
             if (speedKmh <= WARNING_SPEED_THRESHOLD_KMH) {
               _showBackgroundWarning('highSpeedWarning'.tr,
@@ -8915,7 +8902,7 @@ const String CURRENT_APP_VERSION_NAME = "1.0.0";
 const String ANDROID_STORE_URL =
     "https://play.google.com/store/apps/details?id=com.parrel.walkmoney";
 const String IOS_STORE_URL =
-    "https://apps.apple.com/app/idXXXXXXXXX"; // Remplacer par votre ID App Store réel si applicable
+    "https://apps.apple.com/"; // Fallback sûr vers l'App Store si storeUrlIos n'est pas configuré dans Firestore/.env
 
 /// Widget enveloppe de sécurité globale (Force Update & Soft Update & Maintenance)
 class ForceUpdateGate extends StatefulWidget {
@@ -9007,13 +8994,24 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
 
         // Détection automatique du bon Store (iOS vs Android)
         final bool isIos = !kIsWeb && Platform.isIOS;
-        final String defaultStoreUrl =
-            isIos ? IOS_STORE_URL : ANDROID_STORE_URL;
-        final String storeUrl = (isIos
-                ? data['storeUrlIos']
-                : data['storeUrlAndroid']) ??
-            data['storeUrl'] ??
-            defaultStoreUrl;
+        final String envIosUrl = (dotenv.env['IOS_STORE_URL'] ?? '').trim();
+        final String defaultStoreUrl = isIos
+            ? (envIosUrl.isNotEmpty && !envIosUrl.contains('XXXXXXXXX')
+                ? envIosUrl
+                : IOS_STORE_URL)
+            : ANDROID_STORE_URL;
+        final String? remoteUrl =
+            (isIos ? data['storeUrlIos'] : data['storeUrlAndroid'])?.toString().trim();
+        final String? genericUrl = data['storeUrl']?.toString().trim();
+        final String storeUrl = (remoteUrl != null &&
+                remoteUrl.isNotEmpty &&
+                !remoteUrl.contains('XXXXXXXXX'))
+            ? remoteUrl
+            : (genericUrl != null &&
+                    genericUrl.isNotEmpty &&
+                    !genericUrl.contains('XXXXXXXXX'))
+                ? genericUrl
+                : defaultStoreUrl;
         final String minVersionName =
             data['minRequiredVersionName'] ?? 'latestVersionLabel'.tr;
         final String latestVersionName =
@@ -9274,12 +9272,37 @@ class LeaderboardController extends GetxController {
   final RxList<String> friendRequestsSent = <String>[].obs;
   final RxList<String> friendRequestsReceived = <String>[].obs;
   final RxBool isLoadingFriends = true.obs;
+  StreamSubscription<fb_auth.User?>? _authSub;
 
   @override
   void onInit() {
     super.onInit();
-    fetchUserCountry();
-    fetchFriendIds();
+    refreshAll();
+    // Réagir aux connexions / changements de compte pour recharger pays et amis
+    _authSub = _firebaseAuth.authStateChanges().listen((user) {
+      if (user != null) {
+        refreshAll();
+      } else {
+        userCountry.value = 'Monde';
+        selectedFilter.value = 'world';
+        friendIds.clear();
+        friendRequestsSent.clear();
+        friendRequestsReceived.clear();
+      }
+    });
+  }
+
+  @override
+  void onClose() {
+    _authSub?.cancel();
+    super.onClose();
+  }
+
+  Future<void> refreshAll() async {
+    await Future.wait([
+      fetchUserCountry(),
+      fetchFriendIds(),
+    ]);
   }
 
   Future<void> fetchUserCountry() async {
@@ -9299,6 +9322,9 @@ class LeaderboardController extends GetxController {
         final country = userDoc.get('country');
         if (country != null && country.isNotEmpty) {
           userCountry.value = country;
+          if (country != 'Monde' && selectedFilter.value == 'world') {
+            selectedFilter.value = 'country';
+          }
           isLoadingCountry.value = false;
           return;
         }
@@ -10420,6 +10446,7 @@ class _MainScreenControllerState extends State<MainScreenController>
   String? get _currentUserId => _firebaseAuth.currentUser?.uid;
 
   StreamSubscription? _userReturnedHomeSub;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userProfileSub;
   Timer? _fgHeartbeatTimer;
 
   @override
@@ -10452,11 +10479,19 @@ class _MainScreenControllerState extends State<MainScreenController>
     // Écouter le service background pour le retour domicile
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
       _userReturnedHomeSub =
-          FlutterBackgroundService().on('user_returned_home').listen((event) {
+          FlutterBackgroundService().on('user_returned_home').listen((event) async {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.reload();
+        final remainingIds =
+            (prefs.getStringList('pending_validation_store_ids') ?? []).toSet();
         if (mounted) {
           setState(() {
-            // Vider les validations non-premium (le service a déjà nettoyé les prefs)
-            _pendingValidations.clear();
+            if (remainingIds.isEmpty) {
+              _pendingValidations.clear();
+            } else {
+              // Conserver les validations VIP < 24h préservées par checkHomeDistance
+              _pendingValidations.removeWhere((id, _) => !remainingIds.contains(id));
+            }
           });
           _savePendingValidations();
         }
@@ -10468,6 +10503,7 @@ class _MainScreenControllerState extends State<MainScreenController>
   void dispose() {
     _fgHeartbeatTimer?.cancel();
     _userReturnedHomeSub?.cancel();
+    _userProfileSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _destinationController.dispose();
     _originController.dispose();
@@ -10708,10 +10744,62 @@ class _MainScreenControllerState extends State<MainScreenController>
   Future<void> _fetchInitialData() async {
     await _fetchUserProfileData();
     await _loadPendingValidations();
+    _startRealtimeUserProfileListener();
+    _syncVerifiedEmailToFirestore();
     if (_userProfile?.homeAddressCoordinates != null) {
       _fetchWeather(location: _userProfile!.homeAddressCoordinates!);
     } else {
       _fetchWeather();
+    }
+  }
+
+  /// Écoute temps réel du document users/{uid} pour synchroniser automatiquement
+  /// solde, VIP, pseudo, amis, favoris et domicile sur tous les écrans.
+  void _startRealtimeUserProfileListener() {
+    final uid = _currentUserId;
+    if (uid == null) return;
+    _userProfileSub?.cancel();
+    _userProfileSub = _firestore
+        .collection('users')
+        .doc(uid)
+        .snapshots()
+        .listen((doc) {
+      if (!mounted || !doc.exists) return;
+      try {
+        final updated = UserProfile.fromFirestore(doc);
+        setState(() {
+          _userProfile = updated;
+        });
+      } catch (e) {
+        debugPrint("⚠️ Erreur parsing profil temps réel: $e");
+      }
+    }, onError: (e) {
+      debugPrint("⚠️ Erreur stream profil temps réel: $e");
+    });
+  }
+
+  /// Synchronise l'adresse e-mail Firebase Auth vers Firestore après confirmation
+  /// d'un changement d'e-mail (verifyBeforeUpdateEmail).
+  Future<void> _syncVerifiedEmailToFirestore() async {
+    try {
+      final user = _firebaseAuth.currentUser;
+      if (user == null) return;
+      await user.reload();
+      final refreshed = _firebaseAuth.currentUser;
+      final authEmail = refreshed?.email?.trim();
+      if (authEmail != null && authEmail.isNotEmpty) {
+        final userDoc =
+            await _firestore.collection('users').doc(user.uid).get();
+        final firestoreEmail = (userDoc.data()?['email'] as String?)?.trim();
+        if (userDoc.exists && authEmail != firestoreEmail) {
+          await _firestore.collection('users').doc(user.uid).update({
+            'email': authEmail,
+            'updated_at': FieldValue.serverTimestamp(),
+          });
+        }
+      }
+    } catch (e) {
+      debugPrint("⚠️ Erreur sync e-mail Firestore: $e");
     }
   }
 
@@ -12582,18 +12670,8 @@ class _DefisScreenState extends State<DefisScreen> {
                       orElse: () => ChallengeStatus.notStarted,
                     );
                     int parsedStep = p['current_step'] ?? 0;
-                    if (parsedStatus == ChallengeStatus.rewardClaimed &&
-                        lastCompletedTs != null) {
-                      final completedDate = lastCompletedTs.toDate();
-                      final now = DateTime.now();
-                      final bool isToday = completedDate.year == now.year &&
-                          completedDate.month == now.month &&
-                          completedDate.day == now.day;
-                      if (!isToday) {
-                        parsedStatus = ChallengeStatus.notStarted;
-                        parsedStep = 0;
-                      }
-                    }
+                    // Ne pas réinitialiser à minuit : les défis POI appartiennent au cycle de 14 jours
+                    // du Super Défi (et le serveur bloque toute seconde réclamation dans le même cycle).
                     cachedChallenges[i] = cachedChallenges[i].copyWith(
                       status: parsedStatus,
                       currentStep: parsedStep,
@@ -12785,6 +12863,9 @@ out center 20;
     }
   }
 
+  final Map<String, int> _promisedRewards = {};
+  final Map<String, TravelType> _selectedChallengeTravelTypes = {};
+
   Future<void> _handleChallengeAction(
       Challenge challenge, ChallengeStatus newStatus,
       {int? newStep,
@@ -12796,14 +12877,27 @@ out center 20;
     int finalReward = challenge.rewardLame;
 
     if (newStatus == ChallengeStatus.rewardClaimed) {
-      // Utiliser la même formule dynamique que celle affichée sur la carte pour les défis géolocalisés
-      if (challenge.latitude != null && challenge.longitude != null) {
+      // Récupérer la récompense promise au départ (mémoire ou SharedPreferences)
+      // pour éviter qu'elle ne s'effondre à 0 m lorsque l'utilisateur réclame sur place.
+      int? promised = _promisedRewards[challenge.id];
+      if (promised == null) {
         try {
-          finalReward =
-              await _calculateDynamicReward(challenge, TravelType.walk);
+          final prefs = await SharedPreferences.getInstance();
+          promised = prefs.getInt('promised_reward_${challenge.id}');
+        } catch (_) {}
+      }
+      final TravelType usedType =
+          _selectedChallengeTravelTypes[challenge.id] ?? TravelType.walk;
+
+      if (challenge.latitude != null && challenge.longitude != null) {
+        int liveReward = challenge.rewardLame;
+        try {
+          liveReward = await _calculateDynamicReward(challenge, usedType);
         } catch (_) {
-          finalReward = challenge.rewardLame;
+          liveReward = challenge.rewardLame;
         }
+        finalReward = math.max(promised ?? 0, math.max(liveReward, challenge.rewardLame));
+        finalReward = math.min(finalReward, 500);
       } else {
         double baseReward = challenge.rewardLame.toDouble();
         int visitCount = challenge.visitCount ?? 1;
@@ -12816,7 +12910,8 @@ out center 20;
           baseReward += stayMin;
           if (stayMin > 3) baseReward += (stayMin - 3);
         }
-        finalReward = math.min(baseReward.round(), 500);
+        finalReward = math.min(
+            math.max(promised ?? 0, baseReward.round()), 500);
       }
     }
 
@@ -13253,7 +13348,14 @@ out center 20;
                           return DefisCard(
                             challenge: challenge,
                             onAction: _handleChallengeAction,
-                            onStartChallengeTrip: widget.onStartChallengeTrip,
+                            onStartChallengeTrip: (c, travelType, reward) {
+                              _promisedRewards[c.id] = reward;
+                              _selectedChallengeTravelTypes[c.id] = travelType;
+                              SharedPreferences.getInstance().then((prefs) {
+                                prefs.setInt('promised_reward_${c.id}', reward);
+                              });
+                              widget.onStartChallengeTrip(c, travelType, reward);
+                            },
                             currentUserId: widget.currentUserId,
                             associatedPartnerStore: partnerStore,
                             userLocation: () async {
@@ -13326,6 +13428,7 @@ class DefisCard extends StatefulWidget {
 class _DefisCardState extends State<DefisCard> {
   TravelType _selectedTravelType = TravelType.walk;
   bool _isUpdatingChallenge = false;
+  Future<int>? _cachedRewardFuture;
 
   // ── TIMER "RESTER SUR PLACE" ─────────────────────────────────────────────
   Timer? _stayTimer;
@@ -13334,10 +13437,15 @@ class _DefisCardState extends State<DefisCard> {
   bool _isInStayZone = false;
   StreamSubscription<Position>? _stayPositionStream;
 
+  void _refreshRewardFuture() {
+    _cachedRewardFuture =
+        widget.calculateDynamicReward(widget.challenge, _selectedTravelType);
+  }
 
   @override
   void initState() {
     super.initState();
+    _refreshRewardFuture();
     // Pour les défis "rester sur place", afficher immédiatement le cercle sur la carte
     final c = widget.challenge;
     if (c.latitude != null &&
@@ -13355,6 +13463,15 @@ class _DefisCardState extends State<DefisCard> {
   }
 
   @override
+  void didUpdateWidget(covariant DefisCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.challenge.id != widget.challenge.id ||
+        oldWidget.challenge.status != widget.challenge.status) {
+      _refreshRewardFuture();
+    }
+  }
+
+  @override
   void dispose() {
     _stayTimer?.cancel();
     _stayPositionStream?.cancel();
@@ -13363,6 +13480,16 @@ class _DefisCardState extends State<DefisCard> {
 
   /// Lance le suivi de position pour le défi "rester sur place"
   void _startStayTracking() {
+    // Éviter le double timer si NavigationController exécute déjà le timer indépendant pour ce défi
+    if (widget.navigationController.isStayTimerActive.value &&
+        widget.navigationController.stayChallenge?.id == widget.challenge.id) {
+      _showSnackBar(
+        context,
+        "Décompte déjà en cours (${widget.navigationController.staySecondsRemaining.value}s restantes).",
+        backgroundColor: Colors.teal,
+      );
+      return;
+    }
     _stayPositionStream?.cancel();
     if (_isStayTimerRunning) return;
     if (widget.challenge.latitude != null &&
@@ -13371,7 +13498,6 @@ class _DefisCardState extends State<DefisCard> {
           LatLng(widget.challenge.latitude!, widget.challenge.longitude!),
           15.0);
     }
-    _stayPositionStream?.cancel();
     _stayPositionStream = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
         accuracy: LocationAccuracy.bestForNavigation,
@@ -13394,11 +13520,15 @@ class _DefisCardState extends State<DefisCard> {
           _isInStayZone = true;
           _isStayTimerRunning = true;
         });
+        _stayTimer?.cancel();
         _stayTimer = Timer.periodic(const Duration(seconds: 1), (t) {
           if (!mounted) {
             t.cancel();
             return;
           }
+          // Mettre en pause le décompte tant que l'utilisateur est hors de la zone
+          if (!_isInStayZone) return;
+
           setState(() => _staySecondsElapsed++);
 
           // CORRECTION : Défi complété !
@@ -13419,9 +13549,12 @@ class _DefisCardState extends State<DefisCard> {
                 : ChallengeStatus.inProgress;
             widget.onAction(widget.challenge, nextStatus, newStep: nextStep);
           }
-          ;
         });
-      } else if (!inZone && _isStayTimerRunning) {
+      } else if (inZone && _isStayTimerRunning && !_isInStayZone) {
+        setState(() {
+          _isInStayZone = true;
+        });
+      } else if (!inZone && _isStayTimerRunning && _isInStayZone) {
         setState(() {
           _isInStayZone = false;
         });
@@ -13515,10 +13648,124 @@ class _DefisCardState extends State<DefisCard> {
     );
   }
 
-  Future<void> _showProofSubmissionDialog(BuildContext context) async {}
+  Future<void> _showProofSubmissionDialog(BuildContext context) async {
+    final ImagePicker picker = ImagePicker();
+    final ImageSource? source = await showDialog<ImageSource>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: [
+            const Icon(Icons.camera_alt, color: primaryGreen),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Soumettre une preuve',
+                style: Theme.of(context)
+                    .textTheme
+                    .headlineMedium
+                    ?.copyWith(fontSize: 18),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          widget.challenge.selectedStore != null
+              ? "Prenez en photo votre ticket ou justificatif d'achat chez ${widget.challenge.selectedStore} pour valider ce défi."
+              : "Prenez en photo votre justificatif pour valider ce défi.",
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: Text('cancel'.tr, style: const TextStyle(color: textGrey)),
+          ),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.photo_library, size: 18),
+            label: const Text('Galerie'),
+            onPressed: () => Navigator.of(ctx).pop(ImageSource.gallery),
+          ),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.camera_alt, size: 18),
+            label: const Text('Appareil photo'),
+            onPressed: () => Navigator.of(ctx).pop(ImageSource.camera),
+          ),
+        ],
+      ),
+    );
+
+    if (source == null || !mounted) return;
+
+    try {
+      final XFile? picked = await picker.pickImage(
+        source: source,
+        maxWidth: 1200,
+        maxHeight: 1600,
+        imageQuality: 70,
+      );
+      if (picked == null || !mounted) return;
+
+      setState(() => _isUpdatingChallenge = true);
+      final result = await _processProofImage(File(picked.path));
+      if (!mounted) return;
+
+      if (result['isValid'] == true) {
+        final int nextStep = widget.challenge.currentStep + 1;
+        final int totalSteps =
+            widget.challenge.visitCount ?? widget.challenge.totalSteps;
+        final ChallengeStatus nextStatus = nextStep >= totalSteps
+            ? ChallengeStatus.completedPendingReward
+            : ChallengeStatus.inProgress;
+        await widget.onAction(
+          widget.challenge,
+          nextStatus,
+          newStep: nextStep,
+          selectedStore: widget.challenge.selectedStore,
+          proofIdentifier: result['proofUrl'] as String?,
+          ocrResultText: result['ocrText'] as String?,
+          isProofValid: true,
+        );
+        if (mounted) {
+          _showSnackBar(
+            context,
+            "Preuve validée ! Vous pouvez maintenant récupérer votre récompense.",
+            backgroundColor: Colors.green,
+          );
+        }
+      } else {
+        _showSnackBar(
+          context,
+          (result['error'] as String?) ??
+              "Impossible de valider la preuve. Veuillez réessayer.",
+          backgroundColor: Colors.red,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        _showSnackBar(
+          context,
+          "Erreur lors de l'envoi de la preuve : ${cleanErrorMessage(e)}",
+          backgroundColor: Colors.red,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isUpdatingChallenge = false);
+    }
+  }
 
   Future<Map<String, dynamic>> _processProofImage(File imageFile) async {
-    return {};
+    try {
+      final String proofUrl = await _uploadProofImage(imageFile);
+      return {
+        'isValid': true,
+        'proofUrl': proofUrl,
+        'ocrText': '',
+      };
+    } catch (e) {
+      return {
+        'isValid': false,
+        'error': cleanErrorMessage(e),
+      };
+    }
   }
 
   Future<String> _uploadProofImage(File imageFile) async {
@@ -13820,24 +14067,8 @@ class _DefisCardState extends State<DefisCard> {
     bool isOnCooldown = false;
     DateTime? cooldownEnd;
 
-    // --- NOUVEAU : LOGIQUE DE BLOCAGE JUSQU'À MINUIT ---
-    if (displayStatus == ChallengeStatus.rewardClaimed &&
-        widget.challenge.lastCompletedAt != null) {
-      final completedTime = widget.challenge.lastCompletedAt!.toDate();
-      final now = DateTime.now();
-      bool isCompletedToday = completedTime.year == now.year &&
-          completedTime.month == now.month &&
-          completedTime.day == now.day;
-
-      if (isCompletedToday) {
-        isOnCooldown = true;
-        cooldownEnd = DateTime(now.year, now.month, now.day + 1);
-      } else {
-        displayStatus = ChallengeStatus.notStarted;
-        widget.challenge.status = ChallengeStatus.notStarted;
-        widget.challenge.currentStep = 0;
-      }
-    }
+    // Ne pas réinitialiser les défis réclamés à minuit afin de préserver
+    // la progression du Super Défi sur le cycle de 14 jours (aligné avec validateTrip).
 
     bool isPartnerStoreChallenge =
         widget.challenge.type == ChallengeType.partnerStoreVisit &&
@@ -13986,7 +14217,19 @@ class _DefisCardState extends State<DefisCard> {
               onPressed: () => _showStoreSelectionDialog(context),
               child: Text('chooseStore'.tr))));
     } else if (displayStatus == ChallengeStatus.proofSubmissionNeeded) {
-// Bouton géré ailleurs ou non nécessaire ici
+      buttons.add(Expanded(
+          child: ElevatedButton.icon(
+              icon: _isUpdatingChallenge
+                  ? const SizedBox(
+                      height: 16,
+                      width: 16,
+                      child: CircularProgressIndicator(
+                          strokeWidth: 2, color: Colors.white))
+                  : const Icon(Icons.camera_alt, size: 18),
+              onPressed: _isUpdatingChallenge
+                  ? null
+                  : () => _showProofSubmissionDialog(context),
+              label: const Text('Soumettre une preuve'))));
     } else if (displayStatus == ChallengeStatus.completedPendingReward) {
       buttons.add(Expanded(
           child: ElevatedButton(
@@ -14170,7 +14413,7 @@ class _DefisCardState extends State<DefisCard> {
                 ),
                 const SizedBox(width: 8),
                 FutureBuilder<int>(
-                  future: widget.calculateDynamicReward(
+                  future: _cachedRewardFuture ??= widget.calculateDynamicReward(
                       widget.challenge, _selectedTravelType),
                   builder: (context, snapshot) {
                     String gainText = "-";
@@ -14307,8 +14550,14 @@ class _DefisCardState extends State<DefisCard> {
             ),
             const SizedBox(height: 10),
 // NOUVEAU: Sélecteur de mode de transport pour les défis géolocalisés
+// Affiché aussi en cours (étape 2+ / reprise) tant que la navigation de ce défi n'est pas active
             if (isGeolocatedChallenge &&
-                displayStatus == ChallengeStatus.notStarted)
+                (displayStatus == ChallengeStatus.notStarted ||
+                    (displayStatus == ChallengeStatus.inProgress &&
+                        !(widget.homeController.mapStatus.value ==
+                                Constants.onDestination &&
+                            widget.navigationController.activeChallenge?.id ==
+                                widget.challenge.id))))
               Padding(
                 padding: const EdgeInsets.only(bottom: 12.0),
                 child: SingleChildScrollView(
@@ -14417,9 +14666,10 @@ class _DefisCardState extends State<DefisCard> {
       avatar: Icon(icon, color: isSelected ? Colors.white : textGrey),
       selected: isSelected,
       onSelected: (bool selected) {
-        if (selected) {
+        if (selected && _selectedTravelType != type) {
           setState(() {
             _selectedTravelType = type;
+            _refreshRewardFuture();
           });
         }
       },
@@ -14770,6 +15020,21 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     // Listener d'arrivée générique (stocké pour libération dans dispose)
     _workers.add(ever(homeController.arrived, _handleArrival));
+
+    // Synchroniser _selectedTravelType et recalculer les gains lors d'un basculement de mode
+    // (ex : bascule automatique Marche -> Vélo par l'anti-triche pendant la navigation)
+    _workers.add(ever(homeController.currentTravelMode, (TravelMode mode) {
+      if (!mounted) return;
+      final TravelType mapped = mode == TravelMode.bicycling
+          ? TravelType.bike
+          : (mode == TravelMode.transit ? TravelType.transit : TravelType.walk);
+      if (_selectedTravelType != mapped) {
+        setState(() {
+          _selectedTravelType = mapped;
+        });
+        _updateGainAndRouteData();
+      }
+    }));
 
     // --- RECALCUL AUTOMATIQUE DES GAINS ---
     _workers.add(ever(homeController.activeRouteRawDistanceMeters, (_) {
@@ -15404,7 +15669,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     if (homeController.currentTravelMode.value == TravelMode.transit ||
         _selectedTravelType == TravelType.transit) {
       if (homeController.transitRouteOptions.isEmpty) return 0;
-      final route = homeController.transitRouteOptions.first;
+      final int idx = homeController.selectedTransitRouteIndex.value
+          .clamp(0, homeController.transitRouteOptions.length - 1);
+      final route = homeController.transitRouteOptions[idx];
       final leg = route['legs'][0];
       // Base seule : les multiplicateurs sont appliqués ensuite par
       // _calculateTotalLameGain (sinon météo/VIP/pubs seraient comptés 2 fois).
@@ -16175,6 +16442,12 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     double pointsDuree = durationMinutes * 0.5;
     double pointsTransit = transitCount * 5.0;
+    double pointsEcologiques =
+        (baseEffortTotal - (pointsDuree + pointsTransit)).clamp(0.0, double.infinity);
+
+    final levelData = calculateUserLevel(widget.userProfile.totalLameEarned ?? 0);
+    final int userLvl = (levelData['currentLevel'] as num?)?.toInt() ?? 1;
+    final double levelMultiplier = 1.0 + (userLvl * 0.01);
 
     showModalBottomSheet(
       context: context,
@@ -16224,12 +16497,20 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         "+${pointsTransit.round()} L",
                         valueColor: Colors.blueGrey,
                         icon: Icons.directions_bus),
+                    _buildDetailRowDialog("Bonus écologique (CO₂ économisé) :",
+                        "+${pointsEcologiques.round()} L",
+                        valueColor: Colors.teal,
+                        icon: Icons.eco),
                     const Divider(),
                     _buildDetailRowDialog(
                         "${'effortSubtotal'.tr} :", "$baseEffortTotal ${'lames'.tr}",
                         valueColor: primaryGreen, isBold: true),
                     const SizedBox(height: 20),
                     _buildSectionHeader('activeBonusesMultipliers'.tr),
+                    _buildDetailRowDialog("${'levelBonus'.tr} ($userLvl) :",
+                        "x${levelMultiplier.toStringAsFixed(2)}",
+                        valueColor: Colors.blue,
+                        icon: Icons.military_tech),
                     _buildDetailRowDialog("${'difficultWeather'.tr} :",
                         _isWeatherBoostApplicable() ? "x1.5" : 'none'.tr,
                         valueColor: _isWeatherBoostApplicable()
@@ -20027,13 +20308,15 @@ class _StoreCardState extends State<StoreCard> {
     super.initState();
     _initBoostData();
     _isFavorite = widget.userProfile.favoriteStores.contains(widget.store.id);
-    _calculateAllGains();
-
-    // Si on est en mode "arrivé au magasin", déclencher la validation directement
+    // Si on est en mode "arrivé au magasin", attendre la fin du calcul avant de lancer
+    // directement le scan (évite le triple popup et l'affichage "+0 Lames gagnées !")
     if (widget.showValidateOnOpen) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _onValidatePurchase();
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        await _calculateAllGains();
+        if (mounted) _startReceiptScan();
       });
+    } else {
+      _calculateAllGains();
     }
   }
 
@@ -20184,21 +20467,17 @@ class _StoreCardState extends State<StoreCard> {
 
   Future<void> _toggleFavorite() async {
     try {
-      bool isCurrentlyFavorite = _isFavorite;
-      List<String> updatedFavorites =
-          List.from(widget.userProfile.favoriteStores);
+      final bool isCurrentlyFavorite = _isFavorite;
 
-      if (isCurrentlyFavorite) {
-        updatedFavorites.remove(widget.store.id);
-      } else {
-        updatedFavorites.add(widget.store.id);
-      }
-
+      // Mise à jour atomique Firestore (arrayUnion / arrayRemove) pour ne jamais écraser
+      // les autres magasins favoris lorsque userProfile n'a pas encore été rafraîchi.
       await FirebaseFirestore.instance
           .collection('users')
           .doc(widget.userProfile.id)
           .update({
-        'favorite_stores': updatedFavorites,
+        'favorite_stores': isCurrentlyFavorite
+            ? FieldValue.arrayRemove([widget.store.id])
+            : FieldValue.arrayUnion([widget.store.id]),
       });
 
       if (mounted) {
@@ -20337,40 +20616,33 @@ class _StoreCardState extends State<StoreCard> {
       if (_selectedTravelType == TravelType.bike) modeStr = 'bicycling';
       if (_selectedTravelType == TravelType.transit) modeStr = 'transit';
 
-      // Utiliser null pour détecter si l'API répond vraiment
+      // Clé de cache incluant la position arrondie (~100m) pour invalider en cas de déplacement
+      final String posBucket =
+          '${userPos.latitude.toStringAsFixed(3)}_${userPos.longitude.toStringAsFixed(3)}';
+      final String cacheKey = '${widget.store.id}_${modeStr}_$posBucket';
+
       double? durationMins;
       double? distKm;
 
-      final String cacheKey = '${widget.store.id}_$modeStr';
       if (_directionsCache.containsKey(cacheKey)) {
         durationMins = _directionsCache[cacheKey]!['durationMins'];
         distKm = _directionsCache[cacheKey]!['distKm'];
       } else {
-        final dirCallable =
-            FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
-        final dirRes = await dirCallable.call({
-          'origin': "${userPos.latitude},${userPos.longitude}",
-          'destination':
-              "${widget.store.coordinates.latitude},${widget.store.coordinates.longitude}",
-          'mode': modeStr,
-        });
-        final dirData = Map<String, dynamic>.from(dirRes.data as Map);
-        if (dirData['status'] == 'OK' &&
-            dirData['routes'] != null &&
-            (dirData['routes'] as List).isNotEmpty) {
-          final route0 = (dirData['routes'] as List).first as Map;
-          final legs = route0['legs'] as List?;
-          if (legs != null && legs.isNotEmpty) {
-            final leg = legs.first as Map;
-            durationMins =
-                ((leg['duration']['value'] as num).toDouble() / 60.0);
-            distKm = ((leg['distance']['value'] as num).toDouble() / 1000.0);
-            _directionsCache[cacheKey] = {
-              'durationMins': durationMins,
-              'distKm': distKm,
-            };
-          }
-        }
+        // Estimation locale Haversine (zéro appel payant getDirectionsProxy à l'ouverture de l'onglet)
+        final double rawMeters = toolkit.SphericalUtil.computeDistanceBetween(
+          toolkit.LatLng(userPos.latitude, userPos.longitude),
+          toolkit.LatLng(widget.store.coordinates.latitude,
+              widget.store.coordinates.longitude),
+        ).toDouble();
+        distKm = (rawMeters / 1000.0) * 1.25;
+        final double avgSpeedKmh = _selectedTravelType == TravelType.bike
+            ? 15.0
+            : (_selectedTravelType == TravelType.transit ? 20.0 : 5.0);
+        durationMins = (distKm / avgSpeedKmh) * 60.0;
+        _directionsCache[cacheKey] = {
+          'durationMins': durationMins,
+          'distKm': distKm,
+        };
       }
 
       // Si l'API n'a pas répondu, on n'affiche pas de gain fictif
@@ -20991,14 +21263,21 @@ class _StoreCardState extends State<StoreCard> {
     final ImagePicker picker = ImagePicker();
     final XFile? photo = await picker.pickImage(
       source: ImageSource.camera,
-      // L'API NVIDIA limite l'image base64 à ~180 000 caractères : on réduit la photo
-      maxWidth: 1000,
-      maxHeight: 1400,
-      imageQuality: 50,
+      // L'API NVIDIA limite l'image base64 à ~180 000 caractères (~133 Ko bruts) :
+      // 800x1100 à qualité 38 produit généralement 45-95 Ko tout en restant net pour l'OCR.
+      maxWidth: 800,
+      maxHeight: 1100,
+      imageQuality: 38,
       preferredCameraDevice: CameraDevice.rear,
     );
 
-    if (photo == null || !mounted) return;
+    if (photo == null || !mounted) {
+      // Si la StoreCard a été ouverte uniquement pour valider l'achat, la fermer proprement
+      if (widget.showValidateOnOpen && mounted && Navigator.canPop(context)) {
+        Navigator.pop(context);
+      }
+      return;
+    }
 
     // 1. Affichage du loader
     showDialog(
@@ -21311,8 +21590,10 @@ class _StoreCardState extends State<StoreCard> {
       }
     }
 
+    final bool isCapped = amountSpent > 100.0;
+    final double effectiveAmount = math.min(amountSpent, 100.0);
     final totalRate = baseRate + boostAddon + loyaltyDiscount;
-    final cashbackAmount = amountSpent * (totalRate / 100.0);
+    final cashbackAmount = effectiveAmount * (totalRate / 100.0);
 
     // NOUVEAU : Application du multiplicateur de niveau
     final levelData = _calculateUserLevel(profile.totalLameEarned ?? 0);
@@ -21342,6 +21623,17 @@ class _StoreCardState extends State<StoreCard> {
                 const SizedBox(height: 20),
                 _cbRow(
                     'amountSpent'.tr, "${amountSpent.toStringAsFixed(2)} €"),
+                if (isCapped)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4, bottom: 4),
+                    child: Text(
+                      "Plafonné à 100,00 € par ticket pour le calcul du cashback.",
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.orange.shade800,
+                          fontStyle: FontStyle.italic),
+                    ),
+                  ),
                 const Divider(),
                 _cbRow('baseCashback'.tr,
                     "${(store.cashbackRate * 100).toStringAsFixed(1)}%"),
@@ -21366,21 +21658,15 @@ class _StoreCardState extends State<StoreCard> {
                     border: Border.all(color: Colors.green),
                   ),
                   child: Column(children: [
-                    Text("${cashbackAmount.toStringAsFixed(2)} €",
+                    Text("+$lameBonus ${'lames'.tr}",
                         style: const TextStyle(
                             fontSize: 28,
                             fontWeight: FontWeight.bold,
                             color: Colors.green)),
-                    Text('cashbackEarned'.tr,
-                        style: TextStyle(color: Colors.grey)),
-                    if (lameBonus > 0) ...[
-                      const SizedBox(height: 6),
-                      Text("+$lameBonus ${'lamesBonus'.tr}",
-                          style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold,
-                              color: accentGold)),
-                    ],
+                    Text(
+                        "Équivalent ${cashbackAmount.toStringAsFixed(2)} € de cashback convertis en Lames",
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.grey, fontSize: 13)),
                   ]),
                 ),
                 const SizedBox(height: 20),
@@ -21398,9 +21684,14 @@ class _StoreCardState extends State<StoreCard> {
                             borderRadius: BorderRadius.circular(15))),
                     onPressed: () {
                       Navigator.pop(ctx);
-                      _saveCashback(amountSpent, cashbackAmount, lameBonus,
+                      _saveCashback(effectiveAmount, cashbackAmount, lameBonus,
                           totalRate, rawText, loyaltyTierLabel,
                           receiptToken: receiptToken);
+                      if (widget.showValidateOnOpen &&
+                          mounted &&
+                          Navigator.canPop(context)) {
+                        Navigator.pop(context);
+                      }
                     },
                   ),
                 )
@@ -22183,10 +22474,13 @@ class ProfileBottomSheet extends StatelessWidget {
 
     if (confirm == true) {
       try {
-        // Conformité Google Play Billing : rediriger vers la gestion des abonnements Google Play
-        final Uri playSubUrl = Uri.parse(
-            'https://play.google.com/store/account/subscriptions');
-        if (await launchUrl(playSubUrl, mode: LaunchMode.externalApplication)) {
+        // Redirection adaptée à la plateforme : App Store sur iOS, Google Play sur Android
+        final Uri subUrl = Uri.parse(
+          !kIsWeb && Platform.isIOS
+              ? 'https://apps.apple.com/account/subscriptions'
+              : 'https://play.google.com/store/account/subscriptions',
+        );
+        if (await launchUrl(subUrl, mode: LaunchMode.externalApplication)) {
           if (context.mounted) Navigator.pop(context);
         } else if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -22209,7 +22503,7 @@ class ProfileBottomSheet extends StatelessWidget {
       builder: (BuildContext dialogContext) {
         return _PremiumPaywallDialog(
           userProfile: userProfile,
-          onSuccess: () {},
+          onSuccess: () => onProfileModified?.call(),
         );
       },
     );
@@ -22998,7 +23292,20 @@ class ProfileBottomSheet extends StatelessWidget {
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
-            onPressed: () => Navigator.pop(ctx, true),
+            onPressed: () {
+              if (hasPasswordProvider &&
+                  user.email != null &&
+                  passwordController.text.trim().isEmpty) {
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  SnackBar(
+                    content: Text('currentPassword'.tr),
+                    backgroundColor: Colors.orange,
+                  ),
+                );
+                return;
+              }
+              Navigator.pop(ctx, true);
+            },
             child: Text('deleteMyData'.tr),
           ),
         ],
@@ -23282,16 +23589,16 @@ class ProfileBottomSheet extends StatelessWidget {
                 const SizedBox(height: 12),
                 _premiumBenefitRow(Icons.add_road, "Déviation tolérée : 6 km",
                     'insteadOf3KmStandard'.tr),
-                _premiumBenefitRow(Icons.bolt, 'doubleLamesPerTrip'.tr,
-                    "Multipliez vos gains"),
-                _premiumBenefitRow(Icons.percent, 'plus15StoreCashback'.tr,
-                    "Plus de réductions"),
-                _premiumBenefitRow(Icons.trending_up,
-                    'adPointsMultiplier'.tr, 'boostYourProgression'.tr),
+                _premiumBenefitRow(Icons.bolt, "+15% Lames sur chaque trajet",
+                    "Multiplicateur x1.15 permanent"),
+                _premiumBenefitRow(Icons.cached, "Boost pub cashback x2",
+                    "+0,02% par pub regardée et perte 2x plus lente"),
+                _premiumBenefitRow(Icons.timer, "Validation magasin 24h",
+                    "Conservée même en rentrant chez vous"),
+                _premiumBenefitRow(Icons.location_on, "10 changements de zone Défis",
+                    "Au lieu de 1 par cycle de 14 jours"),
                 _premiumBenefitRow(Icons.star, 'maxLevelUnlocked'.tr,
-                    "Progressez sans limite"),
-                _premiumBenefitRow(
-                    Icons.cached, 'doubleAdBoost'.tr, 'cashbackBoosted2x'.tr),
+                    "Badge VIP exclusif & accès complet"),
               ],
             ),
           ),
@@ -23438,7 +23745,8 @@ class ProfileBottomSheet extends StatelessWidget {
     try {
       final profiles = <UserProfile>[];
       for (final friendId in friendIds) {
-        final doc = await _firestore.collection('users').doc(friendId).get();
+        final doc =
+            await _firestore.collection('public_profiles').doc(friendId).get();
         if (doc.exists) {
           profiles.add(UserProfile.fromFirestore(
               doc as DocumentSnapshot<Map<String, dynamic>>));
@@ -24309,14 +24617,14 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                   children: [
                     _benefitRow(Icons.add_road, "Déviation tolérée : 6 km",
                         'insteadOf3KmStandard'.tr),
-                    _benefitRow(Icons.bolt, 'doubleLamesPerTrip'.tr,
-                        'multiplyRealEarnings'.tr),
-                    _benefitRow(Icons.percent, 'plus15StoreCashback'.tr,
-                        "Des réductions supérieures"),
-                    _benefitRow(Icons.trending_up, 'adPointsMultiplier'.tr,
-                        'acceleratedProgression'.tr),
-                    _benefitRow(Icons.cached, 'doubleAdBoost'.tr,
-                        'cashbackDoubledScans'.tr),
+                    _benefitRow(Icons.bolt, "+15% Lames sur chaque trajet",
+                        "Multiplicateur x1.15 sur tous vos déplacements"),
+                    _benefitRow(Icons.cached, "Boost pub cashback x2",
+                        "+0,02% par pub regardée et décroissance 2x plus lente"),
+                    _benefitRow(Icons.timer, "Validation magasin 24h",
+                        "Gardez vos tickets à scanner même en rentrant chez vous"),
+                    _benefitRow(Icons.location_on, "10 changements de zone Défis",
+                        "Au lieu de 1 par cycle de 14 jours"),
                     _benefitRow(Icons.star, 'maxLevelUnlocked'.tr,
                         'accessHighestRewards'.tr),
                   ],
@@ -24950,17 +25258,19 @@ class _RewardScreenState extends State<RewardScreen>
     try {
       final snap = await firestore
           .collection('campaign_donations')
-          .where('offer_id', isGreaterThanOrEqualTo: 'sdg_donation_')
-          .where('offer_id', isLessThan: 'sdg_donation_\uf8ff')
+          .where('campaign_id', isGreaterThanOrEqualTo: 'sdg_donation_')
+          .where('campaign_id', isLessThan: 'sdg_donation_\uf8ff')
           .get();
       double total = 0.0;
       for (final doc in snap.docs) {
-        total += (doc.data()['amount'] as num?)?.toDouble() ?? 0.0;
+        final d = doc.data();
+        total += ((d['amount_eco'] ?? d['amount']) as num?)?.toDouble() ?? 0.0;
       }
       if (mounted) {
         setState(() {
-          _totalSdgCollectedDisplay =
-              total == total.roundToDouble() ? total.toInt().toString() : total.toStringAsFixed(2);
+          _totalSdgCollectedDisplay = total == total.roundToDouble()
+              ? total.toInt().toString()
+              : total.toStringAsFixed(2);
         });
       }
     } catch (_) {}
@@ -25160,7 +25470,19 @@ class _RewardScreenState extends State<RewardScreen>
       return false;
     }
 
-    if (widget.userProfile.lamePoints < amount) {
+    // Vérifier le solde temps réel depuis Firestore (évite tout solde figé après enchère/remboursement)
+    double liveLamePoints = widget.userProfile.lamePoints.toDouble();
+    try {
+      final freshUserDoc =
+          await firestore.collection('users').doc(currentUser.uid).get();
+      if (freshUserDoc.exists) {
+        liveLamePoints =
+            (freshUserDoc.data()?['lame_points'] as num?)?.toDouble() ??
+                liveLamePoints;
+      }
+    } catch (_) {}
+
+    if (liveLamePoints < amount) {
       if (mounted)
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('notEnoughLames'.tr),
@@ -25460,7 +25782,7 @@ class _RewardScreenState extends State<RewardScreen>
     );
   }
 
-  void _handleOfferClick(RewardOffer offer) {
+  Future<void> _handleOfferClick(RewardOffer offer) async {
     print(
         "Gestion du clic sur l'offre : ${offer.title}, type: ${offer.offerType}");
 
@@ -25498,16 +25820,32 @@ class _RewardScreenState extends State<RewardScreen>
               context,
               MaterialPageRoute(
                   builder: (_) => CampaignDetailPage(offer: offer)))
-          .then((_) => _fetchOffersFromFirestore());
+          .then((_) {
+        _fetchOffersFromFirestore();
+        widget.onProfileModified?.call();
+      });
       return;
     }
+
+    // Récupérer le profil à jour avant d'ouvrir OfferActionPage (évite un solde figé)
+    UserProfile latestProfile = widget.userProfile;
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
+    if (currentUid != null) {
+      try {
+        final doc = await firestore.collection('users').doc(currentUid).get();
+        if (doc.exists) {
+          latestProfile = UserProfile.fromFirestore(doc);
+        }
+      } catch (_) {}
+    }
+    if (!mounted) return;
 
     Navigator.push(
       context,
       MaterialPageRoute(
         builder: (context) => OfferActionPage(
           offer: offer,
-          userProfile: widget.userProfile,
+          userProfile: latestProfile,
           onClaimOffer: _spendLamePoints,
         ),
       ),
@@ -26449,8 +26787,13 @@ class _AuctionScreenState extends State<AuctionScreen> {
     }
 
     try {
-      final docSnapshot =
-          await _firestore.collection('contests').doc(_contestIdRef).get();
+      // Aligner avec placeBid / createRewardOffer : lire d'abord dans 'rewards', puis fallback 'contests'
+      DocumentSnapshot<Map<String, dynamic>> docSnapshot =
+          await _firestore.collection('rewards').doc(_contestIdRef).get();
+      if (!docSnapshot.exists) {
+        docSnapshot =
+            await _firestore.collection('contests').doc(_contestIdRef).get();
+      }
       final stateSnapshot =
           await _firestore.collection('contest_state').doc(_contestIdRef).get();
 
@@ -26460,11 +26803,18 @@ class _AuctionScreenState extends State<AuctionScreen> {
           if (stateSnapshot.exists && stateSnapshot.data() != null) {
             data.addAll(stateSnapshot.data()!);
           }
+          // Harmoniser les champs stockés dans details_json si absents à la racine
+          final details = data['details_json'] is Map
+              ? Map<String, dynamic>.from(data['details_json'] as Map)
+              : <String, dynamic>{};
+          data['status'] ??= 'open';
+          data['end_date'] ??= details['end_date'];
+          data['min_bid'] ??= details['min_bid'];
 
           String? highestBidderUsername;
           if (data['highest_bidder_user_id'] != null) {
             final bidderProfile = await _firestore
-                .collection('users')
+                .collection('public_profiles')
                 .doc(data['highest_bidder_user_id'])
                 .get();
             highestBidderUsername =
@@ -26919,7 +27269,10 @@ class _AuctionScreenState extends State<AuctionScreen> {
 
                   return FutureBuilder<DocumentSnapshot<Map<String, dynamic>>>(
                     future: userId != null
-                        ? _firestore.collection('users').doc(userId).get()
+                        ? _firestore
+                            .collection('public_profiles')
+                            .doc(userId)
+                            .get()
                         : null,
                     builder: (context, userSnapshot) {
                       String bidderUsername = 'Anonyme';

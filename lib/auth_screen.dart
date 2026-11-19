@@ -265,7 +265,8 @@ class AuthController extends GetxController {
         }
         final uid = user.uid;
 
-        // 1. Réservation atomique et stricte du pseudo côté serveur avant d'écrire le profil
+        // 1. Réservation atomique du pseudo ET initialisation complète du profil côté serveur
+        // (évite toute erreur permission-denied sur les champs protégés par les règles Firestore)
         try {
           final callable =
               FirebaseFunctions.instance.httpsCallable('claimInitialUsername');
@@ -278,43 +279,7 @@ class AuthController extends GetxController {
           rethrow;
         }
 
-        // 2. Initialisation du profil utilisateur dans Firestore
-        await FirebaseFirestore.instance.collection('users').doc(uid).set({
-          'username': username,
-          'email': email,
-          'lame_points': 0,
-          'total_lame_earned': 0,
-          'is_vip': false,
-          'consecutive_logins': 1,
-          'current_level': 1,
-          'next_level_boost': 1.0,
-          'total_distance_km': 0.0,
-          'total_trips_count': 0,
-          'total_calories_burned': 0,
-          'country': "Monde",
-          'created_at': FieldValue.serverTimestamp(),
-          'updated_at': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
-
-        await FirebaseFirestore.instance
-            .collection('public_profiles')
-            .doc(uid)
-            .set({
-          'id': uid,
-          'username': username,
-          'current_level': 1,
-          'is_vip': false,
-          'lame_points': 0,
-          'country': "Monde",
-          'total_lame_earned': 0,
-          'total_distance_km': 0.0,
-          'total_trips_count': 0,
-          'unlocked_badges': [],
-          'created_at': FieldValue.serverTimestamp(),
-          'updated_at': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
-
-        // 3. Mise à jour du DisplayName
+        // 2. Mise à jour du DisplayName
         try {
           await user.updateDisplayName(username);
         } catch (_) {}

@@ -460,392 +460,392 @@ exports.validateTrip = onCall(async (request) => {
             const preCheckDoc = await preCheckRef.get();
             const alreadyReachedPoi = preCheckDoc.exists && preCheckDoc.data()?.status === 'completedPendingReward';
 
-                if (!alreadyReachedPoi) {
-                    const lat1 = Number(userLoc.latitude);
-                    const lon1 = Number(userLoc.longitude);
-                    const lat2 = Number(poiLoc.latitude);
-                    const lon2 = Number(poiLoc.longitude);
-                    const R = 6371e3; // mètres
-                    const φ1 = lat1 * Math.PI / 180;
-                    const φ2 = lat2 * Math.PI / 180;
-                    const Δφ = (lat2 - lat1) * Math.PI / 180;
-                    const Δλ = (lon2 - lon1) * Math.PI / 180;
-                    const a = Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
-                        Math.cos(φ1) * Math.cos(φ2) *
-                        Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
-                    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-                    const distM = R * c;
+            if (!alreadyReachedPoi) {
+                const lat1 = Number(userLoc.latitude);
+                const lon1 = Number(userLoc.longitude);
+                const lat2 = Number(poiLoc.latitude);
+                const lon2 = Number(poiLoc.longitude);
+                const R = 6371e3; // mètres
+                const φ1 = lat1 * Math.PI / 180;
+                const φ2 = lat2 * Math.PI / 180;
+                const Δφ = (lat2 - lat1) * Math.PI / 180;
+                const Δλ = (lon2 - lon1) * Math.PI / 180;
+                const a = Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
+                    Math.cos(φ1) * Math.cos(φ2) *
+                    Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
+                const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+                const distM = R * c;
 
-                    if (distM > 150.0) {
-                        console.warn(`⚠️ [ANTI-TRICHE POI] Utilisateur ${userId} trop éloigné du POI (${distM.toFixed(1)}m > 150m)`);
-                        throw new HttpsError('permission-denied', `Vous êtes trop éloigné du lieu du défi (${Math.round(distM)}m). Rapprochez-vous pour valider.`);
-                    }
+                if (distM > 150.0) {
+                    console.warn(`⚠️ [ANTI-TRICHE POI] Utilisateur ${userId} trop éloigné du POI (${distM.toFixed(1)}m > 150m)`);
+                    throw new HttpsError('permission-denied', `Vous êtes trop éloigné du lieu du défi (${Math.round(distM)}m). Rapprochez-vous pour valider.`);
                 }
+            }
 
-                challengeReward = Math.min(Math.round(data.amountToAdd || 0), 500);
+            challengeReward = Math.min(Math.round(data.amountToAdd || 0), 500);
+            isVerifiedChallenge = true;
+        } else {
+            const challengeDoc = await admin.firestore().collection('challenges').doc(challengeId).get();
+            if (challengeDoc.exists && challengeDoc.data().active !== false) {
                 isVerifiedChallenge = true;
-            } else {
-                const challengeDoc = await admin.firestore().collection('challenges').doc(challengeId).get();
-                if (challengeDoc.exists && challengeDoc.data().active !== false) {
-                    isVerifiedChallenge = true;
-                    const cData = challengeDoc.data();
-                    challengeReward = Math.round(cData.reward_lame ?? cData.reward ?? 0);
-                    if (challengeReward <= 0) {
-                        throw new HttpsError('invalid-argument', 'Récompense du défi non valide.');
-                    }
-                } else {
-                    throw new HttpsError('not-found', 'Défi introuvable ou expiré.');
-                }
-            }
-        }
-
-        // Plafonnement du montant
-        let amountToAdd = Math.round(data.amountToAdd || 0);
-        if (isVerifiedChallenge) {
-            if (challengeId && challengeId.startsWith('poi_')) {
-                if (amountToAdd <= 0) {
-                    throw new HttpsError('invalid-argument', 'Montant de Lames pour le défi POI invalide.');
-                }
-                if (amountToAdd > 500) {
-                    console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Récompense défi POI anormalement élevée (${amountToAdd}) par ${userId}`);
-                    throw new HttpsError('permission-denied', 'Montant de récompense défi POI trop élevé (maximum 500 Lames autorisées).');
+                const cData = challengeDoc.data();
+                challengeReward = Math.round(cData.reward_lame ?? cData.reward ?? 0);
+                if (challengeReward <= 0) {
+                    throw new HttpsError('invalid-argument', 'Récompense du défi non valide.');
                 }
             } else {
-                if (amountToAdd > challengeReward) {
-                    if (amountToAdd > challengeReward * 3.0) {
-                        console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Récompense de défi anormalement élevée (${amountToAdd} > ${challengeReward * 3.0}) par ${userId}`);
-                        throw new HttpsError('permission-denied', 'Récompense de défi anormalement élevée (triche détectée).');
-                    }
-                } else {
-                    amountToAdd = challengeReward; // Sécurité : on ne peut pas recevoir moins que la base
-                }
+                throw new HttpsError('not-found', 'Défi introuvable ou expiré.');
             }
         }
+    }
 
-        if (amountToAdd <= 0) {
-            throw new HttpsError('invalid-argument', 'Montant de Lames invalide.');
-        }
-
-        // 🛡️ ANTI-TRICHE 1 : Si le client a déjà détecté une triche, on rejette immédiatement
-        if (cheatDetected && !isVerifiedChallenge) {
-            console.warn(`⚠️ [ANTI-TRICHE CLIENT] Trajet rejeté (${cheatReason}) par ${userId}`);
-            throw new HttpsError('permission-denied', `Trajet invalide : ${cheatReason}`);
-        }
-
-        // Anti-triche 2 : Plafond max absolu de Lames par trajet (1500 pour trajets, 3000 pour défis vérifiés)
-        const maxCeiling = isVerifiedChallenge ? 3000 : 1500;
-        if (amountToAdd > maxCeiling) {
-            console.warn(`⚠️ [ANTI-TRICHE] Tentative d'attribution suspecte (${amountToAdd} Lames, max: ${maxCeiling}) par ${userId} (source: ${source})`);
-            throw new HttpsError('permission-denied', `Montant de Lames dépassant le plafond maximal autorisé (${maxCeiling}).`);
-        }
-
-        const userRef = admin.firestore().collection('users').doc(userId);
-        const statsRef = admin.firestore().collection('user_stats').doc(userId);
-        let newlyUnlockedBadges = [];
-
-        try {
-            await admin.firestore().runTransaction(async (transaction) => {
-                const userDoc = await transaction.get(userRef);
-                const statsDoc = await transaction.get(statsRef);
-                if (!userDoc.exists) {
-                    throw new HttpsError('not-found', 'Profil utilisateur introuvable.');
+    // Plafonnement du montant
+    let amountToAdd = Math.round(data.amountToAdd || 0);
+    if (isVerifiedChallenge) {
+        if (challengeId && challengeId.startsWith('poi_')) {
+            if (amountToAdd <= 0) {
+                throw new HttpsError('invalid-argument', 'Montant de Lames pour le défi POI invalide.');
+            }
+            if (amountToAdd > 500) {
+                console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Récompense défi POI anormalement élevée (${amountToAdd}) par ${userId}`);
+                throw new HttpsError('permission-denied', 'Montant de récompense défi POI trop élevé (maximum 500 Lames autorisées).');
+            }
+        } else {
+            if (amountToAdd > challengeReward) {
+                if (amountToAdd > challengeReward * 3.0) {
+                    console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Récompense de défi anormalement élevée (${amountToAdd} > ${challengeReward * 3.0}) par ${userId}`);
+                    throw new HttpsError('permission-denied', 'Récompense de défi anormalement élevée (triche détectée).');
                 }
-                const statsData = statsDoc.exists ? statsDoc.data() : {};
+            } else {
+                amountToAdd = challengeReward; // Sécurité : on ne peut pas recevoir moins que la base
+            }
+        }
+    }
 
-                let dbDistanceMeters = Number(data.distanceMeters || 0);
-                let dbDurationSeconds = Number(data.durationSeconds || 0);
+    if (amountToAdd <= 0) {
+        throw new HttpsError('invalid-argument', 'Montant de Lames invalide.');
+    }
 
-                // 🚨 FIX 1 & 3 : VÉRIFICATION SERVEUR DES DONNÉES EN BD (trip_logs)
-                let tripLogData = null;
+    // 🛡️ ANTI-TRICHE 1 : Si le client a déjà détecté une triche, on rejette immédiatement
+    if (cheatDetected && !isVerifiedChallenge) {
+        console.warn(`⚠️ [ANTI-TRICHE CLIENT] Trajet rejeté (${cheatReason}) par ${userId}`);
+        throw new HttpsError('permission-denied', `Trajet invalide : ${cheatReason}`);
+    }
+
+    // Anti-triche 2 : Plafond max absolu de Lames par trajet (1500 pour trajets, 3000 pour défis vérifiés)
+    const maxCeiling = isVerifiedChallenge ? 3000 : 1500;
+    if (amountToAdd > maxCeiling) {
+        console.warn(`⚠️ [ANTI-TRICHE] Tentative d'attribution suspecte (${amountToAdd} Lames, max: ${maxCeiling}) par ${userId} (source: ${source})`);
+        throw new HttpsError('permission-denied', `Montant de Lames dépassant le plafond maximal autorisé (${maxCeiling}).`);
+    }
+
+    const userRef = admin.firestore().collection('users').doc(userId);
+    const statsRef = admin.firestore().collection('user_stats').doc(userId);
+    let newlyUnlockedBadges = [];
+
+    try {
+        await admin.firestore().runTransaction(async (transaction) => {
+            const userDoc = await transaction.get(userRef);
+            const statsDoc = await transaction.get(statsRef);
+            if (!userDoc.exists) {
+                throw new HttpsError('not-found', 'Profil utilisateur introuvable.');
+            }
+            const statsData = statsDoc.exists ? statsDoc.data() : {};
+
+            let dbDistanceMeters = Number(data.distanceMeters || 0);
+            let dbDurationSeconds = Number(data.durationSeconds || 0);
+
+            // 🚨 FIX 1 & 3 : VÉRIFICATION SERVEUR DES DONNÉES EN BD (trip_logs)
+            let tripLogData = null;
+            if (tripId && !isVerifiedChallenge) {
+                const tripRef = userRef.collection('trip_logs').doc(tripId);
+                const tripDoc = await transaction.get(tripRef);
+                if (!tripDoc.exists) {
+                    throw new HttpsError('not-found', 'Journal de trajet introuvable en base de données.');
+                }
+
+                tripLogData = tripDoc.data();
+                if (tripLogData.cheat_detected === true) {
+                    throw new HttpsError('permission-denied', 'Trajet marqué comme triché par le système.');
+                }
+                if (tripLogData.validation_status === 'validated') {
+                    throw new HttpsError('already-exists', 'Ce trajet a déjà été validé.');
+                }
+
+                // Récupération stricte depuis la BD pour les calculs anti-triche
+                dbDistanceMeters = Number(tripLogData.actual_distance_meters ?? dbDistanceMeters);
+                dbDurationSeconds = Number(tripLogData.actual_duration_seconds ?? dbDurationSeconds);
+
+                // Anti-triche : Vérification de la durée réelle écoulée depuis le début du trajet
+                if (tripLogData.started_at) {
+                    const startedAtMs = tripLogData.started_at.toMillis ? tripLogData.started_at.toMillis() : new Date(tripLogData.started_at).getTime();
+                    if (!isNaN(startedAtMs)) {
+                        const nowMs = Date.now();
+                        const realElapsedSeconds = Math.max(0, (nowMs - startedAtMs) / 1000);
+                        // Tolérance de 30% pour légères désynchronisations réseau
+                        if (dbDurationSeconds > 30 && realElapsedSeconds < dbDurationSeconds * 0.7) {
+                            console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Durée déclarée (${dbDurationSeconds}s) bien supérieure au temps réel écoulé (${realElapsedSeconds.toFixed(0)}s) pour ${userId}`);
+                            throw new HttpsError('permission-denied', "Durée de trajet incohérente avec l'horodatage de début.");
+                        }
+                    }
+                }
+
+                // Anti-triche : Distance déclarée vs distance estimée à l'origine
+                const estDist = Number(tripLogData.estimated_distance_meters || 0);
+                if (estDist > 500 && dbDistanceMeters > estDist * 3.0) {
+                    console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Distance déclarée (${dbDistanceMeters}m) anormalement supérieure à l'estimation (${estDist}m) pour ${userId}`);
+                    throw new HttpsError('permission-denied', "Distance déclarée incohérente avec l'itinéraire prévu.");
+                }
+            }
+
+            // Validation physique et cohérence pour tout trajet classique (avec ou sans tripId)
+            if (!isVerifiedChallenge) {
+                if (dbDistanceMeters <= 0) {
+                    throw new HttpsError('invalid-argument', 'Distance de trajet invalide.');
+                }
+
+                // Validation Physique Serveur
+                if (dbDurationSeconds > 0) {
+                    const speedKmh = (dbDistanceMeters / 1000) / (dbDurationSeconds / 3600);
+                    const maxPhysicalSpeed = travelMode === 'bicycling' ? 70.0 : (travelMode === 'transit' ? 140.0 : 35.0);
+
+                    if (speedKmh > maxPhysicalSpeed) {
+                        console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Vitesse physiquement impossible: ${speedKmh.toFixed(1)} km/h en ${travelMode} par ${userId}`);
+                        throw new HttpsError('permission-denied', `Vitesse physiquement impossible détectée (${speedKmh.toFixed(1)} km/h). Trajet rejeté.`);
+                    }
+                }
+
+                // Plafond réaliste de Lames par distance (base 45 Lames/km + 30, x5.0 pour multiplicateurs cumulés max)
+                const baseMaxAllowed = Math.ceil((dbDistanceMeters / 1000) * 45) + 30;
+                const maxAllowedForDistance = Math.ceil(baseMaxAllowed * 5.0);
+
+                if (amountToAdd > maxAllowedForDistance) {
+                    console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Incohérence Lames/Distance: ${amountToAdd} Lames demandées pour ${(dbDistanceMeters / 1000).toFixed(2)}km par ${userId}`);
+                    throw new HttpsError('permission-denied', `Montant de Lames incohérent avec la distance parcourue.`);
+                }
+            }
+
+            // 🚨 FIX 3 : VÉRIFICATION QUE L'UTILISATEUR A BIEN COMMENCÉ LE DÉFI DANS user_challenges
+            if (isVerifiedChallenge && challengeId) {
+                const userChallengeRef = admin.firestore().collection('user_challenges').doc(`${userId}_${challengeId}`);
+                const userChallengeDoc = await transaction.get(userChallengeRef);
+                const validStatuses = ['inProgress', 'completedPendingReward', 'rewardClaimed'];
+
+                const isNewDailyChallengeAttempt = (ucData) => {
+                    const completedAtMs = ucData.completed_at?.toMillis ? ucData.completed_at.toMillis() : 0;
+                    if (completedAtMs <= 0 || ucData.status === 'rewardClaimed') return false;
+                    // Autoriser une nouvelle tentative si > 20h ou si le jour calendaire (Europe/Paris) a changé
+                    const nowMs = Date.now();
+                    if ((nowMs - completedAtMs) > 20 * 3600 * 1000) return true;
+                    const tz = 'Europe/Paris';
+                    const lastDay = new Date(completedAtMs).toLocaleDateString('fr-CA', { timeZone: tz });
+                    const today = new Date(nowMs).toLocaleDateString('fr-CA', { timeZone: tz });
+                    return lastDay !== today;
+                };
+
+                if (challengeId.startsWith('poi_')) {
+                    if (!userChallengeDoc.exists) {
+                        throw new HttpsError('permission-denied', 'Défi POI non commencé ou introuvable dans vos défis.');
+                    }
+                    const ucData = userChallengeDoc.data();
+                    const isNewDailyAttempt = isNewDailyChallengeAttempt(ucData);
+                    if (!isNewDailyAttempt && (ucData.reward_already_credited === true || ucData.completed === true)) {
+                        throw new HttpsError('already-exists', 'Ce défi a déjà été validé et récompensé.');
+                    }
+                    transaction.set(userChallengeRef, {
+                        user_id: userId,
+                        challenge_id: challengeId,
+                        reward_already_credited: true,
+                        status: 'rewardClaimed',
+                        completed_at: admin.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true });
+                } else {
+                    if (!userChallengeDoc.exists || !validStatuses.includes(userChallengeDoc.data().status)) {
+                        throw new HttpsError('permission-denied', 'Défi non commencé ou invalide dans vos défis.');
+                    }
+                    const ucData = userChallengeDoc.data();
+                    const isNewDailyAttempt = isNewDailyChallengeAttempt(ucData);
+                    if (!isNewDailyAttempt && (ucData.reward_already_credited === true || ucData.completed === true)) {
+                        throw new HttpsError('already-exists', 'Ce défi a déjà été validé et récompensé.');
+                    }
+                    transaction.set(userChallengeRef, {
+                        user_id: userId,
+                        challenge_id: challengeId,
+                        reward_already_credited: true,
+                        status: 'rewardClaimed',
+                        completed_at: admin.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true });
+                }
+            }
+
+            // Cooldown de 10 minutes SEULEMENT pour les validations de trajet ou de visite
+            const sourceLower = source.toLowerCase();
+            const isTripSource = !isVerifiedChallenge && (sourceLower.startsWith('trajet') || sourceLower.startsWith('visite'));
+
+            if (isTripSource) {
+                const lastTripTime = statsData.last_trip_timestamp;
+                const now = admin.firestore.Timestamp.now();
+
+                if (lastTripTime) {
+                    const elapsedMs = now.toMillis() - lastTripTime.toMillis();
+                        if (elapsedMs < 2 * 60 * 1000) {
+                            const remainingSec = Math.ceil((2 * 60 * 1000 - elapsedMs) / 1000);
+                            throw new HttpsError('resource-exhausted', `Vous allez trop vite ! Veuillez attendre ${remainingSec}s avant de valider un autre trajet.`);
+                        }
+                    }
+
+                    // Vérification de la cohérence de durée par rapport au début réel du trajet (si disponible dans trip_logs)
+                    if (tripLogData && tripLogData.started_at) {
+                        const startedMs = typeof tripLogData.started_at.toMillis === 'function'
+                            ? tripLogData.started_at.toMillis()
+                            : new Date(tripLogData.started_at).getTime();
+                        const tripElapsedSec = (now.toMillis() - startedMs) / 1000;
+                        if (tripElapsedSec > 0 && dbDurationSeconds > tripElapsedSec + 180) {
+                            console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Durée déclarée (${dbDurationSeconds}s) supérieure au temps réel du trajet (${tripElapsedSec.toFixed(0)}s) pour ${userId}`);
+                            throw new HttpsError('permission-denied', `Durée de trajet incohérente avec le temps réel écoulé.`);
+                        }
+                    }
+                }
+
+                const userData = userDoc.data() || {};
+                const currentLame = userData.lame_points || 0;
+                const currentTotalEarned = userData.total_lame_earned || 0;
+                const newTotalEarned = currentTotalEarned + amountToAdd;
+
+                const updateData = {
+                    lame_points: currentLame + amountToAdd,
+                    total_lame_earned: newTotalEarned,
+                    updated_at: admin.firestore.FieldValue.serverTimestamp()
+                };
+
+                const currentDist = Number(userData.total_distance_km) || 0.0;
+                const currentTrips = Number(userData.total_trips_count) || 0;
+                const currentCals = Number(userData.total_calories_burned) || 0;
+                const currentFriends = (userData.friend_ids || []).length;
+                const existingBadges = new Set(userData.unlocked_badges || []);
+                const localNewBadges = [];
+
+                let newDist = currentDist;
+                let newTrips = currentTrips;
+                let newCals = currentCals;
+
+                // Mise à jour sécurisée des statistiques côté serveur pour tout trajet ou défi réel
+                if ((isTripSource || isVerifiedChallenge) && dbDistanceMeters > 0) {
+                    const addedKm = parseFloat((dbDistanceMeters / 1000.0).toFixed(3));
+                    let addedCals = 0;
+                    if (travelMode === 'bicycling') {
+                        addedCals = Math.round(addedKm * 30);
+                    } else if (travelMode === 'walking') {
+                        addedCals = Math.round(addedKm * 60);
+                    } // 0 calorie pour transit / bus
+                    newDist = parseFloat((currentDist + addedKm).toFixed(3));
+                    newTrips = currentTrips + 1;
+                    newCals = currentCals + addedCals;
+
+                    updateData.total_distance_km = newDist;
+                    updateData.total_trips_count = newTrips;
+                    updateData.total_calories_burned = newCals;
+                }
+
+                // Promotion automatique statut VIP si Niveau 30+
+                checkAndApplyVipStatus(newTotalEarned, updateData);
+
+                const isVipUser = (updateData.is_vip !== undefined) ? updateData.is_vip : (userData.is_vip || false);
+                const userLevel = updateData.current_level || userData.current_level || 1;
+
+                // 🏅 ÉVALUATION SÉCURISÉE DES 10 BADGES OFFICIELS (Anti-triche serveur)
+                function checkBadge(badgeId, condition) {
+                    if (condition && !existingBadges.has(badgeId)) {
+                        existingBadges.add(badgeId);
+                        localNewBadges.push(badgeId);
+                    }
+                }
+
+                checkBadge('first_km', newDist >= 1.0);
+                checkBadge('endurance_10km', newDist >= 10.0);
+                checkBadge('marathon', newDist >= 42.0);
+                checkBadge('hundred_km', newDist >= 100.0);
+                checkBadge('fifty_trips', newTrips >= 50);
+                checkBadge('hundred_trips', newTrips >= 100);
+                checkBadge('burn_thousand_calories', newCals >= 1000);
+                checkBadge('social_butterfly', currentFriends >= 10);
+                checkBadge('level_master', userLevel >= 50);
+                checkBadge('vip_member', isVipUser);
+
+                const allBadges = Array.from(existingBadges);
+                updateData.unlocked_badges = allBadges;
+                newlyUnlockedBadges = localNewBadges;
+
+                transaction.update(userRef, updateData);
+
+                // Synchronisation du profil public (le classement lit public_profiles)
+                const publicTripUpdate = {
+                    lame_points: currentLame + amountToAdd,
+                    total_lame_earned: newTotalEarned,
+                    current_level: updateData.current_level || userLevel,
+                    is_vip: isVipUser,
+                    total_distance_km: newDist,
+                    total_trips_count: newTrips,
+                    unlocked_badges: allBadges,
+                    updated_at: admin.firestore.FieldValue.serverTimestamp()
+                };
+                transaction.set(admin.firestore().collection('public_profiles').doc(userId), publicTripUpdate, { merge: true });
+
+                if (isTripSource) {
+                    transaction.set(statsRef, {
+                        last_trip_timestamp: admin.firestore.FieldValue.serverTimestamp(),
+                        updated_at: admin.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true });
+                }
+
+                // 🆕 MISE À JOUR DU TRIP_LOG POUR LE LIER AUX LAMES
                 if (tripId && !isVerifiedChallenge) {
                     const tripRef = userRef.collection('trip_logs').doc(tripId);
-                    const tripDoc = await transaction.get(tripRef);
-                    if (!tripDoc.exists) {
-                        throw new HttpsError('not-found', 'Journal de trajet introuvable en base de données.');
-                    }
-
-                    tripLogData = tripDoc.data();
-                    if (tripLogData.cheat_detected === true) {
-                        throw new HttpsError('permission-denied', 'Trajet marqué comme triché par le système.');
-                    }
-                    if (tripLogData.validation_status === 'validated') {
-                        throw new HttpsError('already-exists', 'Ce trajet a déjà été validé.');
-                    }
-
-                    // Récupération stricte depuis la BD pour les calculs anti-triche
-                    dbDistanceMeters = Number(tripLogData.actual_distance_meters ?? dbDistanceMeters);
-                    dbDurationSeconds = Number(tripLogData.actual_duration_seconds ?? dbDurationSeconds);
-
-                    // Anti-triche : Vérification de la durée réelle écoulée depuis le début du trajet
-                    if (tripLogData.started_at) {
-                        const startedAtMs = tripLogData.started_at.toMillis ? tripLogData.started_at.toMillis() : new Date(tripLogData.started_at).getTime();
-                        if (!isNaN(startedAtMs)) {
-                            const nowMs = Date.now();
-                            const realElapsedSeconds = Math.max(0, (nowMs - startedAtMs) / 1000);
-                            // Tolérance de 30% pour légères désynchronisations réseau
-                            if (dbDurationSeconds > 30 && realElapsedSeconds < dbDurationSeconds * 0.7) {
-                                console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Durée déclarée (${dbDurationSeconds}s) bien supérieure au temps réel écoulé (${realElapsedSeconds.toFixed(0)}s) pour ${userId}`);
-                                throw new HttpsError('permission-denied', "Durée de trajet incohérente avec l'horodatage de début.");
-                            }
-                        }
-                    }
-
-                    // Anti-triche : Distance déclarée vs distance estimée à l'origine
-                    const estDist = Number(tripLogData.estimated_distance_meters || 0);
-                    if (estDist > 500 && dbDistanceMeters > estDist * 3.0) {
-                        console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Distance déclarée (${dbDistanceMeters}m) anormalement supérieure à l'estimation (${estDist}m) pour ${userId}`);
-                        throw new HttpsError('permission-denied', "Distance déclarée incohérente avec l'itinéraire prévu.");
-                    }
-                }
-
-                // Validation physique et cohérence pour tout trajet classique (avec ou sans tripId)
-                if (!isVerifiedChallenge) {
-                    if (dbDistanceMeters <= 0) {
-                        throw new HttpsError('invalid-argument', 'Distance de trajet invalide.');
-                    }
-
-                    // Validation Physique Serveur
-                    if (dbDurationSeconds > 0) {
-                        const speedKmh = (dbDistanceMeters / 1000) / (dbDurationSeconds / 3600);
-                        const maxPhysicalSpeed = travelMode === 'bicycling' ? 70.0 : (travelMode === 'transit' ? 140.0 : 35.0);
-
-                        if (speedKmh > maxPhysicalSpeed) {
-                            console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Vitesse physiquement impossible: ${speedKmh.toFixed(1)} km/h en ${travelMode} par ${userId}`);
-                            throw new HttpsError('permission-denied', `Vitesse physiquement impossible détectée (${speedKmh.toFixed(1)} km/h). Trajet rejeté.`);
-                        }
-                    }
-
-                    // Plafond réaliste de Lames par distance (base 45 Lames/km + 30, x5.0 pour multiplicateurs cumulés max)
-                    const baseMaxAllowed = Math.ceil((dbDistanceMeters / 1000) * 45) + 30;
-                    const maxAllowedForDistance = Math.ceil(baseMaxAllowed * 5.0);
-
-                    if (amountToAdd > maxAllowedForDistance) {
-                        console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Incohérence Lames/Distance: ${amountToAdd} Lames demandées pour ${(dbDistanceMeters / 1000).toFixed(2)}km par ${userId}`);
-                        throw new HttpsError('permission-denied', `Montant de Lames incohérent avec la distance parcourue.`);
-                    }
-                }
-
-                // 🚨 FIX 3 : VÉRIFICATION QUE L'UTILISATEUR A BIEN COMMENCÉ LE DÉFI DANS user_challenges
-                if (isVerifiedChallenge && challengeId) {
-                    const userChallengeRef = admin.firestore().collection('user_challenges').doc(`${userId}_${challengeId}`);
-                    const userChallengeDoc = await transaction.get(userChallengeRef);
-                    const validStatuses = ['inProgress', 'completedPendingReward', 'rewardClaimed'];
-
-                    const isNewDailyChallengeAttempt = (ucData) => {
-                        const completedAtMs = ucData.completed_at?.toMillis ? ucData.completed_at.toMillis() : 0;
-                        if (completedAtMs <= 0 || ucData.status === 'rewardClaimed') return false;
-                        // Autoriser une nouvelle tentative si > 20h ou si le jour calendaire (Europe/Paris) a changé
-                        const nowMs = Date.now();
-                        if ((nowMs - completedAtMs) > 20 * 3600 * 1000) return true;
-                        const tz = 'Europe/Paris';
-                        const lastDay = new Date(completedAtMs).toLocaleDateString('fr-CA', { timeZone: tz });
-                        const today = new Date(nowMs).toLocaleDateString('fr-CA', { timeZone: tz });
-                        return lastDay !== today;
-                    };
-
-                    if (challengeId.startsWith('poi_')) {
-                        if (!userChallengeDoc.exists) {
-                            throw new HttpsError('permission-denied', 'Défi POI non commencé ou introuvable dans vos défis.');
-                        }
-                        const ucData = userChallengeDoc.data();
-                        const isNewDailyAttempt = isNewDailyChallengeAttempt(ucData);
-                        if (!isNewDailyAttempt && (ucData.reward_already_credited === true || ucData.completed === true)) {
-                            throw new HttpsError('already-exists', 'Ce défi a déjà été validé et récompensé.');
-                        }
-                        transaction.set(userChallengeRef, {
-                            user_id: userId,
-                            challenge_id: challengeId,
-                            reward_already_credited: true,
-                            status: 'rewardClaimed',
-                            completed_at: admin.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
-                    } else {
-                        if (!userChallengeDoc.exists || !validStatuses.includes(userChallengeDoc.data().status)) {
-                            throw new HttpsError('permission-denied', 'Défi non commencé ou invalide dans vos défis.');
-                        }
-                        const ucData = userChallengeDoc.data();
-                        const isNewDailyAttempt = isNewDailyChallengeAttempt(ucData);
-                        if (!isNewDailyAttempt && (ucData.reward_already_credited === true || ucData.completed === true)) {
-                            throw new HttpsError('already-exists', 'Ce défi a déjà été validé et récompensé.');
-                        }
-                        transaction.set(userChallengeRef, {
-                            user_id: userId,
-                            challenge_id: challengeId,
-                            reward_already_credited: true,
-                            status: 'rewardClaimed',
-                            completed_at: admin.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
-                    }
-                }
-
-                    // Cooldown de 10 minutes SEULEMENT pour les validations de trajet ou de visite
-                    const sourceLower = source.toLowerCase();
-                    const isTripSource = !isVerifiedChallenge && (sourceLower.startsWith('trajet') || sourceLower.startsWith('visite'));
-
-                    if (isTripSource) {
-                        const lastTripTime = statsData.last_trip_timestamp;
-                        const now = admin.firestore.Timestamp.now();
-
-                        if (lastTripTime) {
-                            const elapsedMs = now.toMillis() - lastTripTime.toMillis();
-                            if (elapsedMs < 10 * 60 * 1000) {
-                                const remainingSec = Math.ceil((10 * 60 * 1000 - elapsedMs) / 1000);
-                                throw new HttpsError('resource-exhausted', `Vous allez trop vite ! Veuillez attendre ${remainingSec}s avant de valider un autre trajet.`);
-                            }
-                        }
-
-                        // Vérification de la cohérence de durée par rapport au début réel du trajet (si disponible dans trip_logs)
-                        if (tripLogData && tripLogData.started_at) {
-                            const startedMs = typeof tripLogData.started_at.toMillis === 'function'
-                                ? tripLogData.started_at.toMillis()
-                                : new Date(tripLogData.started_at).getTime();
-                            const tripElapsedSec = (now.toMillis() - startedMs) / 1000;
-                            if (tripElapsedSec > 0 && dbDurationSeconds > tripElapsedSec + 180) {
-                                console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Durée déclarée (${dbDurationSeconds}s) supérieure au temps réel du trajet (${tripElapsedSec.toFixed(0)}s) pour ${userId}`);
-                                throw new HttpsError('permission-denied', `Durée de trajet incohérente avec le temps réel écoulé.`);
-                            }
-                        }
-                    }
-
-                    const userData = userDoc.data() || {};
-                    const currentLame = userData.lame_points || 0;
-                    const currentTotalEarned = userData.total_lame_earned || 0;
-                    const newTotalEarned = currentTotalEarned + amountToAdd;
-
-                    const updateData = {
-                        lame_points: currentLame + amountToAdd,
-                        total_lame_earned: newTotalEarned,
-                        updated_at: admin.firestore.FieldValue.serverTimestamp()
-                    };
-
-                    const currentDist = Number(userData.total_distance_km) || 0.0;
-                    const currentTrips = Number(userData.total_trips_count) || 0;
-                    const currentCals = Number(userData.total_calories_burned) || 0;
-                    const currentFriends = (userData.friend_ids || []).length;
-                    const existingBadges = new Set(userData.unlocked_badges || []);
-                    const localNewBadges = [];
-
-                    let newDist = currentDist;
-                    let newTrips = currentTrips;
-                    let newCals = currentCals;
-
-                        // Mise à jour sécurisée des statistiques côté serveur pour tout trajet ou défi réel
-                        if ((isTripSource || isVerifiedChallenge) && dbDistanceMeters > 0) {
-                            const addedKm = parseFloat((dbDistanceMeters / 1000.0).toFixed(3));
-                            let addedCals = 0;
-                            if (travelMode === 'bicycling') {
-                                addedCals = Math.round(addedKm * 30);
-                            } else if (travelMode === 'walking') {
-                                addedCals = Math.round(addedKm * 60);
-                            } // 0 calorie pour transit / bus
-                            newDist = parseFloat((currentDist + addedKm).toFixed(3));
-                            newTrips = currentTrips + 1;
-                            newCals = currentCals + addedCals;
-
-                            updateData.total_distance_km = newDist;
-                            updateData.total_trips_count = newTrips;
-                            updateData.total_calories_burned = newCals;
-                        }
-
-                        // Promotion automatique statut VIP si Niveau 30+
-                        checkAndApplyVipStatus(newTotalEarned, updateData);
-
-                        const isVipUser = (updateData.is_vip !== undefined) ? updateData.is_vip : (userData.is_vip || false);
-                        const userLevel = updateData.current_level || userData.current_level || 1;
-
-                        // 🏅 ÉVALUATION SÉCURISÉE DES 10 BADGES OFFICIELS (Anti-triche serveur)
-                        function checkBadge(badgeId, condition) {
-                            if (condition && !existingBadges.has(badgeId)) {
-                                existingBadges.add(badgeId);
-                                localNewBadges.push(badgeId);
-                            }
-                        }
-
-                        checkBadge('first_km', newDist >= 1.0);
-                        checkBadge('endurance_10km', newDist >= 10.0);
-                        checkBadge('marathon', newDist >= 42.0);
-                        checkBadge('hundred_km', newDist >= 100.0);
-                        checkBadge('fifty_trips', newTrips >= 50);
-                        checkBadge('hundred_trips', newTrips >= 100);
-                        checkBadge('burn_thousand_calories', newCals >= 1000);
-                        checkBadge('social_butterfly', currentFriends >= 10);
-                        checkBadge('level_master', userLevel >= 50);
-                        checkBadge('vip_member', isVipUser);
-
-                        const allBadges = Array.from(existingBadges);
-                        updateData.unlocked_badges = allBadges;
-                        newlyUnlockedBadges = localNewBadges;
-
-                        transaction.update(userRef, updateData);
-
-                        // Synchronisation du profil public (le classement lit public_profiles)
-                        const publicTripUpdate = {
-                            lame_points: currentLame + amountToAdd,
-                            total_lame_earned: newTotalEarned,
-                            current_level: updateData.current_level || userLevel,
-                            is_vip: isVipUser,
-                            total_distance_km: newDist,
-                            total_trips_count: newTrips,
-                            unlocked_badges: allBadges,
-                            updated_at: admin.firestore.FieldValue.serverTimestamp()
-                        };
-                        transaction.set(admin.firestore().collection('public_profiles').doc(userId), publicTripUpdate, { merge: true });
-
-                        if (isTripSource) {
-                            transaction.set(statsRef, {
-                                last_trip_timestamp: admin.firestore.FieldValue.serverTimestamp(),
-                                updated_at: admin.firestore.FieldValue.serverTimestamp()
-                            }, { merge: true });
-                        }
-
-                        // 🆕 MISE À JOUR DU TRIP_LOG POUR LE LIER AUX LAMES
-                        if (tripId && !isVerifiedChallenge) {
-                            const tripRef = userRef.collection('trip_logs').doc(tripId);
-                            transaction.update(tripRef, {
-                                lames_earned: amountToAdd,
-                                validation_status: 'validated',
-                                validated_at: admin.firestore.FieldValue.serverTimestamp()
-                            });
-                        }
-
-                        // 🆕 HISTORIQUE ENRICHI AVEC METADATA
-                        const historyRef = userRef.collection('lame_history').doc();
-                        const historyData = {
-                            amount: amountToAdd,
-                            source: source,
-                            timestamp: admin.firestore.FieldValue.serverTimestamp(),
-                            type: isVerifiedChallenge ? 'challenge' : 'trip',
-                            metadata: {}
-                        };
-
-                        if (isVerifiedChallenge) {
-                            historyData.metadata = { challenge_id: challengeId, challenge_reward: challengeReward };
-                        } else {
-                            const computedAvgSpeedKmh = dbDurationSeconds > 0 ? parseFloat(((dbDistanceMeters / 1000) / (dbDurationSeconds / 3600)).toFixed(2)) : 0;
-                            historyData.metadata = {
-                                trip_id: tripId,
-                                travel_mode: travelMode,
-                                distance_meters: dbDistanceMeters,
-                                duration_seconds: dbDurationSeconds,
-                                avg_speed_kmh: computedAvgSpeedKmh,
-                                start_location: startLocation,
-                                end_location: endLocation,
-                                cheat_detected: cheatDetected,
-                                cheat_reason: cheatReason
-                            };
-                        }
-                        transaction.set(historyRef, historyData);
+                    transaction.update(tripRef, {
+                        lames_earned: amountToAdd,
+                        validation_status: 'validated',
+                        validated_at: admin.firestore.FieldValue.serverTimestamp()
                     });
+                }
 
-            console.log(`✅ [VALIDATION SERVEUR] ${amountToAdd} Lames créditées pour ${userId} (${source}), badges: ${newlyUnlockedBadges.join(',')}`);
-            return { success: true, amountAdded: amountToAdd, newlyUnlockedBadges: newlyUnlockedBadges };
+                // 🆕 HISTORIQUE ENRICHI AVEC METADATA
+                const historyRef = userRef.collection('lame_history').doc();
+                const historyData = {
+                    amount: amountToAdd,
+                    source: source,
+                    timestamp: admin.firestore.FieldValue.serverTimestamp(),
+                    type: isVerifiedChallenge ? 'challenge' : 'trip',
+                    metadata: {}
+                };
 
-        } catch (error) {
-            console.error("❌ Erreur validateTrip :", error);
-            if (error instanceof HttpsError) throw error;
-            throw new HttpsError('internal', error.message);
-        }
-    });
+                if (isVerifiedChallenge) {
+                    historyData.metadata = { challenge_id: challengeId, challenge_reward: challengeReward };
+                } else {
+                    const computedAvgSpeedKmh = dbDurationSeconds > 0 ? parseFloat(((dbDistanceMeters / 1000) / (dbDurationSeconds / 3600)).toFixed(2)) : 0;
+                    historyData.metadata = {
+                        trip_id: tripId,
+                        travel_mode: travelMode,
+                        distance_meters: dbDistanceMeters,
+                        duration_seconds: dbDurationSeconds,
+                        avg_speed_kmh: computedAvgSpeedKmh,
+                        start_location: startLocation,
+                        end_location: endLocation,
+                        cheat_detected: cheatDetected,
+                        cheat_reason: cheatReason
+                    };
+                }
+                transaction.set(historyRef, historyData);
+            });
+
+        console.log(`✅ [VALIDATION SERVEUR] ${amountToAdd} Lames créditées pour ${userId} (${source}), badges: ${newlyUnlockedBadges.join(',')}`);
+        return { success: true, amountAdded: amountToAdd, newlyUnlockedBadges: newlyUnlockedBadges };
+
+    } catch (error) {
+        console.error("❌ Erreur validateTrip :", error);
+        if (error instanceof HttpsError) throw error;
+        throw new HttpsError('internal', error.message);
+    }
+});
 
 // --- FONCTION DE SYNCHRONISATION / RÉPARATION SÉCURISÉE DES BADGES & STATS ---
 exports.syncUserBadgesAndStats = onCall(async (request) => {
@@ -1419,7 +1419,9 @@ exports.placeBid = onCall(async (request) => {
             const currentHighestBid = parseFloat(
                 contestStateData.highest_bid ?? contestStateData.current_highest_bid ?? contestData.current_highest_bid ?? 0
             );
-            const minBid = parseFloat(contestData.min_bid || 10);
+            const rawMinBid = contestData.min_bid ?? contestData.details_json?.min_bid ?? 10;
+            const parsedMinBid = parseFloat(rawMinBid);
+            const minBid = (!isNaN(parsedMinBid) && parsedMinBid > 0) ? parsedMinBid : 10;
 
             if (contestData.status && contestData.status !== 'open') {
                 throw new HttpsError('failed-precondition', 'L\'enchère n\'est pas ouverte.');
@@ -1597,7 +1599,8 @@ exports.deleteUserAccount = onCall({ timeoutSeconds: 300, memory: '512MiB' }, as
     if (!context.auth) {
         throw new HttpsError('unauthenticated', 'Utilisateur non authentifié');
     }
-    verifyEmailVerified(context);
+    // Note RGPD (Art. 17) : ne pas bloquer la suppression si l'e-mail n'est pas vérifié
+    // (ex : faute de frappe à l'inscription). La sécurité repose sur le login récent (< 15 min).
 
     const userId = context.auth.uid;
     console.log(`⚠️ [RGPD] Suppression définitive du compte et des données pour ${userId}`);
@@ -1632,147 +1635,147 @@ exports.deleteUserAccount = onCall({ timeoutSeconds: 300, memory: '512MiB' }, as
         };
 
         // 1. Annulation des abonnements Stripe (Item 142)
-            if (typeof stripe !== 'undefined' && stripe) {
-                try {
-                    const userDocSnap = await userRef.get();
-                    const customerId = userDocSnap.data()?.stripe_customer_id;
-                    if (customerId) {
-                        const subs = await stripe.subscriptions.list({ customer: customerId, status: 'active' });
-                        for (const sub of subs.data) {
-                            await stripe.subscriptions.cancel(sub.id);
-                            console.log(`[RGPD] Abonnement Stripe ${sub.id} annulé pour ${userId}`);
-                        }
+        if (typeof stripe !== 'undefined' && stripe) {
+            try {
+                const userDocSnap = await userRef.get();
+                const customerId = userDocSnap.data()?.stripe_customer_id;
+                if (customerId) {
+                    const subs = await stripe.subscriptions.list({ customer: customerId, status: 'active' });
+                    for (const sub of subs.data) {
+                        await stripe.subscriptions.cancel(sub.id);
+                        console.log(`[RGPD] Abonnement Stripe ${sub.id} annulé pour ${userId}`);
                     }
-                } catch (stripeErr) {
-                    console.warn(`⚠️ Erreur annulation abonnements Stripe pour ${userId}:`, stripeErr.message);
                 }
+            } catch (stripeErr) {
+                console.warn(`⚠️ Erreur annulation abonnements Stripe pour ${userId}:`, stripeErr.message);
             }
-
-            // 2. Supprimer l'historique des lames, trajets et cashback (sous-collections)
-            const historyDocs = await userRef.collection('lame_history').get();
-            await deleteQueryDocsChunked(historyDocs);
-
-            const tripDocs = await userRef.collection('trip_logs').get();
-            await deleteQueryDocsChunked(tripDocs);
-
-            const cbSubDocs = await userRef.collection('cashback_history').get();
-            await deleteQueryDocsChunked(cbSubDocs);
-
-            // 3. Supprimer toutes les données liées dans les collections principales (Item 142)
-            const collectionsToDelete = [
-                'user_claimed_offers',
-                'user_challenges',
-                'contest_entries',
-                'cashback_claims',
-                'ocr_validations',
-                'campaign_donations'
-            ];
-            for (const col of collectionsToDelete) {
-                const snapshot = await admin.firestore().collection(col).where('user_id', '==', userId).get();
-                await deleteQueryDocsChunked(snapshot);
-            }
-
-            // 4. Supprimer les e-mails de la collection mail (Item 142)
-            if (userEmail) {
-                const mailToDocs = await admin.firestore().collection('mail').where('to', '==', userEmail).get();
-                await deleteQueryDocsChunked(mailToDocs);
-
-                const claimedContactDocs = await admin.firestore().collection('user_claimed_offers').where('user_email_contact', '==', userEmail).get();
-                await deleteQueryDocsChunked(claimedContactDocs);
-            }
-            const mailUserDocs = await admin.firestore().collection('mail').where('user_id', '==', userId).get();
-            await deleteQueryDocsChunked(mailUserDocs);
-
-            // 5. Supprimer la réservation de pseudo dans /usernames (Item 142)
-            const usernameDocs = await admin.firestore().collection('usernames').where('uid', '==', userId).get();
-            await deleteQueryDocsChunked(usernameDocs);
-
-            // 6. Anonymiser les enchères (contest_state) et tickets de tombola (raffle_tickets) (Item 142)
-            const contestStatesSnap = await admin.firestore().collection('contest_state').where('highest_bidder_user_id', '==', userId).get();
-            if (!contestStatesSnap.empty) {
-                const chunks = chunkArray(contestStatesSnap.docs, 400);
-                for (const chunk of chunks) {
-                    const b = admin.firestore().batch();
-                    chunk.forEach(doc => b.update(doc.ref, {
-                        highest_bidder_user_id: 'deleted_user',
-                        highest_bidder_name: 'Utilisateur supprimé'
-                    }));
-                    await b.commit();
-                }
-            }
-
-            const rafflesSnap = await admin.firestore().collection('raffle_tickets').where('user_id', '==', userId).get();
-            if (!rafflesSnap.empty) {
-                const chunks = chunkArray(rafflesSnap.docs, 400);
-                for (const chunk of chunks) {
-                    const b = admin.firestore().batch();
-                    chunk.forEach(doc => b.update(doc.ref, {
-                        user_id: 'deleted_user',
-                        username: 'Utilisateur supprimé'
-                    }));
-                    await b.commit();
-                }
-            }
-
-            // 7. Supprimer les fichiers Cloud Storage associés (preuves de défis, tickets, avatar) (Item 142)
-            try {
-                const bucket = admin.storage().bucket();
-                await bucket.deleteFiles({ prefix: `challenge_proofs/${userId}/`, force: true });
-                await bucket.deleteFiles({ prefix: `receipts/${userId}/`, force: true });
-                await bucket.deleteFiles({ prefix: `user_avatars/${userId}`, force: true });
-            } catch (storageErr) {
-                console.warn(`⚠️ Erreur suppression Storage pour ${userId}:`, storageErr.message);
-            }
-
-            // 8. Anonymiser les transactions magasins et les magasins créés par l'utilisateur
-            const storeTxDocs = await admin.firestore().collectionGroup('store_transactions').where('user_id', '==', userId).get();
-            if (!storeTxDocs.empty) {
-                const chunks = chunkArray(storeTxDocs.docs, 400);
-                for (const chunk of chunks) {
-                    const txBatch = admin.firestore().batch();
-                    chunk.forEach(doc => txBatch.update(doc.ref, {
-                        user_id: 'deleted_user',
-                        username: 'Utilisateur supprimé',
-                        anonymized: true
-                    }));
-                    await txBatch.commit();
-                }
-            }
-
-            const storesSnapshot = await admin.firestore().collection('stores').where('owner_id', '==', userId).get();
-            if (!storesSnapshot.empty) {
-                const chunks = chunkArray(storesSnapshot.docs, 400);
-                for (const chunk of chunks) {
-                    const storeBatch = admin.firestore().batch();
-                    chunk.forEach(doc => storeBatch.update(doc.ref, {
-                        owner_id: 'deleted_user',
-                        owner_anonymized: true,
-                        updated_at: admin.firestore.FieldValue.serverTimestamp()
-                    }));
-                    await storeBatch.commit();
-                }
-            }
-
-            // 9. Supprimer le document profil utilisateur, user_stats et public_profiles (Item 142)
-            await userRef.delete();
-            await admin.firestore().collection('user_stats').doc(userId).delete();
-            await admin.firestore().collection('public_profiles').doc(userId).delete();
-
-            // 10. Supprimer le compte Firebase Auth (avec capture d'erreur si déjà supprimé)
-            try {
-                await admin.auth().deleteUser(userId);
-            } catch (authErr) {
-                console.warn(`⚠️ Compte Auth pour ${userId} introuvable ou déjà supprimé:`, authErr.message);
-            }
-
-            console.log(`✅ [RGPD] Compte et données de ${userId} définitivement supprimés.`);
-            return { success: true };
-        } catch (error) {
-            console.error("❌ Erreur suppression de compte:", error);
-            if (error instanceof HttpsError) throw error;
-            throw new HttpsError('internal', error.message);
         }
-    });
+
+        // 2. Supprimer l'historique des lames, trajets et cashback (sous-collections)
+        const historyDocs = await userRef.collection('lame_history').get();
+        await deleteQueryDocsChunked(historyDocs);
+
+        const tripDocs = await userRef.collection('trip_logs').get();
+        await deleteQueryDocsChunked(tripDocs);
+
+        const cbSubDocs = await userRef.collection('cashback_history').get();
+        await deleteQueryDocsChunked(cbSubDocs);
+
+        // 3. Supprimer toutes les données liées dans les collections principales (Item 142)
+        const collectionsToDelete = [
+            'user_claimed_offers',
+            'user_challenges',
+            'contest_entries',
+            'cashback_claims',
+            'ocr_validations',
+            'campaign_donations'
+        ];
+        for (const col of collectionsToDelete) {
+            const snapshot = await admin.firestore().collection(col).where('user_id', '==', userId).get();
+            await deleteQueryDocsChunked(snapshot);
+        }
+
+        // 4. Supprimer les e-mails de la collection mail (Item 142)
+        if (userEmail) {
+            const mailToDocs = await admin.firestore().collection('mail').where('to', '==', userEmail).get();
+            await deleteQueryDocsChunked(mailToDocs);
+
+            const claimedContactDocs = await admin.firestore().collection('user_claimed_offers').where('user_email_contact', '==', userEmail).get();
+            await deleteQueryDocsChunked(claimedContactDocs);
+        }
+        const mailUserDocs = await admin.firestore().collection('mail').where('user_id', '==', userId).get();
+        await deleteQueryDocsChunked(mailUserDocs);
+
+        // 5. Supprimer la réservation de pseudo dans /usernames (Item 142)
+        const usernameDocs = await admin.firestore().collection('usernames').where('uid', '==', userId).get();
+        await deleteQueryDocsChunked(usernameDocs);
+
+        // 6. Anonymiser les enchères (contest_state) et tickets de tombola (raffle_tickets) (Item 142)
+        const contestStatesSnap = await admin.firestore().collection('contest_state').where('highest_bidder_user_id', '==', userId).get();
+        if (!contestStatesSnap.empty) {
+            const chunks = chunkArray(contestStatesSnap.docs, 400);
+            for (const chunk of chunks) {
+                const b = admin.firestore().batch();
+                chunk.forEach(doc => b.update(doc.ref, {
+                    highest_bidder_user_id: 'deleted_user',
+                    highest_bidder_name: 'Utilisateur supprimé'
+                }));
+                await b.commit();
+            }
+        }
+
+        const rafflesSnap = await admin.firestore().collection('raffle_tickets').where('user_id', '==', userId).get();
+        if (!rafflesSnap.empty) {
+            const chunks = chunkArray(rafflesSnap.docs, 400);
+            for (const chunk of chunks) {
+                const b = admin.firestore().batch();
+                chunk.forEach(doc => b.update(doc.ref, {
+                    user_id: 'deleted_user',
+                    username: 'Utilisateur supprimé'
+                }));
+                await b.commit();
+            }
+        }
+
+        // 7. Supprimer les fichiers Cloud Storage associés (preuves de défis, tickets, avatar) (Item 142)
+        try {
+            const bucket = admin.storage().bucket();
+            await bucket.deleteFiles({ prefix: `challenge_proofs/${userId}/`, force: true });
+            await bucket.deleteFiles({ prefix: `receipts/${userId}/`, force: true });
+            await bucket.deleteFiles({ prefix: `user_avatars/${userId}`, force: true });
+        } catch (storageErr) {
+            console.warn(`⚠️ Erreur suppression Storage pour ${userId}:`, storageErr.message);
+        }
+
+        // 8. Anonymiser les transactions magasins et les magasins créés par l'utilisateur
+        const storeTxDocs = await admin.firestore().collectionGroup('store_transactions').where('user_id', '==', userId).get();
+        if (!storeTxDocs.empty) {
+            const chunks = chunkArray(storeTxDocs.docs, 400);
+            for (const chunk of chunks) {
+                const txBatch = admin.firestore().batch();
+                chunk.forEach(doc => txBatch.update(doc.ref, {
+                    user_id: 'deleted_user',
+                    username: 'Utilisateur supprimé',
+                    anonymized: true
+                }));
+                await txBatch.commit();
+            }
+        }
+
+        const storesSnapshot = await admin.firestore().collection('stores').where('owner_id', '==', userId).get();
+        if (!storesSnapshot.empty) {
+            const chunks = chunkArray(storesSnapshot.docs, 400);
+            for (const chunk of chunks) {
+                const storeBatch = admin.firestore().batch();
+                chunk.forEach(doc => storeBatch.update(doc.ref, {
+                    owner_id: 'deleted_user',
+                    owner_anonymized: true,
+                    updated_at: admin.firestore.FieldValue.serverTimestamp()
+                }));
+                await storeBatch.commit();
+            }
+        }
+
+        // 9. Supprimer le document profil utilisateur, user_stats et public_profiles (Item 142)
+        await userRef.delete();
+        await admin.firestore().collection('user_stats').doc(userId).delete();
+        await admin.firestore().collection('public_profiles').doc(userId).delete();
+
+        // 10. Supprimer le compte Firebase Auth (avec capture d'erreur si déjà supprimé)
+        try {
+            await admin.auth().deleteUser(userId);
+        } catch (authErr) {
+            console.warn(`⚠️ Compte Auth pour ${userId} introuvable ou déjà supprimé:`, authErr.message);
+        }
+
+        console.log(`✅ [RGPD] Compte et données de ${userId} définitivement supprimés.`);
+        return { success: true };
+    } catch (error) {
+        console.error("❌ Erreur suppression de compte:", error);
+        if (error instanceof HttpsError) throw error;
+        throw new HttpsError('internal', error.message);
+    }
+});
 
 // ===========================================================================
 // 🛡️ NOUVEAU : ANTI-TRICHE POUR LES PUBS, BOOSTS ET DONS
@@ -1986,43 +1989,50 @@ exports.processDonation = onCall(async (request) => {
     const userRef = admin.firestore().collection('users').doc(userId);
     const claimedRef = admin.firestore().collection('user_claimed_offers').doc();
 
-        let mailPayload = null;
-        const donationResult = await admin.firestore().runTransaction(async (transaction) => {
-            const userDoc = await transaction.get(userRef);
-            if (!userDoc.exists) {
-                throw new HttpsError('not-found', 'Profil utilisateur introuvable.');
+    let mailPayload = null;
+    const donationResult = await admin.firestore().runTransaction(async (transaction) => {
+        const userDoc = await transaction.get(userRef);
+        if (!userDoc.exists) {
+            throw new HttpsError('not-found', 'Profil utilisateur introuvable.');
+        }
+
+        let cost = 0;
+        let isCampaign = false;
+
+        const isSpecialDonation = offerId === 'plant_tree_action' || (typeof offerId === 'string' && offerId.startsWith('sdg_donation_'));
+
+        if (offerId && !isSpecialDonation) {
+            const rewardRef = admin.firestore().collection('rewards').doc(offerId);
+            const rewardDoc = await transaction.get(rewardRef);
+            if (!rewardDoc.exists) {
+                throw new HttpsError('not-found', 'Offre introuvable dans le catalogue.');
+            }
+            const rData = rewardDoc.data();
+
+            if (rData.is_active === false) {
+                throw new HttpsError('failed-precondition', 'Cette offre n\'est plus disponible.');
+            }
+            if (rData.expiry_date) {
+                const expMillis = typeof rData.expiry_date.toMillis === 'function'
+                    ? rData.expiry_date.toMillis()
+                    : new Date(rData.expiry_date).getTime();
+                if (!isNaN(expMillis) && expMillis < Date.now()) {
+                    throw new HttpsError('failed-precondition', 'Cette offre a expiré.');
+                }
+            }
+            if (rData.stock !== undefined && rData.stock !== null && rData.stock <= 0) {
+                throw new HttpsError('failed-precondition', 'Cette offre est épuisée (stock insuffisant).');
             }
 
-            let cost = 0;
-            let isCampaign = false;
+            const fetchedCost = rData.eco_cost ?? rData.cost_lame ?? rData.cost;
+                const isDonationCampaign =
+                    rData.offer_type === 'campaignDonation' ||
+                    rData.offer_type === 'campaign' ||
+                    rData.type === 'campaignDonation' ||
+                    rData.type === 'campaign' ||
+                    (rData.details_json && typeof rData.details_json === 'object' && rData.details_json.goal_amount_eco !== undefined);
 
-            const isSpecialDonation = offerId === 'plant_tree_action' || (typeof offerId === 'string' && offerId.startsWith('sdg_donation_'));
-
-            if (offerId && !isSpecialDonation) {
-                const rewardRef = admin.firestore().collection('rewards').doc(offerId);
-                const rewardDoc = await transaction.get(rewardRef);
-                if (!rewardDoc.exists) {
-                    throw new HttpsError('not-found', 'Offre introuvable dans le catalogue.');
-                }
-                const rData = rewardDoc.data();
-
-                if (rData.is_active === false) {
-                    throw new HttpsError('failed-precondition', 'Cette offre n\'est plus disponible.');
-                }
-                if (rData.expiry_date) {
-                    const expMillis = typeof rData.expiry_date.toMillis === 'function'
-                        ? rData.expiry_date.toMillis()
-                        : new Date(rData.expiry_date).getTime();
-                    if (!isNaN(expMillis) && expMillis < Date.now()) {
-                        throw new HttpsError('failed-precondition', 'Cette offre a expiré.');
-                    }
-                }
-                if (rData.stock !== undefined && rData.stock !== null && rData.stock <= 0) {
-                    throw new HttpsError('failed-precondition', 'Cette offre est épuisée (stock insuffisant).');
-                }
-
-                const fetchedCost = rData.eco_cost ?? rData.cost_lame ?? rData.cost;
-                if (rData.details_json || rData.type === 'campaignDonation' || rData.type === 'campaign') {
+                if (isDonationCampaign) {
                     const userAmount = parseFloat(amount);
                     const minCost = (fetchedCost !== undefined && !isNaN(parseFloat(fetchedCost)) && parseFloat(fetchedCost) > 0)
                         ? parseFloat(fetchedCost)
@@ -2051,112 +2061,129 @@ exports.processDonation = onCall(async (request) => {
                     });
                 }
 
-                // Si c'est une campagne solidaire, on met à jour les détails de la campagne
-                if (rData.details_json) {
-                    isCampaign = true;
-                    const currentDetails = rData.details_json || {};
-                    const currentAmt = Number(currentDetails.current_amount_eco || 0);
-                    const currentDonors = Number(currentDetails.current_donors || 0);
+                    // Si c'est réellement une campagne solidaire, on met à jour les détails de la campagne
+                    if (isDonationCampaign) {
+                        isCampaign = true;
+                        const currentDetails = Object.assign({}, rData.details_json || {});
+                        const currentAmt = Number(currentDetails.current_amount_eco || 0);
+                        const currentDonors = Number(currentDetails.current_donors || 0);
 
-                    currentDetails.current_amount_eco = currentAmt + cost;
-                    currentDetails.current_donors = currentDonors + 1;
+                        currentDetails.current_amount_eco = currentAmt + cost;
+                        currentDetails.current_donors = currentDonors + 1;
 
-                    transaction.update(rewardRef, {
-                        details_json: currentDetails,
-                        updated_at: admin.firestore.FieldValue.serverTimestamp()
-                    });
+                        transaction.update(rewardRef, {
+                            details_json: currentDetails,
+                            updated_at: admin.firestore.FieldValue.serverTimestamp()
+                        });
 
-                    // Enregistrer le don dans la collection campaign_donations pour le classement
-                    const donationRef = admin.firestore().collection('campaign_donations').doc();
-                    const userData = userDoc.data();
-                    transaction.set(donationRef, {
-                        campaign_id: offerId,
-                        user_id: isAnonymous ? 'anonymous' : userId,
-                        username: isAnonymous ? 'Anonyme' : (userData.username || 'Utilisateur'),
-                        amount_eco: cost,
-                        created_at: admin.firestore.FieldValue.serverTimestamp(),
-                    });
+                        // Enregistrer le don dans la collection campaign_donations pour le classement
+                        const donationRef = admin.firestore().collection('campaign_donations').doc();
+                        const userData = userDoc.data();
+                        transaction.set(donationRef, {
+                            campaign_id: offerId,
+                            offer_id: offerId,
+                            user_id: isAnonymous ? 'anonymous' : userId,
+                            username: isAnonymous ? 'Anonyme' : (userData.username || 'Utilisateur'),
+                            amount_eco: cost,
+                            amount: cost,
+                            created_at: admin.firestore.FieldValue.serverTimestamp(),
+                        });
+                    }
+                } else {
+                    const rawCost = parseFloat(amount);
+                    if (isNaN(rawCost) || rawCost <= 0) {
+                        throw new HttpsError('invalid-argument', 'Montant de don invalide.');
+                    }
+                    if (offerId === 'plant_tree_action' && rawCost < 1000) {
+                        throw new HttpsError('invalid-argument', 'Planter un arbre nécessite au moins 1000 Lames.');
+                    }
+                    if (!offerId && (rawCost < 100 || rawCost > 5000)) {
+                        throw new HttpsError('invalid-argument', 'Montant de don libre invalide (minimum 100, maximum 5000 Lames).');
+                    }
+                    cost = rawCost;
+
+                    // Enregistrer les dons ODD (sdg_donation_*) dans campaign_donations pour le compteur ODD
+                    if (typeof offerId === 'string' && offerId.startsWith('sdg_donation_')) {
+                        const donationRef = admin.firestore().collection('campaign_donations').doc();
+                        const userData = userDoc.data();
+                        transaction.set(donationRef, {
+                            campaign_id: offerId,
+                            offer_id: offerId,
+                            user_id: isAnonymous ? 'anonymous' : userId,
+                            username: isAnonymous ? 'Anonyme' : (userData.username || 'Utilisateur'),
+                            amount_eco: cost,
+                            amount: cost,
+                            created_at: admin.firestore.FieldValue.serverTimestamp(),
+                        });
+                    }
                 }
-            } else {
-                const rawCost = parseFloat(amount);
-                if (isNaN(rawCost) || rawCost <= 0) {
-                    throw new HttpsError('invalid-argument', 'Montant de don invalide.');
-                }
-                if (offerId === 'plant_tree_action' && rawCost < 1000) {
-                    throw new HttpsError('invalid-argument', 'Planter un arbre nécessite au moins 1000 Lames.');
-                }
-                if (!offerId && (rawCost < 100 || rawCost > 5000)) {
-                    throw new HttpsError('invalid-argument', 'Montant de don libre invalide (minimum 100, maximum 5000 Lames).');
-                }
-                cost = rawCost;
-            }
 
-            const currentLame = userDoc.data().lame_points || 0;
-            if (currentLame < cost) {
-                throw new HttpsError('failed-precondition', 'Fonds insuffisants.');
-            }
+                const currentLame = userDoc.data().lame_points || 0;
+                if (currentLame < cost) {
+                    throw new HttpsError('failed-precondition', 'Fonds insuffisants.');
+                }
 
-            transaction.update(userRef, {
-                lame_points: admin.firestore.FieldValue.increment(-cost),
-                updated_at: admin.firestore.FieldValue.serverTimestamp()
+                transaction.update(userRef, {
+                    lame_points: admin.firestore.FieldValue.increment(-cost),
+                    updated_at: admin.firestore.FieldValue.serverTimestamp()
+                });
+                transaction.set(admin.firestore().collection('public_profiles').doc(userId), {
+                    lame_points: currentLame - cost,
+                    updated_at: admin.firestore.FieldValue.serverTimestamp()
+                }, { merge: true });
+
+                const safeOfferTitle = offerTitle || 'Offre / Don';
+                const contactEmail = (email && String(email).trim()) || context.auth.token.email || 'inconnu';
+
+                transaction.set(claimedRef, {
+                    user_id: userId,
+                    user_email_contact: contactEmail,
+                    reward_id: offerId || 'donation',
+                    is_anonymous: isAnonymous || false,
+                    details: { claimed_for_lame: cost, offer_title: safeOfferTitle },
+                    claimed_at: admin.firestore.FieldValue.serverTimestamp(),
+                    status: isInstantApproval ? 'approved' : 'pending',
+                });
+
+                const historyRef = userRef.collection('lame_history').doc();
+                transaction.set(historyRef, {
+                    amount: -cost,
+                    source: `Dépense : ${safeOfferTitle}`,
+                    timestamp: admin.firestore.FieldValue.serverTimestamp()
+                });
+
+                mailPayload = {
+                    userEmail: contactEmail !== 'inconnu' ? contactEmail : null,
+                    accountEmail: context.auth?.token?.email || null,
+                    safeHtmlTitle: esc(safeOfferTitle),
+                    cost,
+                    newBalance: currentLame - cost,
+                };
+
+                return { success: true, newBalance: currentLame - cost };
             });
-            transaction.set(admin.firestore().collection('public_profiles').doc(userId), {
-                lame_points: currentLame - cost,
-                updated_at: admin.firestore.FieldValue.serverTimestamp()
-            }, { merge: true });
 
-            const safeOfferTitle = offerTitle || 'Offre / Don';
-            const contactEmail = (email && String(email).trim()) || context.auth.token.email || 'inconnu';
-
-            transaction.set(claimedRef, {
-                user_id: userId,
-                user_email_contact: contactEmail,
-                reward_id: offerId || 'donation',
-                is_anonymous: isAnonymous || false,
-                details: { claimed_for_lame: cost, offer_title: safeOfferTitle },
-                claimed_at: admin.firestore.FieldValue.serverTimestamp(),
-                status: isInstantApproval ? 'approved' : 'pending',
-            });
-
-            const historyRef = userRef.collection('lame_history').doc();
-            transaction.set(historyRef, {
-                amount: -cost,
-                source: `Dépense : ${safeOfferTitle}`,
-                timestamp: admin.firestore.FieldValue.serverTimestamp()
-            });
-
-            mailPayload = {
-                userEmail: contactEmail !== 'inconnu' ? contactEmail : null,
-                accountEmail: context.auth?.token?.email || null,
-                safeHtmlTitle: esc(safeOfferTitle),
-                cost,
-                newBalance: currentLame - cost,
-            };
-
-            return { success: true, newBalance: currentLame - cost };
-        });
-
-        // Notification email transactionnelle exécutée APRÈS commit de la transaction
-        if (mailPayload) {
-            try {
-                const { userEmail, accountEmail, safeHtmlTitle, cost, newBalance } = mailPayload;
-                if (userEmail) {
-                    await admin.firestore().collection('mail').add({
-                        to: userEmail,
-                        message: {
-                            subject: 'Merci pour votre demande / don EcoNav ! 🌱',
-                            html: `<p>Bonjour,</p><p>Nous confirmons la prise en compte de votre contribution de <strong>${cost} Lames</strong> pour : <strong>${safeHtmlTitle}</strong>.</p><p>Merci d'agir pour un avenir durable !</p>`
-                        },
-                        created_at: admin.firestore.FieldValue.serverTimestamp()
-                    });
-                }
-
-                // 📧 Notification administrateur à support.parrel@gmail.com
+    // Notification email transactionnelle exécutée APRÈS commit de la transaction
+    if (mailPayload) {
+        try {
+            const { userEmail, accountEmail, safeHtmlTitle, cost, newBalance } = mailPayload;
+            if (userEmail) {
                 await admin.firestore().collection('mail').add({
-                    to: 'support.parrel@gmail.com',
+                    to: userEmail,
                     message: {
-                        subject: `🎁 [WalkMoney Demande] Nouvelle offre / don : ${safeHtmlTitle}`,
-                        html: `<h2>Nouvelle demande de récompense / don</h2>
+                        subject: 'Merci pour votre demande / don EcoNav ! 🌱',
+                        html: `<p>Bonjour,</p><p>Nous confirmons la prise en compte de votre contribution de <strong>${cost} Lames</strong> pour : <strong>${safeHtmlTitle}</strong>.</p><p>Merci d'agir pour un avenir durable !</p>`
+                    },
+                    created_at: admin.firestore.FieldValue.serverTimestamp()
+                });
+            }
+
+            // 📧 Notification administrateur à support.parrel@gmail.com
+            await admin.firestore().collection('mail').add({
+                to: 'support.parrel@gmail.com',
+                message: {
+                    subject: `🎁 [WalkMoney Demande] Nouvelle offre / don : ${safeHtmlTitle}`,
+                    html: `<h2>Nouvelle demande de récompense / don</h2>
                            <p><strong>Utilisateur (UID) :</strong> ${esc(userId)}</p>
                            <p><strong>Email saisi / PayPal :</strong> ${esc(userEmail || 'Non communiqué')}</p>
                            <p><strong>Email compte :</strong> ${esc(accountEmail || 'Non communiqué')}</p>
@@ -2165,13 +2192,13 @@ exports.processDonation = onCall(async (request) => {
                            <p><strong>Statut :</strong> ${isInstantApproval ? 'Validé automatiquement' : 'En attente de validation manuelle'}</p>
                            <p><strong>Nouveau solde :</strong> ${newBalance}</p>
                            <p><strong>Date :</strong> ${new Date().toISOString()}</p>`
-                    },
-                    created_at: admin.firestore.FieldValue.serverTimestamp()
-                });
-            } catch (mailErr) {
-                console.warn("⚠️ Impossible d'enfiler l'email de don :", mailErr.message);
-            }
+                },
+                created_at: admin.firestore.FieldValue.serverTimestamp()
+            });
+        } catch (mailErr) {
+            console.warn("⚠️ Impossible d'enfiler l'email de don :", mailErr.message);
         }
+    }
 
     return donationResult;
 });
@@ -2513,29 +2540,29 @@ exports.claimCashback = onCall(async (request) => {
     await sendNotification(
         userId,
         "Cashback validé ! 💰",
-        `+${transactionResult.cashbackAmount.toFixed(2)}€ et +${transactionResult.lameBonus} Lames crédités pour votre achat chez ${transactionResult.storeName}.`,
-        { type: 'cashback', store_id: storeId, cashback_amount: String(transactionResult.cashbackAmount) }
+            `+${transactionResult.lameBonus} Lames créditées (équivalent ${transactionResult.cashbackAmount.toFixed(2)}€ de cashback) pour votre achat chez ${transactionResult.storeName}.`,
+        { type: 'cashback', store_id: storeId, cashback_amount: String(transactionResult.cashbackAmount), lame_bonus: String(transactionResult.lameBonus) }
     );
 
     // 6. Notification email transactionnelle automatique (mail/{mailId})
     try {
         const userEmail = context.auth?.token?.email;
-        if (userEmail && transactionResult?.cashbackAmount) {
-            await admin.firestore().collection('mail').add({
-                to: userEmail,
-                message: {
-                    subject: 'Cashback validé sur votre achat EcoNav !',
-                    html: `<p>Bonjour,</p><p>Votre ticket de caisse a été validé avec succès.</p><p>Cashback obtenu : <strong>${transactionResult.cashbackAmount.toFixed(2)}€</strong> (+${transactionResult.lameBonus} Lames bonus).</p>${transactionResult.is_capped ? '<p><em>Note : Le montant pris en compte pour le cashback est plafonné à 100,00 € par ticket conformément à nos conditions générales.</em></p>' : ''}<p>Bravo pour votre démarche éco-responsable !</p>`
-                },
-                created_at: admin.firestore.FieldValue.serverTimestamp()
-            });
+            if (userEmail && transactionResult?.lameBonus) {
+                await admin.firestore().collection('mail').add({
+                    to: userEmail,
+                    message: {
+                        subject: 'Cashback validé sur votre achat EcoNav !',
+                    html: `<p>Bonjour,</p><p>Votre ticket de caisse a été validé avec succès.</p><p>Récompense créditée sur votre compte : <strong>+${transactionResult.lameBonus} Lames</strong> (calculées sur la base de ${transactionResult.cashbackAmount.toFixed(2)}€ de cashback).</p>${transactionResult.is_capped ? '<p><em>Note : Le montant pris en compte pour le cashback est plafonné à 100,00 € par ticket conformément à nos conditions générales.</em></p>' : ''}<p>Bravo pour votre démarche éco-responsable !</p>`
+                    },
+                    created_at: admin.firestore.FieldValue.serverTimestamp()
+                });
+            }
+        } catch (mailErr) {
+            console.warn("⚠️ Impossible d'enfiler l'email de cashback :", mailErr.message);
         }
-    } catch (mailErr) {
-        console.warn("⚠️ Impossible d'enfiler l'email de cashback :", mailErr.message);
-    }
 
-    return transactionResult;
-});
+        return transactionResult;
+    });
 
 // ════════════════════════════════════════════════════════════════════════════
 // 🗑️ NETTOYAGE AUTOMATIQUE PLANIFIÉ (TTL 90 JOURS)
@@ -2652,10 +2679,17 @@ exports.createRewardOffer = onCall(async (request) => {
 
     try {
         const newOfferRef = admin.firestore().collection('rewards').doc();
+        const isContestOrAuction =
+            offer_type === 'auction' ||
+            offer_type === 'raffle' ||
+            offer_type === 'contest' ||
+            details_json?.type === 'auction' ||
+            details_json?.type === 'raffle';
+
         const newOfferData = {
             title: title,
             description: description || '',
-            offer_type: offer_type, // ex: 'freeOffer', 'promoCode', 'transfer', 'contest', 'campaignDonation'
+            offer_type: offer_type, // ex: 'freeOffer', 'promoCode', 'transfer', 'contest', 'auction', 'raffle', 'campaignDonation'
             eco_cost: eco_cost,
             brand_name: brand_name || 'EcoNav',
             is_active: is_active,
@@ -2664,6 +2698,16 @@ exports.createRewardOffer = onCall(async (request) => {
             created_at: admin.firestore.FieldValue.serverTimestamp(),
             updated_at: admin.firestore.FieldValue.serverTimestamp()
         };
+
+        if (isContestOrAuction) {
+            newOfferData.status = data.status || 'open';
+            if (data.end_date || details_json?.end_date) {
+                newOfferData.end_date = data.end_date || details_json.end_date;
+            }
+            if (data.min_bid !== undefined || details_json?.min_bid !== undefined) {
+                newOfferData.min_bid = data.min_bid ?? details_json.min_bid;
+            }
+        }
 
         await newOfferRef.set(newOfferData);
 
@@ -3550,51 +3594,51 @@ exports.claimSuperChallengeBonus = onCall({ enforceAppCheck: false }, async (req
             throw new HttpsError('permission-denied', `Tous les défis du cycle ne sont pas encore complétés (${completedChallenges}/${totalChallenges}).`);
         }
 
-            const userData = userDoc.data() || {};
-            const currentLame = userData.lame_points || 0;
-            const currentTotalEarned = userData.total_lame_earned || 0;
-            const newLame = currentLame + SUPER_BONUS;
-            const newTotalEarned = currentTotalEarned + SUPER_BONUS;
+        const userData = userDoc.data() || {};
+        const currentLame = userData.lame_points || 0;
+        const currentTotalEarned = userData.total_lame_earned || 0;
+        const newLame = currentLame + SUPER_BONUS;
+        const newTotalEarned = currentTotalEarned + SUPER_BONUS;
 
-            const userUpdate = {
-                lame_points: newLame,
-                total_lame_earned: newTotalEarned,
-                updated_at: admin.firestore.FieldValue.serverTimestamp()
-    };
-    checkAndApplyVipStatus(newTotalEarned, userUpdate);
+        const userUpdate = {
+            lame_points: newLame,
+            total_lame_earned: newTotalEarned,
+            updated_at: admin.firestore.FieldValue.serverTimestamp()
+        };
+        checkAndApplyVipStatus(newTotalEarned, userUpdate);
 
-    // Crédit atomique des 5000 Lames + mise à jour niveau/VIP
-    transaction.update(userRef, userUpdate);
+        // Crédit atomique des 5000 Lames + mise à jour niveau/VIP
+        transaction.update(userRef, userUpdate);
 
-    transaction.set(statsRef, {
-        super_challenge_bonus_claimed: true,
-        super_challenge_claimed_at: admin.firestore.FieldValue.serverTimestamp(),
-        updated_at: admin.firestore.FieldValue.serverTimestamp()
-    }, { merge: true });
+        transaction.set(statsRef, {
+            super_challenge_bonus_claimed: true,
+            super_challenge_claimed_at: admin.firestore.FieldValue.serverTimestamp(),
+            updated_at: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
 
-    // Mise à jour profil public
-    const pubRef = db.collection('public_profiles').doc(userId);
-    transaction.set(pubRef, {
-        lame_points: newLame,
-        total_lame_earned: newTotalEarned,
-        current_level: userUpdate.current_level || userData.current_level || 1,
-        is_vip: userUpdate.is_vip ?? (userData.is_vip || false),
-        updated_at: admin.firestore.FieldValue.serverTimestamp()
-    }, { merge: true });
+        // Mise à jour profil public
+        const pubRef = db.collection('public_profiles').doc(userId);
+        transaction.set(pubRef, {
+            lame_points: newLame,
+            total_lame_earned: newTotalEarned,
+            current_level: userUpdate.current_level || userData.current_level || 1,
+            is_vip: userUpdate.is_vip ?? (userData.is_vip || false),
+            updated_at: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
 
-    // Historique
-    const historyRef = db.collection('users').doc(userId).collection('lame_history').doc();
-    transaction.set(historyRef, {
-        amount: SUPER_BONUS,
-        points: SUPER_BONUS,
-        source: 'Super Défi - Bonus Final',
-        type: 'super_challenge',
-        timestamp: admin.firestore.FieldValue.serverTimestamp(),
-        created_at: admin.firestore.FieldValue.serverTimestamp()
+        // Historique
+        const historyRef = db.collection('users').doc(userId).collection('lame_history').doc();
+        transaction.set(historyRef, {
+            amount: SUPER_BONUS,
+            points: SUPER_BONUS,
+            source: 'Super Défi - Bonus Final',
+            type: 'super_challenge',
+            timestamp: admin.firestore.FieldValue.serverTimestamp(),
+            created_at: admin.firestore.FieldValue.serverTimestamp()
+        });
+
+        return { success: true, bonus_amount: SUPER_BONUS };
     });
-
-    return { success: true, bonus_amount: SUPER_BONUS };
-});
 });
 
 /**
@@ -3688,6 +3732,14 @@ exports.claimInitialUsername = onCall(async (request) => {
             throw new HttpsError('already-exists', 'Ce pseudo est déjà pris. Veuillez en choisir un autre.');
         }
 
+        // Vérifier l'existence préalable pour ne jamais écraser un profil existant
+        const userRef = db.collection('users').doc(userId);
+        const publicProfileRef = db.collection('public_profiles').doc(userId);
+        const [existingUserDoc, existingPublicDoc] = await Promise.all([
+            transaction.get(userRef),
+            transaction.get(publicProfileRef),
+        ]);
+
         // Réservation du pseudo
         transaction.set(usernameRef, {
             uid: userId,
@@ -3695,18 +3747,55 @@ exports.claimInitialUsername = onCall(async (request) => {
             created_at: admin.firestore.FieldValue.serverTimestamp(),
         });
 
-        // Mise à jour du profil utilisateur
-        const userRef = db.collection('users').doc(userId);
-        transaction.set(userRef, {
-            username: rawUsername,
-            updated_at: admin.firestore.FieldValue.serverTimestamp(),
-        }, { merge: true });
+        const userEmail = request.auth.token?.email || '';
 
-        const publicProfileRef = db.collection('public_profiles').doc(userId);
-        transaction.set(publicProfileRef, {
-            username: rawUsername,
-            updated_at: admin.firestore.FieldValue.serverTimestamp(),
-        }, { merge: true });
+        // Initialisation complète côté serveur (évite un update client sur champs protégés)
+        if (!existingUserDoc.exists) {
+            transaction.set(userRef, {
+                username: rawUsername,
+                email: userEmail,
+                lame_points: 0,
+                total_lame_earned: 0,
+                is_vip: false,
+                role: 'user',
+                consecutive_logins: 1,
+                current_level: 1,
+                next_level_boost: 1.0,
+                total_distance_km: 0.0,
+                total_trips_count: 0,
+                total_calories_burned: 0,
+                country: 'Monde',
+                created_at: admin.firestore.FieldValue.serverTimestamp(),
+                updated_at: admin.firestore.FieldValue.serverTimestamp(),
+            });
+        } else {
+            transaction.set(userRef, {
+                username: rawUsername,
+                updated_at: admin.firestore.FieldValue.serverTimestamp(),
+            }, { merge: true });
+        }
+
+        if (!existingPublicDoc.exists) {
+            transaction.set(publicProfileRef, {
+                id: userId,
+                username: rawUsername,
+                current_level: 1,
+                is_vip: false,
+                lame_points: 0,
+                country: 'Monde',
+                total_lame_earned: 0,
+                total_distance_km: 0.0,
+                total_trips_count: 0,
+                unlocked_badges: [],
+                created_at: admin.firestore.FieldValue.serverTimestamp(),
+                updated_at: admin.firestore.FieldValue.serverTimestamp(),
+            });
+        } else {
+            transaction.set(publicProfileRef, {
+                username: rawUsername,
+                updated_at: admin.firestore.FieldValue.serverTimestamp(),
+            }, { merge: true });
+        }
 
         return { success: true, username: rawUsername };
     });

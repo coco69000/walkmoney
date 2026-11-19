@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:get/get.dart';
@@ -8,6 +9,8 @@ import 'package:google_mobile_ads/google_mobile_ads.dart';
 class AdMobService {
   static RewardedAd? _rewardedAd;
   static bool _isAdLoading = false;
+  static final List<VoidCallback> _pendingOnLoaded = [];
+  static final List<Function(LoadAdError)> _pendingOnFailed = [];
 
   /// ID de bloc d'annonces vidéo avec récompense (Rewarded Video)
   static String get rewardedAdUnitId {
@@ -17,10 +20,16 @@ class AdMobService {
     if (envId != null && envId.trim().isNotEmpty) {
       return envId.trim();
     }
-    // Fallback identifiant officiel configuré par le projet
-    return Platform.isAndroid
-        ? 'ca-app-pub-6212521202047182/9758852702'
-        : 'ca-app-pub-3940256099942544/1712485313';
+    if (Platform.isAndroid) {
+      return 'ca-app-pub-6212521202047182/9758852702';
+    }
+    // Sur iOS : ne jamais utiliser l'ID de test Google en production silencieusement
+    if (!kReleaseMode) {
+      return 'ca-app-pub-3940256099942544/1712485313';
+    }
+    debugPrint(
+        '❌ AdMob iOS: ADMOB_REWARDED_IOS manquant dans .env en mode Release !');
+    return '';
   }
 
   /// Demande le consentement RGPD/UMP (EEE/UK) puis initialise le SDK Google Mobile Ads
@@ -83,14 +92,28 @@ class AdMobService {
     VoidCallback? onLoaded,
     Function(LoadAdError)? onFailed,
   }) {
-    if (_isAdLoading) return;
     if (_rewardedAd != null) {
       if (onLoaded != null) onLoaded();
       return;
     }
-    _isAdLoading = true;
+    if (onLoaded != null) _pendingOnLoaded.add(onLoaded);
+    if (onFailed != null) _pendingOnFailed.add(onFailed);
+    if (_isAdLoading) return;
 
     final unitId = rewardedAdUnitId;
+    if (unitId.isEmpty) {
+      final err = LoadAdError(-1, 'AdMobService',
+          'ADMOB_REWARDED_IOS manquant en production', null);
+      final failedCbs = List<Function(LoadAdError)>.from(_pendingOnFailed);
+      _pendingOnLoaded.clear();
+      _pendingOnFailed.clear();
+      for (final cb in failedCbs) {
+        cb(err);
+      }
+      return;
+    }
+
+    _isAdLoading = true;
     debugPrint('📡 AdMob: Chargement Rewarded Ad avec ID: $unitId');
 
     RewardedAd.load(
@@ -101,13 +124,23 @@ class AdMobService {
           _rewardedAd = ad;
           _isAdLoading = false;
           debugPrint('✅ AdMob: Rewarded Ad chargée avec succès.');
-          if (onLoaded != null) onLoaded();
+          final loadedCbs = List<VoidCallback>.from(_pendingOnLoaded);
+          _pendingOnLoaded.clear();
+          _pendingOnFailed.clear();
+          for (final cb in loadedCbs) {
+            cb();
+          }
         },
         onAdFailedToLoad: (error) {
           _rewardedAd = null;
           _isAdLoading = false;
           debugPrint('❌ AdMob: Échec chargement pub: $error');
-          if (onFailed != null) onFailed(error);
+          final failedCbs = List<Function(LoadAdError)>.from(_pendingOnFailed);
+          _pendingOnLoaded.clear();
+          _pendingOnFailed.clear();
+          for (final cb in failedCbs) {
+            cb(error);
+          }
         },
       ),
     );
