@@ -51,6 +51,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'admob_service.dart';
 import 'app_translations.dart';
 import 'auth_screen.dart';
+import 'constants.dart' show roundLames, formatLames, MAX_LEVEL, VIP_UNLOCK_LEVEL;
 import 'firebase_options.dart';
 import 'ip_geo_service.dart';
 import 'l10n/app_localizations.dart';
@@ -98,6 +99,10 @@ class SecureBgStorage {
 
   static Future<void> remove(String key) async {
     await _storage.delete(key: key);
+  }
+
+  static Future<void> clearAll() async {
+    await _storage.deleteAll();
   }
 }
 
@@ -519,7 +524,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   var showTransitOptions = false.obs;
   var transitRouteOptions = [].obs;
   var selectedTransitRouteIndex = 0.obs;
-  var activeRouteEstimatedGain = 0.obs;
+  var activeRouteEstimatedGain = 0.0.obs;
   var activeRouteRawDistanceMeters = 0.0.obs;
   var activeRouteRawDurationSeconds = 0.0.obs;
   var elevationGain = 0.0.obs;
@@ -2789,7 +2794,7 @@ class NavigationController extends GetxController {
   Function()? onStoreDestinationReached;
   Function(dynamic)? _onChallengeReached;
   Function(String)? _onWorkReached;
-  Function(int, String?)? onNormalDestinationReached;
+  Function(double, String?)? onNormalDestinationReached;
   String? _lastCompletedTripId;
   LatLng? _tripStartPos;
 
@@ -2967,7 +2972,7 @@ class NavigationController extends GetxController {
         _lastCompletedTripId = _activeTripId;
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('bg_active_trip_id', tripDocRef.id);
-        await prefs.setInt(
+        await prefs.setDouble(
             'bg_estimated_gain', homeController.activeRouteEstimatedGain.value);
         await prefs.setDouble('bg_estimated_distance',
             homeController.activeRouteRawDistanceMeters.value);
@@ -3042,7 +3047,7 @@ class NavigationController extends GetxController {
     required String status,
     String? cheatReason,
     double? finalDistanceMeters,
-    int? lamesEarned,
+    num? lamesEarned,
   }) async {
     if (_activeTripId == null) return;
     final tripId = _activeTripId!;
@@ -3143,7 +3148,7 @@ class NavigationController extends GetxController {
       _onChallengeReached = cb;
   void setOnWorkDestinationReachedCallback(Function(String) cb) =>
       _onWorkReached = cb;
-  void setOnNormalDestinationReachedCallback(Function(int, String?) cb) =>
+  void setOnNormalDestinationReachedCallback(Function(double, String?) cb) =>
       onNormalDestinationReached = cb;
   String? get lastCompletedTripId => _lastCompletedTripId ?? _activeTripId;
 
@@ -3589,7 +3594,7 @@ class NavigationController extends GetxController {
         if (offRouteDuration.inSeconds > 30 && !_transitOffRouteLongWarning) {
           _transitOffRouteLongWarning = true;
           homeController._safeSnackbar(
-            "⚠️ Hors itinéraire",
+            'offRouteWarningTitle'.tr,
             'leftBusRouteReturnQuick'.tr,
             backgroundColor: Colors.orange.shade700,
             duration: const Duration(seconds: 5),
@@ -3648,7 +3653,7 @@ class NavigationController extends GetxController {
         if (!disclosureShown && Get.context != null) {
           final bool? accept = await Get.dialog<bool>(
             AlertDialog(
-              title: const Text('Localisation en arrière-plan'),
+              title: Text('backgroundLocationTitle'.tr),
               content: const Text(
                 'WalkMoney collecte vos données de localisation même lorsque l\'application est fermée ou en arrière-plan afin de suivre vos trajets écologiques, calculer vos gains de Lames, prévenir la fraude et détecter votre arrivée ou retour à domicile.',
               ),
@@ -3900,10 +3905,10 @@ class NavigationController extends GetxController {
     }
 
     if (mode == TravelMode.walking) {
-      maxSpeedWalk *= elevFactor;
+      double effectiveMaxWalk = 12.0 * elevFactor;
 
-      // ── FENÊTRE VÉLO (12–35 km/h maintenu > 15s) ─────────────────────────
-      if (speedKmh > 12.0) {
+      // ── FENÊTRE VÉLO (au-dessus du seuil marche maintenu > 15s) ──────────
+      if (speedKmh > effectiveMaxWalk) {
         if (_highSpeedBurstStartTime == null)
           _highSpeedBurstStartTime = DateTime.now();
         Duration burst = DateTime.now().difference(_highSpeedBurstStartTime!);
@@ -4067,7 +4072,7 @@ class NavigationController extends GetxController {
         return true;
       }
       homeController._safeSnackbar(
-        '⚠️ Vitesse élevée',
+        'highSpeedWarningTitle'.tr,
         "Vitesse élevée détectée (${speed.toStringAsFixed(0)} km/h). Ralentissez.",
         backgroundColor: Colors.orange.shade700,
       );
@@ -5243,7 +5248,7 @@ class NavigationController extends GetxController {
     }
 
     // ── Popup TRAJET NORMAL ────────────────────────────────────────────────
-    int lamesGagnees = homeController.activeRouteEstimatedGain.value;
+    double lamesGagnees = homeController.activeRouteEstimatedGain.value;
 
     showDialog(
       context: Get.context!,
@@ -5418,7 +5423,7 @@ class NavigationController extends GetxController {
     final bool isChallengeTrip = activeChallenge != null;
     final bool isStoreTrip = homeController.isNavigatingToStore.value &&
         onStoreDestinationReached != null;
-    int lamesGagnees = homeController.activeRouteEstimatedGain.value;
+    double lamesGagnees = homeController.activeRouteEstimatedGain.value;
 
     _lastCompletedTripId = _activeTripId ?? _lastCompletedTripId;
     await _endTripLog(
@@ -5466,7 +5471,29 @@ class NavigationController extends GetxController {
     int totalDuration = challenge.stayDurationSeconds ?? 180;
     staySecondsRemaining.value = totalDuration;
     isStayTimerActive.value = true;
-    isUserInStayZone.value = true;
+    // Sécurité anti-triche : ne pas supposer que l'utilisateur est dans la zone avant vérification GPS réelle
+    isUserInStayZone.value = false;
+    _lastInZoneTimestamp = null;
+
+    // Vérification immédiate de la position GPS pour démarrer le décompte uniquement si réellement sur place
+    Geolocator.getCurrentPosition(
+      locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.bestForNavigation,
+          timeLimit: Duration(seconds: 5)),
+    ).then((pos) {
+      if (!isStayTimerActive.value) return;
+      final double dist = Geolocator.distanceBetween(
+          pos.latitude, pos.longitude, challenge.latitude!, challenge.longitude!);
+      if (dist <= STAY_ZONE_TOLERANCE_METERS) {
+        isUserInStayZone.value = true;
+        _lastInZoneTimestamp = DateTime.now().millisecondsSinceEpoch;
+      } else {
+        isUserInStayZone.value = false;
+        _lastInZoneTimestamp = null;
+        _showStayChallengeNotification(
+            '⚠️ ${'outOfZoneWarning'.tr}', 'returnToContinueChallenge'.tr);
+      }
+    }).catchError((_) {});
 
     _showStayChallengeNotification('zoneChallengeStarted'.tr,
         "${'stayInZoneForSeconds'.tr} ${staySecondsRemaining.value} ${'secondsToValidate'.tr}");
@@ -5573,7 +5600,7 @@ class NavigationController extends GetxController {
       _onWorkReached!(activeWorkCommuteType!);
     } else if (!forceChallenge) {
       // CORRECTION : On donne le gain de trajet seulement si ce n'est pas un défi
-      int gain = homeController.activeRouteEstimatedGain.value;
+      double gain = homeController.activeRouteEstimatedGain.value;
       if (onNormalDestinationReached != null) {
         onNormalDestinationReached!(gain, _lastCompletedTripId);
       }
@@ -7123,7 +7150,7 @@ enum ChallengeType {
 
 class UserProfile {
   final String id;
-  final int lamePoints;
+  final double lamePoints;
   final bool isVip;
   final int consecutiveLogins;
   final String username;
@@ -7165,7 +7192,7 @@ class UserProfile {
       storeBoosts; // Nouveau champ : {'storeId': {'amount': 0.5, 'last_update': ...}}
   final List<String> favoriteStores; // Liste des magasins favoris
   final List<Map<String, dynamic>> favoriteRoutes; // Liste des trajets favoris
-  final int?
+  final double?
       totalLameEarned; // Total cumulé de Lame Points gagnés (pour les niveaux)
 
   final Timestamp? lastWorkArrivalTimestamp;
@@ -7316,7 +7343,7 @@ class UserProfile {
       id: snapshot.id,
       storeBoosts: statsData?['store_boosts'] ?? data['store_boosts'] ?? {},
 
-      lamePoints: _parseFirestoreInt(data['lame_points'], 0, 'lame_points'),
+      lamePoints: roundLames(_parseFirestoreDouble(data['lame_points'], 0.0, 'lame_points')),
       isVip: effectiveIsVip,
       currentCashbackBoost:
           (statsData?['current_cashback_boost'] as num?)?.toDouble() ??
@@ -7346,10 +7373,25 @@ class UserProfile {
                   ?.cast<String>() ??
               [],
 
-      consecutiveLogins: _parseFirestoreInt(
-          statsData?['consecutive_logins'] ?? data['consecutive_logins'],
-          0,
-          'consecutive_logins'),
+      consecutiveLogins: () {
+        final rawStreak = _parseFirestoreInt(
+            statsData?['consecutive_logins'] ?? data['consecutive_logins'],
+            0,
+            'consecutive_logins');
+        final lastLoginTs = (statsData?['last_login_date'] ??
+            data['last_login_date']) as Timestamp?;
+        if (rawStreak > 0 && lastLoginTs != null) {
+          final nowUtc = DateTime.now().toUtc();
+          final todayUtc = DateTime.utc(nowUtc.year, nowUtc.month, nowUtc.day);
+          final lastDate = lastLoginTs.toDate().toUtc();
+          final lastUtc =
+              DateTime.utc(lastDate.year, lastDate.month, lastDate.day);
+          if (todayUtc.difference(lastUtc).inDays > 1) {
+            return 0;
+          }
+        }
+        return rawStreak;
+      }(),
       username: data['username'] as String? ?? 'Utilisateur Anonyme',
       currentLevel:
           _parseFirestoreInt(data['current_level'], 1, 'current_level'),
@@ -7405,8 +7447,8 @@ class UserProfile {
       favoriteRoutes: (data['favorite_routes'] as List<dynamic>?)
               ?.cast<Map<String, dynamic>>() ??
           [],
-      totalLameEarned:
-          _parseFirestoreInt(data['total_lame_earned'], 0, 'total_lame_earned'),
+      totalLameEarned: roundLames(_parseFirestoreDouble(
+          data['total_lame_earned'], 0.0, 'total_lame_earned')),
       lastWorkArrivalTimestamp:
           data['last_work_arrival_timestamp'] as Timestamp?,
       monthlyWorkAbsenceAllowance: _parseFirestoreInt(
@@ -7477,7 +7519,7 @@ class UserProfile {
 
   UserProfile copyWith({
     String? id,
-    int? lamePoints,
+    double? lamePoints,
     bool? isVip,
     int? consecutiveLogins,
     String? username,
@@ -7508,7 +7550,7 @@ class UserProfile {
     String? country, // NOUVEAU
     List<String>? favoriteStores,
     List<Map<String, dynamic>>? favoriteRoutes,
-    int? totalLameEarned,
+    double? totalLameEarned,
     ValueGetter<Timestamp?>? lastWorkArrivalTimestamp,
     int? monthlyWorkAbsenceAllowance,
     ValueGetter<Timestamp?>? lastMonthlyAllowanceReset,
@@ -7702,6 +7744,27 @@ class Achievement {
       description: 'badgePremiumStatusDesc'.tr,
       icon: '✨',
       requirement: 'badgePremiumStatusReq'.tr,
+    ),
+    Achievement(
+      id: 'streak_master',
+      title: 'badgeStreakMaster'.tr,
+      description: 'badgeStreakMasterDesc'.tr,
+      icon: '🏆',
+      requirement: 'badgeStreakMasterReq'.tr,
+    ),
+    Achievement(
+      id: 'five_hundred_km',
+      title: 'badgeFiveHundredKm'.tr,
+      description: 'badgeFiveHundredKmDesc'.tr,
+      icon: '🌍',
+      requirement: 'badgeFiveHundredKmReq'.tr,
+    ),
+    Achievement(
+      id: 'eco_warrior',
+      title: 'badgeEcoWarrior'.tr,
+      description: 'badgeEcoWarriorDesc'.tr,
+      icon: '🌱',
+      requirement: 'badgeEcoWarriorReq'.tr,
     ),
   ];
 
@@ -7897,24 +7960,29 @@ class WeatherData {
 class LeaderboardEntry {
   final String id;
   String username;
-  int lamePoints;
-  int totalLameEarned;
+  double lamePoints;
+  double totalLameEarned;
   int rank;
+  String? photoUrl;
+  bool isVip;
 
-  LeaderboardEntry(
-      {required this.id,
-      required this.username,
-      required this.lamePoints,
-      this.totalLameEarned = 0,
-      required this.rank});
+  LeaderboardEntry({
+    required this.id,
+    required this.username,
+    required this.lamePoints,
+    this.totalLameEarned = 0.0,
+    required this.rank,
+    this.photoUrl,
+    this.isVip = false,
+  });
 
   /// Calcule le niveau utilisateur à partir du total cumulé de Lames gagnées
   int get userLevel {
     int currentLevel = 1;
     int lameNeeded = 500;
     int totalForLevel = 0;
-    int total = totalLameEarned > 0 ? totalLameEarned : lamePoints;
-    while (total >= totalForLevel + lameNeeded && currentLevel < 50) {
+    double total = totalLameEarned > 0 ? totalLameEarned : lamePoints;
+    while (total >= totalForLevel + lameNeeded && currentLevel < MAX_LEVEL) {
       totalForLevel += lameNeeded;
       currentLevel++;
       lameNeeded = (lameNeeded * 1.20).round();
@@ -7926,9 +7994,12 @@ class LeaderboardEntry {
     return LeaderboardEntry(
       id: data['id'] as String? ?? '',
       username: data['username'] as String? ?? 'Joueur Inconnu',
-      lamePoints: (data['lame_points'] as num?)?.toInt() ?? 0,
-      totalLameEarned: (data['total_lame_earned'] as num?)?.toInt() ?? 0,
+      lamePoints: roundLames((data['lame_points'] as num?)?.toDouble() ?? 0.0),
+      totalLameEarned:
+          roundLames((data['total_lame_earned'] as num?)?.toDouble() ?? 0.0),
       rank: (data['rank'] as num?)?.toInt() ?? rank,
+      photoUrl: data['photo_url'] as String?,
+      isVip: data['is_vip'] == true,
     );
   }
 
@@ -7942,11 +8013,13 @@ class LeaderboardEntry {
     return LeaderboardEntry(
       id: snapshot.id,
       username: data['username'] as String? ?? 'Joueur Inconnu',
-      lamePoints:
-          UserProfile._parseFirestoreInt(data['lame_points'], 0, 'lame_points'),
-      totalLameEarned: UserProfile._parseFirestoreInt(
-          data['total_lame_earned'], 0, 'total_lame_earned'),
+      lamePoints: roundLames(
+          UserProfile._parseFirestoreDouble(data['lame_points'], 0.0, 'lame_points')),
+      totalLameEarned: roundLames(UserProfile._parseFirestoreDouble(
+          data['total_lame_earned'], 0.0, 'total_lame_earned')),
       rank: rank,
+      photoUrl: data['photo_url'] as String?,
+      isVip: data['is_vip'] == true,
     );
   }
 }
@@ -9359,7 +9432,7 @@ void main() async {
   }
 
   // 9. Lancement de l'application avec la locale détectée
-  runApp(EcoNavApp(initialLocale: initialLocale));
+  runApp(WalkMoneyApp(initialLocale: initialLocale));
 
   // Initialisation non bloquante d'AdMob + consentement RGPD UMP une fois la première frame affichée
   WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -9647,15 +9720,15 @@ class ForceUpdateScreen extends StatelessWidget {
   }
 }
 
-class EcoNavApp extends StatelessWidget {
+class WalkMoneyApp extends StatelessWidget {
   final Locale initialLocale;
 
-  const EcoNavApp({super.key, required this.initialLocale});
+  const WalkMoneyApp({super.key, required this.initialLocale});
 
   @override
   Widget build(BuildContext context) {
     return GetMaterialApp(
-      title: 'EcoNav',
+      title: 'WalkMoney',
       translations: AppTranslations(),
       locale: initialLocale,
       fallbackLocale: const Locale('fr', 'FR'),
@@ -9804,9 +9877,9 @@ class LeaderboardController extends GetxController {
       if (userDoc.exists &&
           (userDoc.data() as Map<String, dynamic>).containsKey('country')) {
         final country = userDoc.get('country');
-        if (country != null && country.isNotEmpty) {
+        if (country != null && country.isNotEmpty && country != 'Monde') {
           userCountry.value = country;
-          if (country != 'Monde' && selectedFilter.value == 'world') {
+          if (selectedFilter.value == 'world') {
             selectedFilter.value = 'country';
           }
           isLoadingCountry.value = false;
@@ -9816,16 +9889,22 @@ class LeaderboardController extends GetxController {
 
       final country = await IpGeoService.getCountryName(fallback: 'Monde');
       if (country != 'Monde') {
-        await _firestore
-            .collection('users')
-            .doc(userId)
-            .update({'country': country});
         try {
+          await FirebaseFunctions.instance
+              .httpsCallable('updatePublicProfile')
+              .call({'country': country});
+        } catch (_) {
           await _firestore
-              .collection('public_profiles')
+              .collection('users')
               .doc(userId)
               .set({'country': country}, SetOptions(merge: true));
-        } catch (_) {}
+          try {
+            await _firestore
+                .collection('public_profiles')
+                .doc(userId)
+                .set({'country': country}, SetOptions(merge: true));
+          } catch (_) {}
+        }
       }
       userCountry.value = country;
       isLoadingCountry.value = false;
@@ -9860,8 +9939,10 @@ class LeaderboardController extends GetxController {
         friendIds.assignAll(ids);
         friendRequestsSent.assignAll(sent);
         friendRequestsReceived.assignAll(received);
-        isLoadingFriends.value = false;
+      } else {
+        friendIds.clear();
       }
+      isLoadingFriends.value = false;
     } catch (e) {
       print("Erreur chargement amis: $e");
       friendIds.clear();
@@ -9939,7 +10020,7 @@ String cleanErrorMessage(dynamic error, {String? fallback}) {
   return raw.isNotEmpty ? raw : (fallback ?? 'errorOccurred'.tr);
 }
 
-Map<String, dynamic> calculateUserLevel(int totalLame) {
+Map<String, dynamic> calculateUserLevel(num totalLame) {
   int currentLevel = 1;
   int lameNeeded = 500; // Pour le niveau 2
   int totalLameForCurrentLevel = 0;
@@ -9954,7 +10035,7 @@ Map<String, dynamic> calculateUserLevel(int totalLame) {
   int lameForNextLevel = totalLameForCurrentLevel + lameNeeded;
   double progressToNextLevel = 0.0;
   if (currentLevel < 50) {
-    int lameInCurrentLevel = totalLame - totalLameForCurrentLevel;
+    double lameInCurrentLevel = (totalLame - totalLameForCurrentLevel).toDouble();
     progressToNextLevel = lameInCurrentLevel / lameNeeded;
     progressToNextLevel = progressToNextLevel.clamp(0.0, 1.0);
   }
@@ -10179,7 +10260,7 @@ class LeaderboardScreen extends StatelessWidget {
                                 snapshot.data!.docs.isEmpty) {
                               return Center(
                                   child: Text(
-                                      'Aucun joueur dans ce classement.',
+                                      'noPlayersInLeaderboard'.tr,
                                       style: Theme.of(context)
                                           .textTheme
                                           .bodyLarge));
@@ -10260,7 +10341,7 @@ class LeaderboardScreen extends StatelessWidget {
                                               ),
                                             ),
                                             Text(
-                                              '${entry.lamePoints} L',
+                                              '${formatLames(entry.totalLameEarned > 0 ? entry.totalLameEarned : entry.lamePoints)} L',
                                               style: const TextStyle(
                                                 color: textGrey,
                                                 fontSize: 11,
@@ -10390,7 +10471,7 @@ class LeaderboardScreen extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          '${entry.lamePoints} L',
+                          '${formatLames(entry.totalLameEarned > 0 ? entry.totalLameEarned : entry.lamePoints)} L',
                           style: const TextStyle(
                             color: textGrey,
                             fontSize: 11,
@@ -10504,7 +10585,7 @@ class LeaderboardScreen extends StatelessWidget {
                             ),
                           ),
                           Text(
-                            '${entry.lamePoints} L',
+                            '${formatLames(entry.totalLameEarned > 0 ? entry.totalLameEarned : entry.lamePoints)} L',
                             style: const TextStyle(
                               color: textGrey,
                               fontSize: 11,
@@ -10981,7 +11062,6 @@ class _MainScreenControllerState extends State<MainScreenController>
           "CRITICAL: MainScreenController initialized without a current user.");
     }
     _requestNotificationPermissions();
-    _fetchWeather();
 
     // Écouter le service background pour le retour domicile
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
@@ -11195,7 +11275,7 @@ class _MainScreenControllerState extends State<MainScreenController>
         if (currentUserAuth != null) {
           UserProfile newProfile = UserProfile(
             id: _currentUserId!,
-            username: currentUserAuth.displayName ?? 'EcoNavigo',
+            username: currentUserAuth.displayName ?? 'WalkMoneyer',
             lamePoints: 0,
             isVip: false,
             consecutiveLogins: 0,
@@ -11236,12 +11316,25 @@ class _MainScreenControllerState extends State<MainScreenController>
     }
   }
 
-  Future<void> _fetchWeather({latlong.LatLng? location}) async {
+  DateTime? _lastWeatherFetchTime;
+
+  Future<void> _fetchWeather({latlong.LatLng? location, bool force = false}) async {
+    // Cache météo de 15 minutes pour éviter les appels réseau redondants
+    if (!force &&
+        _currentWeatherData != null &&
+        _lastWeatherFetchTime != null &&
+        DateTime.now().difference(_lastWeatherFetchTime!).inMinutes < 15 &&
+        location == null) {
+      return;
+    }
+
     double lat = location?.latitude ?? 45.75;
     double lon = location?.longitude ?? 4.85;
-    String cityNameForDisplay = location != null ? "Adresse définie" : "Lyon";
+    String cityNameForDisplay = location != null ? 'addressSet'.tr : "Lyon";
 
+    // Privilégier la position GPS actuelle (fallback sur domicile ou Lyon)
     if (location == null) {
+      bool gotGps = false;
       try {
         final perm = await Geolocator.checkPermission();
         if (perm == LocationPermission.always ||
@@ -11251,9 +11344,15 @@ class _MainScreenControllerState extends State<MainScreenController>
                   .timeout(const Duration(seconds: 4));
           lat = pos.latitude;
           lon = pos.longitude;
-          cityNameForDisplay = "Position actuelle";
+          cityNameForDisplay = 'currentLocationLabel'.tr;
+          gotGps = true;
         }
       } catch (_) {}
+      if (!gotGps && _userProfile?.homeAddressCoordinates != null) {
+        lat = _userProfile!.homeAddressCoordinates!.latitude;
+        lon = _userProfile!.homeAddressCoordinates!.longitude;
+        cityNameForDisplay = 'addressSet'.tr;
+      }
     }
 
     if (lat.isNaN || lat.isInfinite || lon.isNaN || lon.isInfinite) {
@@ -11266,20 +11365,21 @@ class _MainScreenControllerState extends State<MainScreenController>
     final String apiUrl =
         "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current_weather=true&daily=weathercode,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1";
     try {
-      final response = await http.get(Uri.parse(apiUrl));
+      final response = await http
+          .get(Uri.parse(apiUrl))
+          .timeout(const Duration(seconds: 8));
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
+        _lastWeatherFetchTime = DateTime.now();
         if (mounted)
           setState(() => _currentWeatherData =
               WeatherData.fromJson(data, city: cityNameForDisplay));
       } else {
         print(
             "Erreur API Météo: ${response.statusCode}, Body: ${response.body}");
-        if (mounted) setState(() => _currentWeatherData = null);
       }
     } catch (e) {
       print("Exception lors de l'appel fetchWeather: $e");
-      if (mounted) setState(() => _currentWeatherData = null);
     }
   }
 
@@ -11289,11 +11389,7 @@ class _MainScreenControllerState extends State<MainScreenController>
     await _recoverPendingBackgroundArrival();
     _startRealtimeUserProfileListener();
     _syncVerifiedEmailToFirestore();
-    if (_userProfile?.homeAddressCoordinates != null) {
-      _fetchWeather(location: _userProfile!.homeAddressCoordinates!);
-    } else {
-      _fetchWeather();
-    }
+    _fetchWeather(force: true);
   }
 
   /// Récupère et crédite un trajet terminé en arrière-plan si l'OS avait tué l'app.
@@ -11550,11 +11646,13 @@ class _MainScreenControllerState extends State<MainScreenController>
 
   // MODIFIÉ: Centralisation de l'ajout de points ET de l'historique (retourne true si succès serveur)
   Future<bool> _addLame(
-    int amountToAdd, {
+    num amountToAdd, {
     String? source,
     bool isSpecialBonus = false,
     double? distanceMeters,
     double? durationSeconds,
+    double? elevationGainMeters,
+    bool? weatherBoost,
     String? travelMode,
     String? challengeId,
     String? tripId,
@@ -11566,6 +11664,10 @@ class _MainScreenControllerState extends State<MainScreenController>
     if (_userProfile == null || _currentUserId == null || amountToAdd <= 0) {
       return false;
     }
+
+    final int oldLevel = (_calculateUserLevel(
+            _userProfile?.totalLameEarned ?? 0)['currentLevel'] as num?)
+        ?.toInt() ?? 1;
 
     // 1. VÉRIFICATION ET RAFRAÎCHISSEMENT OBLIGATOIRE DU TOKEN
     final user = FirebaseAuth.instance.currentUser;
@@ -11602,14 +11704,21 @@ class _MainScreenControllerState extends State<MainScreenController>
     try {
       final callable = FirebaseFunctions.instance.httpsCallable('validateTrip');
 
+      final bool effectiveWeatherBoost = weatherBoost ??
+          (_currentWeatherData?.isBadWeatherBoostApplicable ?? false);
+
       final Map<String, dynamic> payload = {
-        'amountToAdd': amountToAdd,
+        'amountToAdd': roundLames(amountToAdd),
         'source': sourceText,
         'isSpecialBonus': isSpecialBonus || amountToAdd > 500,
+        'weatherBoost': effectiveWeatherBoost,
         'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
       };
       if (distanceMeters != null) payload['distanceMeters'] = distanceMeters;
       if (durationSeconds != null) payload['durationSeconds'] = durationSeconds;
+      if (elevationGainMeters != null && elevationGainMeters > 0) {
+        payload['elevationGainMeters'] = elevationGainMeters;
+      }
       if (travelMode != null) payload['travelMode'] = travelMode;
       if (challengeId != null) payload['challengeId'] = challengeId;
       if (tripId != null) payload['tripId'] = tripId;
@@ -11626,6 +11735,9 @@ class _MainScreenControllerState extends State<MainScreenController>
 
       final HttpsCallableResult result = await callable.call(payload);
       final resData = result.data as Map<dynamic, dynamic>?;
+      final double serverAmountAdded = roundLames(
+          (resData?['amountAdded'] as num?)?.toDouble() ??
+              amountToAdd.toDouble());
 
       // Synchroniser le profil directement depuis Firestore (source de vérité)
       await _fetchUserProfileData();
@@ -11658,19 +11770,20 @@ class _MainScreenControllerState extends State<MainScreenController>
         }
       }
 
-      // Vérifier si l'utilisateur atteint le niveau 30 (Premium gratuit)
-      final newTotalLame = _userProfile?.totalLameEarned ?? 0;
+      // Vérifier si l'utilisateur VIENT d'atteindre le niveau 30 (Premium gratuit — une seule fois!)
+      final newTotalLame = _userProfile?.totalLameEarned ?? 0.0;
       final levelData = _calculateUserLevel(newTotalLame);
       final newLevel = (levelData['currentLevel'] as num?)?.toInt() ?? 1;
 
-      if (newLevel >= 30 && (_userProfile?.isVip ?? false)) {
+      if (oldLevel < VIP_UNLOCK_LEVEL &&
+          newLevel >= VIP_UNLOCK_LEVEL &&
+          (_userProfile?.isVip ?? false)) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-          content: Text(
-                  'premiumFreeUnlockedLevel30'.tr),
+              content: Text('premiumFreeUnlockedLevel30'.tr),
               backgroundColor: accentGold,
-              duration: Duration(seconds: 5),
+              duration: const Duration(seconds: 5),
             ),
           );
         }
@@ -11679,7 +11792,8 @@ class _MainScreenControllerState extends State<MainScreenController>
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("+$amountToAdd ${'lames'.tr} ! ($sourceText)"),
+            content: Text(
+                "+${formatLames(serverAmountAdded)} ${'lames'.tr} ! ($sourceText)"),
             backgroundColor: Colors.green,
           ),
         );
@@ -11705,7 +11819,7 @@ class _MainScreenControllerState extends State<MainScreenController>
     }
   }
 
-  Map<String, dynamic> _calculateUserLevel(int totalLame) {
+  Map<String, dynamic> _calculateUserLevel(num totalLame) {
     int currentLevel = 1;
     int lameNeeded = 500; // Pour le niveau 2
     int totalLameForCurrentLevel = 0;
@@ -11724,7 +11838,7 @@ class _MainScreenControllerState extends State<MainScreenController>
     // Calculer le progrès vers le niveau suivant
     double progressToNextLevel = 0.0;
     if (currentLevel < 50) {
-      int lameInCurrentLevel = totalLame - totalLameForCurrentLevel;
+      double lameInCurrentLevel = (totalLame - totalLameForCurrentLevel).toDouble();
       progressToNextLevel = lameInCurrentLevel / lameNeeded;
       progressToNextLevel = progressToNextLevel.clamp(0.0, 1.0);
     }
@@ -11953,7 +12067,7 @@ class _MainScreenControllerState extends State<MainScreenController>
     }
 
     final List<String> screenTitles = [
-      'EcoNav Home',
+      'WalkMoney Home',
       'Classement',
       'Défis Proches',
       'Magasins'
@@ -12269,9 +12383,11 @@ class _ChallengeTimerHeaderState extends State<ChallengeTimerHeader> {
 
     if (difference.isNegative) {
       _timer?.cancel();
-      // On évite d'appeler le callback pendant la construction
+      // On évite d'appeler le callback pendant la construction ou après démontage
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        widget.onTimerFinished();
+        if (mounted) {
+          widget.onTimerFinished();
+        }
       });
     } else {
       if (mounted) {
@@ -12453,6 +12569,11 @@ class _DefisScreenState extends State<DefisScreen> {
           .doc(widget.currentUserId)
           .get();
 
+      bool bonusAlreadyClaimed = false;
+      if (userDoc.exists && userDoc.data() != null) {
+        bonusAlreadyClaimed =
+            userDoc.data()!['super_challenge_bonus_claimed'] == true;
+      }
       if (userDoc.exists &&
           userDoc.data()!.containsKey('last_challenges_refresh')) {
         lastRefresh =
@@ -12481,6 +12602,12 @@ class _DefisScreenState extends State<DefisScreen> {
             .call()
             .catchError((_) => null);
       }
+
+      if (mounted) {
+        setState(() {
+          _superChallengeClaimedInSession = bonusAlreadyClaimed;
+        });
+      }
     } catch (e) {
       debugPrint("⚠️ Erreur lors de l'initialisation du cycle de défis: $e");
     }
@@ -12492,45 +12619,24 @@ class _DefisScreenState extends State<DefisScreen> {
     }
   }
 
+  bool _isAutoRefreshing = false;
+
   // Cette fonction est appelée par le Widget Enfant quand le temps est écoulé
   Future<void> _triggerAutoRefresh() async {
+    if (_isAutoRefreshing) return;
+    _isAutoRefreshing = true;
     print("CYCLE TERMINÉ : ACTUALISATION AUTOMATIQUE");
 
-    // 0. Réinitialiser la progression des défis POI locaux dans Firestore
     try {
-      final snapshot = await _firestore
-          .collection('user_challenges')
-          .where('user_id', isEqualTo: widget.currentUserId)
-          .get();
-
-      if (snapshot.docs.isNotEmpty) {
-        final batch = _firestore.batch();
-        for (var doc in snapshot.docs) {
-          if (doc.id.contains('poi_')) {
-            batch.delete(doc.reference);
-          }
-        }
-        await batch.commit();
-        print(
-            "Progression des défis POI réinitialisée (${snapshot.docs.length} docs)");
+      // 1. Récupérer la position GPS actuelle et le nom de la ville (avec sécurité try/catch)
+      Position? pos;
+      try {
+        pos = await widget.homeController.getMyCurrentLocation();
+      } catch (e) {
+        print("⚠️ Erreur géolocalisation lors de l'actualisation auto: $e");
       }
-    } catch (e) {
-      print("Erreur réinitialisation défis POI: $e");
-    }
 
-    // 1. NOUVEAU : Récupérer la position GPS actuelle et le nom de la ville (avec sécurité try/catch)
-    Position? pos;
-    try {
-      pos = await widget.homeController.getMyCurrentLocation();
-    } catch (e) {
-      print("⚠️ Erreur géolocalisation lors de l'actualisation auto: $e");
-    }
-
-    String newLocationName = 'myCurrentPosition'.tr;
-    if (mounted) {
-      _showStayChallengeNotification(
-          'zoneChallengeTitle'.tr, 'zoneChallengeStartNotif'.tr);
-    }
+      String newLocationName = 'myCurrentPosition'.tr;
 
     if (pos != null) {
       try {
@@ -12559,34 +12665,38 @@ class _DefisScreenState extends State<DefisScreen> {
       debugPrint("⚠️ Erreur refreshChallengesCycle: $e");
     }
 
-    // 3. Mettre à jour la date locale et la nouvelle Zone
-    if (mounted) {
-      setState(() {
-        _nextRefreshDate = now.add(const Duration(days: 14));
-        _locationChangesUsed = 0;
-        if (pos != null) {
-          _customChallengeLocation =
-              latlong.LatLng(pos.latitude, pos.longitude);
-          _customLocationName = newLocationName; // Affiche le nom de la ville !
-        }
-      });
-    }
+      // 3. Mettre à jour la date locale et la nouvelle Zone
+      if (mounted) {
+        setState(() {
+          _nextRefreshDate = now.add(const Duration(days: 14));
+          _locationChangesUsed = 0;
+          _superChallengeClaimedInSession = false;
+          if (pos != null) {
+            _customChallengeLocation =
+                latlong.LatLng(pos.latitude, pos.longitude);
+            _customLocationName = newLocationName; // Affiche le nom de la ville !
+          }
+        });
+      }
 
-    // 4. Sauvegarder la nouvelle zone dans les SharedPreferences
-    if (pos != null) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setInt(
-          'defi_location_changes_used_${widget.currentUserId}', 0);
-      await prefs.setDouble(
-          'defi_custom_lat_${widget.currentUserId}', pos.latitude);
-      await prefs.setDouble(
-          'defi_custom_lng_${widget.currentUserId}', pos.longitude);
-      await prefs.setString(
-          'defi_custom_name_${widget.currentUserId}', newLocationName);
-    }
+      // 4. Sauvegarder la nouvelle zone dans les SharedPreferences
+      if (pos != null) {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setInt(
+            'defi_location_changes_used_${widget.currentUserId}', 0);
+        await prefs.setDouble(
+            'defi_custom_lat_${widget.currentUserId}', pos.latitude);
+        await prefs.setDouble(
+            'defi_custom_lng_${widget.currentUserId}', pos.longitude);
+        await prefs.setString(
+            'defi_custom_name_${widget.currentUserId}', newLocationName);
+      }
 
-    // 5. Générer nouveaux défis autour de cette nouvelle position
-    await _fetchLocalPoisAsChallenges(forceRefresh: true);
+      // 5. Générer nouveaux défis autour de cette nouvelle position
+      await _fetchLocalPoisAsChallenges(forceRefresh: true);
+    } finally {
+      _isAutoRefreshing = false;
+    }
   }
 
   Widget _buildChallengeLocationStatus({required bool canChange}) {
@@ -12721,7 +12831,7 @@ class _DefisScreenState extends State<DefisScreen> {
                   child: Text(
                     widget.userProfile.isVip
                         ? "Limite de $maxChanges changements atteinte pour ce cycle."
-                        : "Vous avez utilisé votre changement gratuit.\nPassez Premium pour 10 changements par cycle !",
+                        : 'freeZoneChangeUsedPremium'.tr,
                     style: const TextStyle(fontSize: 12, color: Colors.orange),
                     textAlign: TextAlign.center,
                   ),
@@ -13506,9 +13616,9 @@ out center 20;
       }
 
       // =====================================================================
-      // 4. COMPLÉTION AUTOMATIQUE AVEC DÉFIS RÉELS DE SECOURS (GARANTIE D'AFFICHAGE)
+      // 4. COMPLÉTION AUTOMATIQUE AVEC DÉFIS RÉELS DE SECOURS (GARANTIE DE 8 DÉFIS POUR LE SUPER DÉFI)
       // =====================================================================
-      if (newLocalPoiChallenges.length < 6) {
+      if (newLocalPoiChallenges.length < 8) {
         final fallbacks =
             _generateFallbackPoiChallenges(lat, lng, existingUserChallengeData);
         for (var fb in fallbacks) {
@@ -14019,7 +14129,7 @@ out center 20;
                                                           FontWeight.bold,
                                                       color: Colors.purple)),
                                               Text(
-                                                  "Finissez les $totalPoi défis pour le bonus !",
+                                                  'finishAllChallengesForBonus'.trParams({'count': '$totalPoi'}),
                                                   style: TextStyle(
                                                       fontSize: 12,
                                                       color: Colors
@@ -14118,9 +14228,11 @@ out center 20;
                                                   }
                                                 } on FirebaseFunctionsException catch (e) {
                                                   if (mounted) {
+                                                    final bool alreadyClaimed =
+                                                        e.code == 'already-exists' ||
+                                                            e.code == 'failed-precondition';
                                                     setState(() {
-                                                      if (e.code ==
-                                                          'already-exists') {
+                                                      if (alreadyClaimed) {
                                                         _superChallengeClaimedInSession =
                                                             true;
                                                       }
@@ -14130,8 +14242,7 @@ out center 20;
                                                     _showSnackBar(
                                                       e.message ?? 'error'.tr,
                                                       backgroundColor:
-                                                          e.code ==
-                                                                  'already-exists'
+                                                          alreadyClaimed
                                                               ? Colors.green
                                                               : Colors.orange,
                                                     );
@@ -14279,8 +14390,8 @@ class _DefisCardState extends State<DefisCard> {
         c.status != ChallengeStatus.rewardClaimed &&
         c.status != ChallengeStatus.expired) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        widget.homeController
-            .drawCircleOnMap(LatLng(c.latitude!, c.longitude!), 10.0);
+        widget.homeController.drawCircleOnMap(
+            LatLng(c.latitude!, c.longitude!), STAY_ZONE_TOLERANCE_METERS);
       });
     }
   }
@@ -14504,7 +14615,7 @@ class _DefisCardState extends State<DefisCard> {
         if (mounted) {
           _showSnackBar(
             context,
-            "Preuve validée ! Vous pouvez maintenant récupérer votre récompense.",
+            'proofValidatedCanClaim'.tr,
             backgroundColor: Colors.green,
           );
         }
@@ -14598,7 +14709,7 @@ class _DefisCardState extends State<DefisCard> {
         return {
           'isValid': false,
           'error': (data['reason'] as String?) ??
-              'Preuve d\'achat refusée par l\'analyse IA.',
+              'proofRefusedByAi'.tr,
         };
       }
 
@@ -15156,29 +15267,29 @@ class _DefisCardState extends State<DefisCard> {
               child: Text('challengeExpired'.tr))));
     }
 
-    String statusText = "Non commencé";
+    String statusText = 'statusNotStarted'.tr;
     Color statusColor = textGrey;
 
     if (isOnCooldown) {
-      statusText = "Défi accompli pour aujourd'hui";
+      statusText = 'statusDoneForToday'.tr;
       statusColor = Colors.orange;
     } else if (displayStatus == ChallengeStatus.inProgress) {
       statusText = "En cours";
       statusColor = Colors.blue;
     } else if (displayStatus == ChallengeStatus.storeSelectionNeeded) {
-      statusText = "Sélection magasin nécessaire";
+      statusText = 'statusStoreSelectionNeeded'.tr;
       statusColor = Colors.orange;
     } else if (displayStatus == ChallengeStatus.proofSubmissionNeeded) {
       statusText = "Preuve requise";
       statusColor = Colors.orange;
     } else if (displayStatus == ChallengeStatus.completedPendingReward) {
-      statusText = "Récompense à récupérer !";
+      statusText = 'statusRewardToClaim'.tr;
       statusColor = primaryGreen;
     } else if (displayStatus == ChallengeStatus.rewardClaimed) {
-      statusText = "Récompense obtenue !";
+      statusText = 'statusRewardClaimed'.tr;
       statusColor = Colors.green.shade700;
     } else if (displayStatus == ChallengeStatus.expired) {
-      statusText = "Défi expiré.";
+      statusText = 'statusChallengeExpired'.tr;
       statusColor = Colors.red.shade700;
     }
 
@@ -15561,7 +15672,7 @@ class MainHomeScreen extends StatefulWidget {
   final UserProfile userProfile;
   final WeatherData? weatherData;
   final String currentWeatherTextForHome;
-  final Function(int, {String? source}) addLamePoints;
+  final Function(num, {String? source}) addLamePoints;
   final Function(latlong.LatLng?) onFetchWeatherWithLocation;
   final Function() onProfileModified;
   final List<EcoStore> ecoStores;
@@ -15632,7 +15743,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   bool _validateWalkingLegs = true;
 
   // --- Calculs Gains ---
-  int _calculatedBaseGain = 0;
+  double _calculatedBaseGain = 0.0;
   Map<String, dynamic> _currentRouteData = {
     'duration': 'N/A',
     'distance': 'N/A',
@@ -15678,7 +15789,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         if (mounted) {
           setState(() => _isCheckingEmailStatus = false);
           _showSnackBar(
-              "L'e-mail n'est pas encore validé. Pensez à cliquer sur le lien reçu (vérifiez aussi vos courriers indésirables).",
+              'emailNotVerifiedYet'.tr,
               backgroundColor: Colors.orange);
         }
       }
@@ -15786,7 +15897,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           ),
           const SizedBox(height: 4),
           Text(
-            "Un e-mail de confirmation est requis pour réclamer vos récompenses et vos Lames.",
+            'emailConfirmationRequiredBanner'.tr,
             style: TextStyle(fontSize: 11, color: Colors.brown.shade700),
           ),
           const SizedBox(height: 6),
@@ -15802,8 +15913,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         child: CircularProgressIndicator(strokeWidth: 2, color: primaryGreen),
                       )
                     : const Icon(Icons.check_circle_outline, size: 14, color: primaryGreen),
-                label: const Text(
-                  "J'ai vérifié",
+                label: Text(
+                  'iVerifiedButton'.tr,
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.bold,
@@ -15862,7 +15973,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     // Câbler le callback pour les trajets normaux (sans magasin/défi/travail)
     navigationController
-        .setOnNormalDestinationReachedCallback((int gain, String? tripId) {
+        .setOnNormalDestinationReachedCallback((double gain, String? tripId) {
       final String? finalTripId =
           tripId ?? navigationController.lastCompletedTripId;
 
@@ -15901,6 +16012,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         tripMetadata: tripMeta,
         distanceMeters: homeController.activeRouteRawDistanceMeters.value,
         durationSeconds: actualDurationSeconds,
+        elevationGainMeters: homeController.elevationGain.value,
+        weatherBoost: _isWeatherBoostApplicable(),
         travelMode: homeController.currentTravelMode.value.toString(),
       );
     });
@@ -16266,7 +16379,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     // Callback récompense magasin : afficher popup avec bouton Valider ticket
     navigationController.setOnStoreDestinationReachedCallback(() async {
       // Capturer immédiatement les métriques du trajet avant tout clearDestination()
-      final int finalPoints = homeController.activeRouteEstimatedGain.value;
+      final double finalPoints = homeController.activeRouteEstimatedGain.value;
       final double capturedDistMeters =
           homeController.activeRouteRawDistanceMeters.value;
       final double capturedDurSeconds =
@@ -16306,6 +16419,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           tripId: capturedTripId,
           distanceMeters: capturedDistMeters,
           durationSeconds: capturedDurSeconds,
+          elevationGainMeters: homeController.elevationGain.value,
+          weatherBoost: _isWeatherBoostApplicable(),
           travelMode: capturedTravelMode,
         );
         return;
@@ -16319,6 +16434,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         storeId: store.id,
         distanceMeters: capturedDistMeters,
         durationSeconds: capturedDurSeconds,
+        elevationGainMeters: homeController.elevationGain.value,
+        weatherBoost: _isWeatherBoostApplicable(),
         travelMode: capturedTravelMode,
       );
 
@@ -16517,20 +16634,17 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     if (_activeChallenge != null && _challengeEstimatedReward != null) {
       setState(() {
-        _calculatedBaseGain = _challengeEstimatedReward!;
+        _calculatedBaseGain = _challengeEstimatedReward!.toDouble();
         _currentRouteData['distance'] = homeController.distanceLeft.value;
         _currentRouteData['duration'] = homeController.timeLeft.value;
       });
       homeController.activeRouteEstimatedGain.value =
-          _challengeEstimatedReward!;
+          _challengeEstimatedReward!.toDouble();
       return;
     }
 
-    // Calcul base (Effort + Dénivelé Google)
-    int base = _calculateBaseLameGain();
-
-    // Calcul total (Multiplicateurs)
-    int total = 0;
+    // Calcul base brute (sans arrondi prématuré pour préserver les petits multiplicateurs ex: x1.01)
+    double base = _calculateBaseLameGain();
 
     setState(() {
       _calculatedBaseGain = base;
@@ -16538,44 +16652,45 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       _currentRouteData['duration'] = homeController.timeLeft.value;
     });
 
-    total = _calculateTotalLameGain();
+    // Calcul total (Multiplicateurs + arrondi unique à 2 décimales)
+    double total = _calculateTotalLameGain();
 
     if (total > 0) {
       homeController.activeRouteEstimatedGain.value = total;
     } else {
       if (homeController.activeRouteRawDistanceMeters.value > 0) {
-        homeController.activeRouteEstimatedGain.value = 1;
+        homeController.activeRouteEstimatedGain.value = 0.01;
       } else {
-        homeController.activeRouteEstimatedGain.value = 0;
+        homeController.activeRouteEstimatedGain.value = 0.0;
       }
     }
   }
 
-  int _calculateBaseLameGain() {
+  double _calculateBaseLameGain() {
     // Cas Transit (CORRIGÉ)
     if (homeController.currentTravelMode.value == TravelMode.transit ||
         _selectedTravelType == TravelType.transit) {
-      if (homeController.transitRouteOptions.isEmpty) return 0;
+      if (homeController.transitRouteOptions.isEmpty) return 0.0;
       final int idx = homeController.selectedTransitRouteIndex.value
           .clamp(0, homeController.transitRouteOptions.length - 1);
       final route = homeController.transitRouteOptions[idx];
       final leg = route['legs'][0];
       // Base seule : les multiplicateurs sont appliqués ensuite par
       // _calculateTotalLameGain (sinon météo/VIP/pubs seraient comptés 2 fois).
-      return _calculateGainForTransitOption(leg, isBaseOnly: true);
+      return _calculateGainForTransitOption(leg, isBaseOnly: true).toDouble();
     }
 
     double meters = homeController.activeRouteRawDistanceMeters.value;
     double seconds = homeController.activeRouteRawDurationSeconds.value;
     double elevationMeters = homeController.elevationGain.value;
 
-    if (meters <= 0 || seconds <= 0) return 0;
+    if (meters <= 0 || seconds <= 0) return 0.0;
 
     double distanceKm = meters / 1000.0;
     double durationMinutes = seconds / 60.0;
     double score = 0.0;
 
-    // --- MODIFIÉ : Formules physiques plus généreuses pour le dénivelé ---
+    // --- Formules physiques alignées sur le serveur validateTrip ---
     if (_selectedTravelType == TravelType.walk) {
       // Marche : 10 pts/km + 0.5 pts/min + 1 pt par 3m de dénivelé positif
       score = (distanceKm * 10.0) +
@@ -16588,12 +16703,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           (elevationMeters / 5.0);
     }
 
-    int finalScore = score.round();
-    return (finalScore == 0 && meters > 100) ? 1 : finalScore;
+    return (score <= 0.0 && meters > 100) ? 0.01 : score;
   }
 
-  int _calculateTotalLameGain() {
-    double finalGainDouble = _calculatedBaseGain.toDouble();
+  double _calculateTotalLameGain() {
+    double finalGainDouble = _calculatedBaseGain;
 
     // 1. Météo
     if (_isWeatherBoostApplicable()) {
@@ -16610,9 +16724,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       finalGainDouble *= 1.15;
     }
 
-    // 4. Bonus de niveau (Multiplicateur : 1.01 à 2.00)
+    // 4. Bonus de niveau (Multiplicateur : 1.01 à 1.50, max niveau 50)
     final levelData =
-        _calculateUserLevel(widget.userProfile.totalLameEarned ?? 0);
+        _calculateUserLevel(widget.userProfile.totalLameEarned ?? 0.0);
     final currentLevel = levelData['currentLevel'] as int;
     double levelMultiplier = 1.0 + (currentLevel * 0.01);
     finalGainDouble *= levelMultiplier;
@@ -16633,14 +16747,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       finalGainDouble *= widget.userProfile.activeShopBoostMultiplier;
     }
 
-    int finalGain = finalGainDouble.round();
-    if (finalGain > 1500) {
-      finalGain = 1500; // Aligné avec le plafond serveur validateTrip (1500 Lames/trajet)
+    double finalGain = roundLames(finalGainDouble);
+    if (finalGain > 1500.0) {
+      finalGain = 1500.0; // Aligné avec le plafond serveur validateTrip (1500 Lames/trajet)
     }
-    return (finalGain <= 0 && _calculatedBaseGain > 0) ? 1 : finalGain;
+    return (finalGain <= 0.0 && _calculatedBaseGain > 0.0) ? 0.01 : finalGain;
   }
 
-  Map<String, dynamic> _calculateUserLevel(int totalLame) {
+  Map<String, dynamic> _calculateUserLevel(num totalLame) {
     int currentLevel = 1;
     int lameNeeded = 500; // Pour le niveau 2
     int totalLameForCurrentLevel = 0;
@@ -16659,7 +16773,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     // Calculer le progrès vers le niveau suivant
     double progressToNextLevel = 0.0;
     if (currentLevel < 50) {
-      int lameInCurrentLevel = totalLame - totalLameForCurrentLevel;
+      double lameInCurrentLevel = (totalLame - totalLameForCurrentLevel).toDouble();
       progressToNextLevel = lameInCurrentLevel / lameNeeded;
       progressToNextLevel = progressToNextLevel.clamp(0.0, 1.0);
     }
@@ -17025,15 +17139,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   // --- BOOST & ADS ---
 
   bool _isWeatherBoostApplicable() {
-    if (widget.weatherData == null) return false;
-    final weather = widget.weatherData!;
-    bool isBadWeather = weather.weatherCode >= 51 ||
-        weather.weatherCode == 45 ||
-        weather.weatherCode == 48;
-    bool isWindy = weather.windSpeed > 30;
-    bool isExtremeTempCold = weather.temperature < 2;
-    bool isExtremeTempeHot = weather.temperature > 32;
-    return isBadWeather || isWindy || isExtremeTempCold || isExtremeTempeHot;
+    return widget.weatherData?.isBadWeatherBoostApplicable ?? false;
   }
 
   Future<void> _watchAd() async {
@@ -17054,7 +17160,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           final callable =
               FirebaseFunctions.instance.httpsCallable('addAdPoint');
           final result = await callable.call({'clientBuildNumber': CURRENT_APP_BUILD_NUMBER});
-          final data = result.data as Map<String, dynamic>?;
+          final data = result.data != null
+              ? Map<String, dynamic>.from(result.data as Map)
+              : null;
           int newAdPoints =
               (data?['newAdPoints'] as num?)?.toInt() ?? (oldAdPoints + 1);
           bool justUnlockedBoost = oldAdPoints < 10 && newAdPoints >= 10;
@@ -17142,7 +17250,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   String _getMultiplierText() {
     List<String> activeBoosts = [];
     if (_isWeatherBoostApplicable()) {
-      activeBoosts.add("Météo x1.5");
+      activeBoosts.add('weatherX15Label'.tr);
     }
     if (widget.userProfile.nextLevelBoost > 1.0) {
       activeBoosts.add(
@@ -17180,7 +17288,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   // --- POPUPS DETAILS ---
 
   void _showLameCalculationDetails(BuildContext context) {
-    int totalFinalGain = homeController.activeRouteEstimatedGain.value;
+    double totalFinalGain = homeController.activeRouteEstimatedGain.value;
     double distKm = homeController.activeRouteRawDistanceMeters.value / 1000.0;
     double durMin = homeController.activeRouteRawDurationSeconds.value / 60.0;
     double elevationMeters = homeController.elevationGain.value;
@@ -17213,10 +17321,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       pointsDuree = durMin * 0.5 * 0.8;
     }
 
-    int baseEffortTotal =
-        (pointsDistance + pointsDuree + pointsDenivele).round();
+    double baseEffortTotal =
+        roundLames(pointsDistance + pointsDuree + pointsDenivele);
     if (_selectedTravelType == TravelType.transit) {
-      baseEffortTotal = _calculatedBaseGain;
+      baseEffortTotal = roundLames(_calculatedBaseGain);
     }
 
     showModalBottomSheet(
@@ -17432,7 +17540,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                         "+${pointsTransit.round()} L",
                         valueColor: Colors.blueGrey,
                         icon: Icons.directions_bus),
-                    _buildDetailRowDialog("Bonus écologique (CO₂ économisé) :",
+                    _buildDetailRowDialog('ecoBonusCo2Saved'.tr,
                         "+${pointsEcologiques.round()} L",
                         valueColor: Colors.teal,
                         icon: Icons.eco),
@@ -17711,125 +17819,17 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
   }
 
   void _showLoginStreakDetailsDialog(BuildContext context) {
-    final profile = widget.userProfile;
-
-    // Calculs pour l'affichage (inchangés)
-    int paliersActuels =
-        (profile.consecutiveLogins / LOGIN_STREAK_DAYS_PER_PALIER).floor();
-    double bonusSerieInclusDansNextLevelBoost =
-        (paliersActuels * LOGIN_STREAK_BONUS_PER_PALIER)
-            .clamp(0.0, MAX_LOGIN_STREAK_BONUS_TOTAL);
-    int joursRestantsProchainPalier = 0;
-    double progressionProchainPalier = 0.0;
-    int prochainPalierEnJours = 0;
-    double bonusDuProchainPalierReel = 0.0;
-    bool maxBonusAtteintViaPaliers =
-        bonusSerieInclusDansNextLevelBoost >= MAX_LOGIN_STREAK_BONUS_TOTAL &&
-            MAX_LOGIN_STREAK_BONUS_TOTAL > 0;
-
-    if (profile.consecutiveLogins == 0) {
-      progressionProchainPalier = 0.0;
-      joursRestantsProchainPalier = LOGIN_STREAK_DAYS_PER_PALIER;
-      prochainPalierEnJours = LOGIN_STREAK_DAYS_PER_PALIER;
-      bonusDuProchainPalierReel = LOGIN_STREAK_BONUS_PER_PALIER;
-    } else if (!maxBonusAtteintViaPaliers) {
-      int joursDepuisDernierPalierOuDebut =
-          profile.consecutiveLogins % LOGIN_STREAK_DAYS_PER_PALIER;
-      if (joursDepuisDernierPalierOuDebut == 0 &&
-          profile.consecutiveLogins > 0) {
-        progressionProchainPalier = 1.0;
-        joursRestantsProchainPalier = LOGIN_STREAK_DAYS_PER_PALIER;
-        prochainPalierEnJours =
-            profile.consecutiveLogins + LOGIN_STREAK_DAYS_PER_PALIER;
-      } else {
-        progressionProchainPalier = joursDepuisDernierPalierOuDebut /
-            LOGIN_STREAK_DAYS_PER_PALIER.toDouble();
-        joursRestantsProchainPalier =
-            LOGIN_STREAK_DAYS_PER_PALIER - joursDepuisDernierPalierOuDebut;
-        prochainPalierEnJours =
-            ((profile.consecutiveLogins / LOGIN_STREAK_DAYS_PER_PALIER)
-                        .floor() +
-                    1) *
-                LOGIN_STREAK_DAYS_PER_PALIER;
-      }
-      bonusDuProchainPalierReel =
-          ((prochainPalierEnJours / LOGIN_STREAK_DAYS_PER_PALIER).floor() *
-                  LOGIN_STREAK_BONUS_PER_PALIER)
-              .clamp(0.0, MAX_LOGIN_STREAK_BONUS_TOTAL);
-    } else {
-      progressionProchainPalier = 1.0;
-      prochainPalierEnJours = profile.consecutiveLogins;
-      joursRestantsProchainPalier = 0;
-    }
-
-    // Génération des widgets de paliers
-    List<Widget> paliersWidgets = [];
-    int maxPaliersPourAffichage = (MAX_LOGIN_STREAK_BONUS_TOTAL /
-            (LOGIN_STREAK_BONUS_PER_PALIER > 0
-                ? LOGIN_STREAK_BONUS_PER_PALIER
-                : 1))
-        .ceil();
-    if (maxPaliersPourAffichage == 0 && MAX_LOGIN_STREAK_BONUS_TOTAL > 0)
-      maxPaliersPourAffichage = 1;
-    if (LOGIN_STREAK_DAYS_PER_PALIER == 0) maxPaliersPourAffichage = 1;
-
-    for (int i = 1; i <= maxPaliersPourAffichage; i++) {
-      if (LOGIN_STREAK_DAYS_PER_PALIER == 0 && i > 1) break;
-      int joursPalier = i * LOGIN_STREAK_DAYS_PER_PALIER;
-      double bonusPalierTotal = (i * LOGIN_STREAK_BONUS_PER_PALIER)
-          .clamp(0.0, MAX_LOGIN_STREAK_BONUS_TOTAL);
-      bool estAtteint = profile.consecutiveLogins >= joursPalier;
-      bool estProchainNonAtteint = !maxBonusAtteintViaPaliers &&
-          (prochainPalierEnJours == joursPalier &&
-              profile.consecutiveLogins < joursPalier);
-
-      paliersWidgets.add(Padding(
-        padding: const EdgeInsets.symmetric(vertical: 3.0),
-        child: Row(
-          children: [
-            Icon(
-                estAtteint
-                    ? Icons.check_circle_rounded
-                    : (estProchainNonAtteint
-                        ? Icons.flag_rounded
-                        : Icons.radio_button_unchecked_rounded),
-                color: estAtteint
-                    ? primaryGreen
-                    : (estProchainNonAtteint
-                        ? accentGold
-                        : textGrey.withOpacity(0.7)),
-                size: 18),
-            const SizedBox(width: 8),
-            Text("$joursPalier ${'days'.tr} : ",
-                style: const TextStyle(
-                    fontWeight: FontWeight.normal, fontSize: 13)),
-            Text(
-                "${'globalMultiplier'.tr} +${bonusPalierTotal.toStringAsFixed(2)}",
-                style: TextStyle(
-                    color: estAtteint
-                        ? primaryGreen
-                        : (estProchainNonAtteint ? accentGold : textGrey),
-                    fontWeight: estAtteint || estProchainNonAtteint
-                        ? FontWeight.bold
-                        : FontWeight.normal,
-                    fontSize: 13)),
-          ],
-        ),
-      ));
-      if (bonusPalierTotal >= MAX_LOGIN_STREAK_BONUS_TOTAL &&
-          MAX_LOGIN_STREAK_BONUS_TOTAL > 0) break;
-    }
-
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.white, // CORRIGÉ: Fond blanc pour voir la barre
-      showDragHandle: true, // CORRIGÉ: Affichage de la petite barre
+      backgroundColor: Colors.white,
+      showDragHandle: true,
       builder: (BuildContext sheetContext) {
         bool _isClaimingReward = false;
         bool _hasClaimedLocally = false;
+        int? _liveConsecutiveLogins;
+        double? _liveNextLevelBoost;
 
-        // CORRIGÉ : Ajout du DraggableScrollableSheet pour lier le slide à la fermeture
         return DraggableScrollableSheet(
           expand: false,
           initialChildSize: 0.65,
@@ -17838,6 +17838,126 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           builder: (context, scrollController) {
             return StatefulBuilder(
               builder: (BuildContext context, StateSetter setDialogState) {
+                final profile = widget.userProfile;
+                final int currentStreakDays =
+                    _liveConsecutiveLogins ?? profile.consecutiveLogins;
+                final double currentStreakMult =
+                    _liveNextLevelBoost ?? profile.nextLevelBoost;
+
+                int paliersActuels =
+                    (currentStreakDays / LOGIN_STREAK_DAYS_PER_PALIER).floor();
+                double bonusSerieInclusDansNextLevelBoost =
+                    (paliersActuels * LOGIN_STREAK_BONUS_PER_PALIER)
+                        .clamp(0.0, MAX_LOGIN_STREAK_BONUS_TOTAL);
+                int joursRestantsProchainPalier = 0;
+                double progressionProchainPalier = 0.0;
+                int prochainPalierEnJours = 0;
+                double bonusDuProchainPalierReel = 0.0;
+                bool maxBonusAtteintViaPaliers =
+                    bonusSerieInclusDansNextLevelBoost >=
+                            MAX_LOGIN_STREAK_BONUS_TOTAL &&
+                        MAX_LOGIN_STREAK_BONUS_TOTAL > 0;
+
+                if (currentStreakDays == 0) {
+                  progressionProchainPalier = 0.0;
+                  joursRestantsProchainPalier = LOGIN_STREAK_DAYS_PER_PALIER;
+                  prochainPalierEnJours = LOGIN_STREAK_DAYS_PER_PALIER;
+                  bonusDuProchainPalierReel = LOGIN_STREAK_BONUS_PER_PALIER;
+                } else if (!maxBonusAtteintViaPaliers) {
+                  int joursDepuisDernierPalierOuDebut =
+                      currentStreakDays % LOGIN_STREAK_DAYS_PER_PALIER;
+                  if (joursDepuisDernierPalierOuDebut == 0 &&
+                      currentStreakDays > 0) {
+                    progressionProchainPalier = 1.0;
+                    joursRestantsProchainPalier = LOGIN_STREAK_DAYS_PER_PALIER;
+                    prochainPalierEnJours =
+                        currentStreakDays + LOGIN_STREAK_DAYS_PER_PALIER;
+                  } else {
+                    progressionProchainPalier =
+                        joursDepuisDernierPalierOuDebut /
+                            LOGIN_STREAK_DAYS_PER_PALIER.toDouble();
+                    joursRestantsProchainPalier = LOGIN_STREAK_DAYS_PER_PALIER -
+                        joursDepuisDernierPalierOuDebut;
+                    prochainPalierEnJours =
+                        ((currentStreakDays / LOGIN_STREAK_DAYS_PER_PALIER)
+                                    .floor() +
+                                1) *
+                            LOGIN_STREAK_DAYS_PER_PALIER;
+                  }
+                  bonusDuProchainPalierReel =
+                      ((prochainPalierEnJours / LOGIN_STREAK_DAYS_PER_PALIER)
+                                  .floor() *
+                              LOGIN_STREAK_BONUS_PER_PALIER)
+                          .clamp(0.0, MAX_LOGIN_STREAK_BONUS_TOTAL);
+                } else {
+                  progressionProchainPalier = 1.0;
+                  prochainPalierEnJours = currentStreakDays;
+                  joursRestantsProchainPalier = 0;
+                }
+
+                List<Widget> paliersWidgets = [];
+                int maxPaliersPourAffichage = (MAX_LOGIN_STREAK_BONUS_TOTAL /
+                        (LOGIN_STREAK_BONUS_PER_PALIER > 0
+                            ? LOGIN_STREAK_BONUS_PER_PALIER
+                            : 1))
+                    .ceil();
+                if (maxPaliersPourAffichage == 0 &&
+                    MAX_LOGIN_STREAK_BONUS_TOTAL > 0) {
+                  maxPaliersPourAffichage = 1;
+                }
+                if (LOGIN_STREAK_DAYS_PER_PALIER == 0) {
+                  maxPaliersPourAffichage = 1;
+                }
+
+                for (int i = 1; i <= maxPaliersPourAffichage; i++) {
+                  if (LOGIN_STREAK_DAYS_PER_PALIER == 0 && i > 1) break;
+                  int joursPalier = i * LOGIN_STREAK_DAYS_PER_PALIER;
+                  double bonusPalierTotal = (i * LOGIN_STREAK_BONUS_PER_PALIER)
+                      .clamp(0.0, MAX_LOGIN_STREAK_BONUS_TOTAL);
+                  bool estAtteint = currentStreakDays >= joursPalier;
+                  bool estProchainNonAtteint = !maxBonusAtteintViaPaliers &&
+                      (prochainPalierEnJours == joursPalier &&
+                          currentStreakDays < joursPalier);
+
+                  paliersWidgets.add(Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3.0),
+                    child: Row(
+                      children: [
+                        Icon(
+                            estAtteint
+                                ? Icons.check_circle_rounded
+                                : (estProchainNonAtteint
+                                    ? Icons.flag_rounded
+                                    : Icons.radio_button_unchecked_rounded),
+                            color: estAtteint
+                                ? primaryGreen
+                                : (estProchainNonAtteint
+                                    ? accentGold
+                                    : textGrey.withOpacity(0.7)),
+                            size: 18),
+                        const SizedBox(width: 8),
+                        Text("$joursPalier ${'days'.tr} : ",
+                            style: const TextStyle(
+                                fontWeight: FontWeight.normal, fontSize: 13)),
+                        Text(
+                            "${'globalMultiplier'.tr} +${bonusPalierTotal.toStringAsFixed(2)}",
+                            style: TextStyle(
+                                color: estAtteint
+                                    ? primaryGreen
+                                    : (estProchainNonAtteint
+                                        ? accentGold
+                                        : textGrey),
+                                fontWeight: estAtteint || estProchainNonAtteint
+                                    ? FontWeight.bold
+                                    : FontWeight.normal,
+                                fontSize: 13)),
+                      ],
+                    ),
+                  ));
+                  if (bonusPalierTotal >= MAX_LOGIN_STREAK_BONUS_TOTAL &&
+                      MAX_LOGIN_STREAK_BONUS_TOTAL > 0) break;
+                }
+
                 bool canCollect = !_isClaimingReward &&
                     _canCollectTodayReward() &&
                     !_hasClaimedLocally;
@@ -17846,8 +17966,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                   padding: EdgeInsets.fromLTRB(20, 0, 20,
                       MediaQuery.of(sheetContext).viewInsets.bottom + 20),
                   child: SingleChildScrollView(
-                    controller:
-                        scrollController, // CORRIGÉ: Lier le scroll au glissement de la fenêtre
+                    controller: scrollController,
                     child: Column(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -17861,11 +17980,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                           color: Colors.orangeAccent[700]))),
                           const SizedBox(height: 16),
                           _buildDetailRowDialog('currentStreakColon'.tr,
-                              "${profile.consecutiveLogins} ${'days'.tr}",
+                              "$currentStreakDays ${'days'.tr}",
                               icon: Icons.calendar_today_rounded),
                           _buildDetailRowDialog(
                               "${'currentGlobalMultiplierStreak'.tr} :",
-                              "x${(profile.nextLevelBoost).toStringAsFixed(2)}",
+                              "x${currentStreakMult.toStringAsFixed(2)}",
                               icon: Icons.star_rate_rounded,
                               valueColor: primaryGreen),
                           const SizedBox(height: 12),
@@ -17873,14 +17992,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                           const SizedBox(height: 12),
                           Text(
                               maxBonusAtteintViaPaliers &&
-                                      profile.consecutiveLogins >=
+                                      currentStreakDays >=
                                           (maxPaliersPourAffichage *
                                               (LOGIN_STREAK_DAYS_PER_PALIER > 0
                                                   ? LOGIN_STREAK_DAYS_PER_PALIER
                                                   : 1)) &&
                                       LOGIN_STREAK_DAYS_PER_PALIER > 0
                                   ? 'maxStreakBonusReached'.tr
-                                  : (profile.consecutiveLogins == 0
+                                  : (currentStreakDays == 0
                                       ? 'loginTomorrowToStartStreak'.tr
                                       : (joursRestantsProchainPalier > 0 &&
                                               LOGIN_STREAK_DAYS_PER_PALIER >
@@ -17892,7 +18011,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                   fontSize: 14,
                                   fontWeight: FontWeight.bold,
                                   color: textDark)),
-                          if (profile.consecutiveLogins > 0 &&
+                          if (currentStreakDays > 0 &&
                               !maxBonusAtteintViaPaliers &&
                               LOGIN_STREAK_DAYS_PER_PALIER > 0) ...[
                             const SizedBox(height: 6),
@@ -17958,12 +18077,19 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
                                       if (data != null &&
                                           data['updated'] == true) {
-                                        // ✅ Succès : on met à jour le profil et on affiche le message
                                         await widget.onProfileModified();
                                         if (mounted) {
                                           if (sheetContext.mounted) {
                                             setDialogState(() {
                                               _isClaimingReward = false;
+                                              _liveConsecutiveLogins =
+                                                  (data['consecutiveLogins']
+                                                          as num?)
+                                                      ?.toInt();
+                                              _liveNextLevelBoost =
+                                                  (data['nextLevelBoost']
+                                                          as num?)
+                                                      ?.toDouble();
                                             });
                                           }
                                           _showSnackBar(
@@ -18928,7 +19054,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
   Widget _buildGainCircle() {
     return Obx(() {
-      int currentTotalGain = homeController.activeRouteEstimatedGain.value;
+      double currentTotalGain = homeController.activeRouteEstimatedGain.value;
 
       // Si un défi est actif, afficher une bannière défi au lieu du cercle de gain
       if (_activeChallenge != null) {
@@ -19444,7 +19570,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                "Itinéraires disponibles",
+                'availableRoutes'.tr,
                 style: Theme.of(context).textTheme.titleLarge?.copyWith(
                       fontSize: 18,
                       fontWeight: FontWeight.bold,
@@ -19495,8 +19621,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                     Icon(Icons.directions_bus_outlined,
                         size: 50, color: Colors.grey[300]),
                     const SizedBox(height: 10),
-                    const Text(
-                      "Aucun itinéraire de transport trouvé.",
+                    Text(
+                      'noTransitRouteFound'.tr,
                       style: TextStyle(color: Colors.grey, fontWeight: FontWeight.w500),
                     ),
                     const SizedBox(height: 12),
@@ -19593,7 +19719,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                             child: ElevatedButton(
                               onPressed: () {
                                 homeController.activeRouteEstimatedGain.value =
-                                    estimatedGain;
+                                    estimatedGain.toDouble();
                                 homeController.selectAndDrawTransitRoute(index);
                                 FocusScope.of(context).unfocus();
                               },
@@ -20751,7 +20877,7 @@ class StoresScreen extends StatefulWidget {
   final List<EcoStore> ecoStores;
   final Function(EcoStore, TravelType) onStartTrip;
   final UserProfile userProfile;
-  final Function(int, {String? source}) onAddLame;
+  final Function(num, {String? source}) onAddLame;
   final WeatherData? weatherData;
 
   /// Map storeId → DateTime du trajet terminé, en attente de validation ticket
@@ -21238,7 +21364,7 @@ class StoreCard extends StatefulWidget {
   final EcoStore store;
   final Future<latlong.LatLng> Function() userPositionForCalcul;
   final UserProfile userProfile;
-  final Function(int, {String? source}) onAddLame;
+  final Function(num, {String? source}) onAddLame;
   final WeatherData? weatherData;
 
   /// Si true, ouvre directement le flux de validation ticket (mode "arrivé au magasin")
@@ -21273,8 +21399,8 @@ class _StoreCardState extends State<StoreCard> {
 
   TravelType _selectedTravelType = TravelType.walk;
   String? _durationText;
-  int? _totalLameGain;
-  int? _effortBonus;
+  double? _totalLameGain;
+  double? _effortBonus;
   double? _weatherMultiplier;
   bool _isFavorite = false;
 
@@ -21475,8 +21601,8 @@ class _StoreCardState extends State<StoreCard> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(isCurrentlyFavorite
-                ? "Retiré des favoris"
-                : "Ajouté aux favoris"),
+                ? 'removedFromFavorites'.tr
+                : 'addedToFavorites'.tr),
             backgroundColor: isCurrentlyFavorite ? Colors.orange : Colors.green,
           ),
         );
@@ -21526,7 +21652,9 @@ class _StoreCardState extends State<StoreCard> {
             'storeId': widget.store.id,
             'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
           });
-          final data = result.data as Map<String, dynamic>?;
+          final data = result.data != null
+              ? Map<String, dynamic>.from(result.data as Map)
+              : null;
 
           if (mounted && Navigator.canPop(context)) {
             Navigator.pop(context);
@@ -21667,20 +21795,23 @@ class _StoreCardState extends State<StoreCard> {
         effort *= widget.userProfile.activeShopBoostMultiplier;
       }
 
-      _effortBonus = effort.round();
-      double total = _effortBonus!.toDouble();
+      _effortBonus = roundLames(effort);
+      double total = effort;
 
-// Météo (règle unifiée avec Accueil & Défis)
+      // Météo (règle unifiée avec Accueil & Défis)
       if (widget.weatherData != null &&
           widget.weatherData!.isBadWeatherBoostApplicable) {
         _weatherMultiplier = 1.5;
         total *= 1.5;
+      } else {
+        _weatherMultiplier = null;
       }
 
       setState(() {
-        _totalLameGain = total.round();
-        if (_totalLameGain == 0 && distKm! > 0)
-          _totalLameGain = 1; // Minimum 1 si trajet existe
+        _totalLameGain = roundLames(total);
+        if (_totalLameGain == 0 && distKm! > 0) {
+          _totalLameGain = 0.01;
+        }
         _durationText = "${durationMins!.round()} min";
         _isLoading = false;
       });
@@ -22558,8 +22689,8 @@ class _StoreCardState extends State<StoreCard> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                "L'intelligence artificielle a détecté un problème :",
+              Text(
+                'aiDetectedProblem'.tr,
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 8),
@@ -22581,8 +22712,8 @@ class _StoreCardState extends State<StoreCard> {
                 ),
               ),
               const SizedBox(height: 16),
-              const Text(
-                "💡 Conseils pour réussir votre scan :",
+              Text(
+                'scanTipsTitle'.tr,
                 style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 6),
@@ -22619,7 +22750,7 @@ class _StoreCardState extends State<StoreCard> {
   }
 // Add this method inside class _StoreCardState
 
-  Map<String, dynamic> _calculateUserLevel(int totalLame) {
+  Map<String, dynamic> _calculateUserLevel(num totalLame) {
     int currentLevel = 1;
     int lameNeeded = 500; // Pour le niveau 2
     int totalLameForCurrentLevel = 0;
@@ -22638,7 +22769,7 @@ class _StoreCardState extends State<StoreCard> {
     // Calculer le progrès vers le niveau suivant
     double progressToNextLevel = 0.0;
     if (currentLevel < 50) {
-      int lameInCurrentLevel = totalLame - totalLameForCurrentLevel;
+      double lameInCurrentLevel = (totalLame - totalLameForCurrentLevel).toDouble();
       progressToNextLevel = lameInCurrentLevel / lameNeeded;
       progressToNextLevel = progressToNextLevel.clamp(0.0, 1.0);
     }
@@ -22958,7 +23089,7 @@ class _CashbackHistorySheet extends StatelessWidget {
                       mainAxisAlignment: MainAxisAlignment.spaceAround,
                       children: [
                         _summaryChip("${totalSpent.toStringAsFixed(2)}€",
-                            "Total dépensé", Colors.blue),
+                            'totalSpentLabel'.tr, Colors.blue),
                         Container(
                             width: 1, height: 40, color: Colors.grey[300]),
                         _summaryChip("${totalCashback.toStringAsFixed(2)}€",
@@ -23049,8 +23180,8 @@ class ShopScreen extends StatelessWidget {
   // Dans la classe ShopScreen :
 
   Future<void> _buyItem(BuildContext context, ShopItem item,
-      {int? liveBalance}) async {
-    final int currentBalance = liveBalance ?? userProfile.lamePoints;
+      {double? liveBalance}) async {
+    final double currentBalance = liveBalance ?? userProfile.lamePoints;
     if (currentBalance < item.costLame) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('notEnoughLames'.tr),
@@ -23110,9 +23241,9 @@ class ShopScreen extends StatelessWidget {
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
       stream: _firestore.collection('users').doc(userProfile.id).snapshots(),
       builder: (context, userSnap) {
-        final int liveLamePoints =
-            (userSnap.data?.data()?['lame_points'] as num?)?.toInt() ??
-                userProfile.lamePoints;
+        final double liveLamePoints = roundLames(
+            (userSnap.data?.data()?['lame_points'] as num?)?.toDouble() ??
+                userProfile.lamePoints);
         return Scaffold(
           appBar: AppBar(
             title: Text('ecoNavStore'.tr),
@@ -23121,7 +23252,7 @@ class ShopScreen extends StatelessWidget {
                 padding: const EdgeInsets.only(right: 14.0),
                 child: Center(
                   child: Chip(
-                    label: Text("$liveLamePoints L",
+                    label: Text("${formatLames(liveLamePoints)} L",
                         style: const TextStyle(
                             fontWeight: FontWeight.bold, color: primaryGreen)),
                     backgroundColor: lightGreen,
@@ -23253,9 +23384,9 @@ class ProfileBottomSheet extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text(
-                "Photo de profil",
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              Text(
+                'profilePhotoTitle'.tr,
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 16),
               ListTile(
@@ -23314,7 +23445,9 @@ class ProfileBottomSheet extends StatelessWidget {
           .child('user_avatars')
           .child('${_currentProfile.id}.jpg');
 
-      await storageRef.putFile(File(image.path));
+      final bytes = await image.readAsBytes();
+      await storageRef.putData(
+          bytes, SettableMetadata(contentType: 'image/jpeg'));
       final String downloadUrl = await storageRef.getDownloadURL();
 
       try {
@@ -23326,6 +23459,12 @@ class ProfileBottomSheet extends StatelessWidget {
             .collection('users')
             .doc(_currentProfile.id)
             .update({'photo_url': downloadUrl});
+        try {
+          await FirebaseFirestore.instance
+              .collection('public_profiles')
+              .doc(_currentProfile.id)
+              .set({'photo_url': downloadUrl}, SetOptions(merge: true));
+        } catch (_) {}
       }
 
       await FirebaseAuth.instance.currentUser?.updatePhotoURL(downloadUrl);
@@ -23335,8 +23474,8 @@ class ProfileBottomSheet extends StatelessWidget {
       await onProfileModified?.call();
 
       Get.snackbar(
-        "Photo mise à jour",
-        "Votre photo de profil a été mise à jour avec succès !",
+        'photoUpdatedTitle'.tr,
+        'photoUpdatedSuccess'.tr,
         backgroundColor: Colors.green,
         colorText: Colors.white,
       );
@@ -23358,17 +23497,31 @@ class ProfileBottomSheet extends StatelessWidget {
         barrierDismissible: false,
       );
 
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(_currentProfile.id)
-          .update({'photo_url': null});
+      // Supprimer le fichier dans Firebase Storage pour ne pas laisser de fichier orphelin
+      try {
+        await FirebaseStorage.instance
+            .ref()
+            .child('user_avatars')
+            .child('${_currentProfile.id}.jpg')
+            .delete();
+      } catch (_) {}
 
       try {
+        await FirebaseFunctions.instance
+            .httpsCallable('updatePublicProfile')
+            .call({'clearPhoto': true});
+      } catch (_) {
         await FirebaseFirestore.instance
-            .collection('public_profiles')
+            .collection('users')
             .doc(_currentProfile.id)
-            .set({'photo_url': null}, SetOptions(merge: true));
-      } catch (_) {}
+            .update({'photo_url': null});
+        try {
+          await FirebaseFirestore.instance
+              .collection('public_profiles')
+              .doc(_currentProfile.id)
+              .set({'photo_url': null}, SetOptions(merge: true));
+        } catch (_) {}
+      }
 
       await FirebaseAuth.instance.currentUser?.updatePhotoURL(null);
 
@@ -23377,16 +23530,16 @@ class ProfileBottomSheet extends StatelessWidget {
       await onProfileModified?.call();
 
       Get.snackbar(
-        "Photo supprimée",
-        "Votre photo de profil a été supprimée.",
+        'photoDeletedTitle'.tr,
+        'photoDeletedSuccess'.tr,
         backgroundColor: Colors.orange,
         colorText: Colors.white,
       );
     } catch (e) {
       if (Get.isDialogOpen ?? false) Get.back();
       Get.snackbar(
-        "Erreur",
-        "Impossible de supprimer la photo : $e",
+        'error'.tr,
+        cleanErrorMessage(e),
         backgroundColor: Colors.red,
         colorText: Colors.white,
       );
@@ -23402,8 +23555,8 @@ class ProfileBottomSheet extends StatelessWidget {
     // DÉBUT CORRECTION : Ajout de 'icon' pour éviter le NullPointerException
     const AndroidNotificationDetails androidPlatformChannelSpecifics =
         AndroidNotificationDetails(
-      'econav_general', // ID du canal
-      'EcoNav Général', // Nom du canal
+      'walkmoney_general', // ID du canal
+      'WalkMoney Général', // Nom du canal
       channelDescription: 'Notifications générales de l\'application',
       importance: Importance.max,
       priority: Priority.high,
@@ -23418,8 +23571,8 @@ class ProfileBottomSheet extends StatelessWidget {
     try {
       await flutterLocalNotificationsPlugin.show(
           999, // ID unique notif
-          'Domicile Configuré ! 🏠',
-          'Le suivi automatique est activé. Nous détecterons vos départs et retours.',
+          'homeConfiguredTitle'.tr,
+          'homeConfiguredDesc'.tr,
           platformChannelSpecifics);
     } catch (e) {
       print("Erreur affichage notification : $e");
@@ -23468,8 +23621,8 @@ class ProfileBottomSheet extends StatelessWidget {
               content: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Text(
-                    "Cette adresse sert de point de référence pour démarrer et valider vos trajets automatiques.",
+                  Text(
+                    'homeAddressRefDesc'.tr,
                     style: TextStyle(fontSize: 13, color: Colors.grey),
                   ),
                   if (!profile.isVip)
@@ -23482,13 +23635,13 @@ class ProfileBottomSheet extends StatelessWidget {
                         border:
                             Border.all(color: Colors.orange.withOpacity(0.4)),
                       ),
-                      child: const Row(children: [
-                        Icon(Icons.info_outline,
+                      child: Row(children: [
+                        const Icon(Icons.info_outline,
                             color: Colors.orange, size: 16),
-                        SizedBox(width: 6),
+                        const SizedBox(width: 6),
                         Expanded(
                             child: Text(
-                                "Modifiable 1 fois par an (illimité avec Premium)",
+                                'modifiableOncePerYear'.tr,
                                 style: TextStyle(
                                     fontSize: 11, color: Colors.orange))),
                       ]),
@@ -23865,8 +24018,8 @@ class ProfileBottomSheet extends StatelessWidget {
                 title: Text("deleteAccount".tr,
                     style: const TextStyle(
                         color: Colors.red, fontWeight: FontWeight.bold)),
-                subtitle: const Text(
-                    "Effacement définitif (RGPD Art. 17 / App Store)",
+                subtitle: Text(
+                    'permanentDeletionRgpd'.tr,
                     style: TextStyle(fontSize: 11, color: Colors.redAccent)),
                 onTap: () {
                   Navigator.pop(ctx);
@@ -24064,6 +24217,17 @@ class ProfileBottomSheet extends StatelessWidget {
   void _handleChangeEmail(BuildContext context) {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
+    final bool hasPasswordProvider = user.providerData
+        .any((p) => p.providerId == EmailAuthProvider.PROVIDER_ID);
+    if (!hasPasswordProvider || user.email == null) {
+      Get.snackbar(
+        'error'.tr,
+        'oauthEmailChangeUnavailable'.tr,
+        backgroundColor: Colors.orange,
+        colorText: Colors.white,
+      );
+      return;
+    }
 
     final emailController = TextEditingController(text: user.email ?? '');
     final passwordController = TextEditingController();
@@ -24140,6 +24304,12 @@ class ProfileBottomSheet extends StatelessWidget {
                             () => errorMessage = 'invalidEmailAddress'.tr);
                         return;
                       }
+                      if (newEmail.toLowerCase() ==
+                          (user.email ?? '').toLowerCase()) {
+                        setDialogState(
+                            () => errorMessage = 'emailUnchangedError'.tr);
+                        return;
+                      }
                       if (currentPassword.isEmpty) {
                         setDialogState(() => errorMessage =
                             'enterCurrentPassword'.tr);
@@ -24160,7 +24330,6 @@ class ProfileBottomSheet extends StatelessWidget {
                         await user.reauthenticateWithCredential(cred);
 
                         // 2. Envoi du lien de vérification / mise à jour
-                        // Note : l'email dans Firestore sera synchronisé une fois le lien validé.
                         await user.verifyBeforeUpdateEmail(newEmail);
 
                         if (dialogCtx.mounted) Navigator.pop(dialogCtx);
@@ -24172,10 +24341,12 @@ class ProfileBottomSheet extends StatelessWidget {
                           duration: const Duration(seconds: 5),
                         );
                       } catch (e) {
-                        setDialogState(() {
-                          isLoading = false;
-                          errorMessage = "${'error'.tr}: $e";
-                        });
+                        if (dialogCtx.mounted) {
+                          setDialogState(() {
+                            isLoading = false;
+                            errorMessage = cleanErrorMessage(e);
+                          });
+                        }
                       }
                     },
               child: isLoading
@@ -24189,13 +24360,27 @@ class ProfileBottomSheet extends StatelessWidget {
           ],
         ),
       ),
-    );
+    ).whenComplete(() {
+      emailController.dispose();
+      passwordController.dispose();
+    });
   }
 
   // --- 3. MODIFIER LE MOT DE PASSE ---
   void _handleChangePassword(BuildContext context) {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
+    final bool hasPasswordProvider = user.providerData
+        .any((p) => p.providerId == EmailAuthProvider.PROVIDER_ID);
+    if (!hasPasswordProvider || user.email == null) {
+      Get.snackbar(
+        'error'.tr,
+        'oauthPasswordChangeUnavailable'.tr,
+        backgroundColor: Colors.orange,
+        colorText: Colors.white,
+      );
+      return;
+    }
 
     final currentPassController = TextEditingController();
     final newPassController = TextEditingController();
@@ -24259,19 +24444,27 @@ class ProfileBottomSheet extends StatelessWidget {
                 TextButton.icon(
                   icon: const Icon(Icons.send_rounded, size: 16),
                   label: Text('receiveResetEmail'.tr,
-                      style: TextStyle(fontSize: 11)),
+                      style: const TextStyle(fontSize: 11)),
                   onPressed: () async {
                     if (user.email != null) {
-                      await FirebaseAuth.instance
-                          .sendPasswordResetEmail(email: user.email!);
-                      if (dialogCtx.mounted) Navigator.pop(dialogCtx);
-                      Get.snackbar(
-                        'emailSentTitle'.tr,
-                        'passwordResetEmailSentDesc'.trParams({'email': '${user.email}'}),
-                        backgroundColor: Colors.blue,
-                        colorText: Colors.white,
-                        duration: const Duration(seconds: 4),
-                      );
+                      try {
+                        await FirebaseAuth.instance
+                            .sendPasswordResetEmail(email: user.email!);
+                        if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                        Get.snackbar(
+                          'emailSentTitle'.tr,
+                          'passwordResetEmailSentDesc'.trParams({'email': '${user.email}'}),
+                          backgroundColor: Colors.blue,
+                          colorText: Colors.white,
+                          duration: const Duration(seconds: 4),
+                        );
+                      } catch (e) {
+                        if (dialogCtx.mounted) {
+                          setDialogState(() {
+                            errorMessage = cleanErrorMessage(e);
+                          });
+                        }
+                      }
                     }
                   },
                 ),
@@ -24297,9 +24490,11 @@ class ProfileBottomSheet extends StatelessWidget {
                             errorMessage = 'enterCurrentPassword'.tr);
                         return;
                       }
-                      if (newPass.length < 8) {
+                      final bool hasLetter = RegExp(r'[A-Za-z]').hasMatch(newPass);
+                      final bool hasDigit = RegExp(r'[0-9]').hasMatch(newPass);
+                      if (newPass.length < 8 || !hasLetter || !hasDigit) {
                         setDialogState(() => errorMessage =
-                            'passwordMin8Error'.tr);
+                            'passwordPolicyError'.tr);
                         return;
                       }
                       if (newPass != confirmPass) {
@@ -24330,10 +24525,12 @@ class ProfileBottomSheet extends StatelessWidget {
                           duration: const Duration(seconds: 4),
                         );
                       } catch (e) {
-                        setDialogState(() {
-                          isLoading = false;
-                          errorMessage = "${'error'.tr}: $e";
-                        });
+                        if (dialogCtx.mounted) {
+                          setDialogState(() {
+                            isLoading = false;
+                            errorMessage = cleanErrorMessage(e);
+                          });
+                        }
                       }
                     },
               child: isLoading
@@ -24347,7 +24544,11 @@ class ProfileBottomSheet extends StatelessWidget {
           ],
         ),
       ),
-    );
+    ).whenComplete(() {
+      currentPassController.dispose();
+      newPassController.dispose();
+      confirmPassController.dispose();
+    });
   }
 
   void _showGdprPrivacyDialog(BuildContext context) {
@@ -24383,7 +24584,7 @@ class ProfileBottomSheet extends StatelessWidget {
                     width: double.infinity,
                     child: OutlinedButton.icon(
                       icon: const Icon(Icons.tune_rounded, size: 18),
-                      label: const Text("Modifier mes choix publicitaires"),
+                      label: Text('modifyAdChoices'.tr),
                       onPressed: () async {
                         await AdMobService.showPrivacyOptionsForm();
                       },
@@ -24491,13 +24692,21 @@ class ProfileBottomSheet extends StatelessWidget {
         if (Get.isDialogOpen ?? false) Get.back();
 
         Get.snackbar(
-          "Compte supprimé",
-          "Toutes vos données personnelles ont été définitivement effacées.",
+          'accountDeletedTitle'.tr,
+          'accountDeletedSuccess'.tr,
           backgroundColor: Colors.green,
           colorText: Colors.white,
           duration: const Duration(seconds: 5),
         );
 
+        // Nettoyage complet du stockage local (RGPD)
+        try {
+          await SecureBgStorage.clearAll();
+        } catch (_) {}
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.clear();
+        } catch (_) {}
         if (!kIsWeb) {
           try {
             await Purchases.logOut();
@@ -24508,13 +24717,14 @@ class ProfileBottomSheet extends StatelessWidget {
         if (Get.isDialogOpen ?? false) Get.back();
 
         Get.snackbar(
-          "Erreur",
-          "Erreur lors de la suppression : $e",
+          'error'.tr,
+          cleanErrorMessage(e),
           backgroundColor: Colors.red,
           colorText: Colors.white,
         );
       }
     }
+    passwordController.dispose();
   }
 
   @override
@@ -24757,18 +24967,18 @@ class ProfileBottomSheet extends StatelessWidget {
                 Text('currentlyEnjoying'.tr,
                     style: TextStyle(fontWeight: FontWeight.bold)),
                 const SizedBox(height: 12),
-                _premiumBenefitRow(Icons.add_road, "Déviation tolérée : 6 km",
+                _premiumBenefitRow(Icons.add_road, 'deviationAllowed6km'.tr,
                     'insteadOf3KmStandard'.tr),
-                _premiumBenefitRow(Icons.bolt, "+15% Lames sur chaque trajet",
+                _premiumBenefitRow(Icons.bolt, 'plus15LamesPerTrip'.tr,
                     "Multiplicateur x1.15 permanent"),
-                _premiumBenefitRow(Icons.cached, "Boost pub cashback x2",
-                    "+0,02% par pub regardée et perte 2x plus lente"),
-                _premiumBenefitRow(Icons.timer, "Validation magasin 24h",
-                    "Conservée même en rentrant chez vous"),
-                _premiumBenefitRow(Icons.location_on, "10 changements de zone Défis",
-                    "Au lieu de 1 par cycle de 14 jours"),
+                _premiumBenefitRow(Icons.cached, 'adCashbackBoostX2'.tr,
+                    'adBoost002SlowerLoss'.tr),
+                _premiumBenefitRow(Icons.timer, 'storeValidation24h'.tr,
+                    'keepTicketsAtHome'.tr),
+                _premiumBenefitRow(Icons.location_on, 'tenZoneChangesChallenges'.tr,
+                    'insteadOf1Per14Days'.tr),
                 _premiumBenefitRow(Icons.star, 'maxLevelUnlocked'.tr,
-                    "Badge VIP exclusif & accès complet"),
+                    'exclusiveVipBadgeFullAccess'.tr),
               ],
             ),
           ),
@@ -25534,7 +25744,7 @@ class ProfileBottomSheet extends StatelessWidget {
     );
   }
 
-  Map<String, dynamic> _calculateUserLevel(int totalLame) {
+  Map<String, dynamic> _calculateUserLevel(num totalLame) {
     int currentLevel = 1;
     int lameNeeded = 500; // Pour le niveau 2
     int totalLameForCurrentLevel = 0;
@@ -25553,7 +25763,7 @@ class ProfileBottomSheet extends StatelessWidget {
     // Calculer le progrès vers le niveau suivant
     double progressToNextLevel = 0.0;
     if (currentLevel < 50) {
-      int lameInCurrentLevel = totalLame - totalLameForCurrentLevel;
+      double lameInCurrentLevel = (totalLame - totalLameForCurrentLevel).toDouble();
       progressToNextLevel = lameInCurrentLevel / lameNeeded;
       progressToNextLevel = progressToNextLevel.clamp(0.0, 1.0);
     }
@@ -25828,11 +26038,11 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                         color: goldColor, size: 28),
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
+                        const Text(
                           "WalkMoney VIP & Premium",
                           style: TextStyle(
                             fontSize: 18,
@@ -25840,7 +26050,7 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                           ),
                         ),
                         Text(
-                          "Débloquez tous vos super-pouvoirs",
+                          'unlockAllSuperpowers'.tr,
                           style: TextStyle(fontSize: 12, color: Colors.grey),
                         ),
                       ],
@@ -25864,16 +26074,16 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                 ),
                 child: Column(
                   children: [
-                    _benefitRow(Icons.add_road, "Déviation tolérée : 6 km",
+                    _benefitRow(Icons.add_road, 'deviationAllowed6km'.tr,
                         'insteadOf3KmStandard'.tr),
-                    _benefitRow(Icons.bolt, "+15% Lames sur chaque trajet",
-                        "Multiplicateur x1.15 sur tous vos déplacements"),
-                    _benefitRow(Icons.cached, "Boost pub cashback x2",
-                        "+0,02% par pub regardée et décroissance 2x plus lente"),
-                    _benefitRow(Icons.timer, "Validation magasin 24h",
-                        "Gardez vos tickets à scanner même en rentrant chez vous"),
-                    _benefitRow(Icons.location_on, "10 changements de zone Défis",
-                        "Au lieu de 1 par cycle de 14 jours"),
+                    _benefitRow(Icons.bolt, 'plus15LamesPerTrip'.tr,
+                        'multiplier115AllTrips'.tr),
+                    _benefitRow(Icons.cached, 'adCashbackBoostX2'.tr,
+                        'adBoost002SlowerLoss'.tr),
+                    _benefitRow(Icons.timer, 'storeValidation24h'.tr,
+                        'keepTicketsAtHome'.tr),
+                    _benefitRow(Icons.location_on, 'tenZoneChangesChallenges'.tr,
+                        'insteadOf1Per14Days'.tr),
                     _benefitRow(Icons.star, 'maxLevelUnlocked'.tr,
                         'accessHighestRewards'.tr),
                   ],
@@ -26983,13 +27193,13 @@ class _RewardScreenState extends State<RewardScreen>
                 .doc(widget.userProfile.id)
                 .snapshots(),
             builder: (context, snapshot) {
-              final int livePoints =
-                  (snapshot.data?.data()?['lame_points'] as num?)?.toInt() ??
-                      widget.userProfile.lamePoints;
+              final double livePoints = roundLames(
+                  (snapshot.data?.data()?['lame_points'] as num?)?.toDouble() ??
+                      widget.userProfile.lamePoints);
               return Chip(
                 avatar: Icon(Icons.eco,
                     color: Theme.of(context).primaryColor, size: 18),
-                label: Text("$livePoints Lame Points",
+                label: Text("${formatLames(livePoints)} Lame Points",
                     style: GoogleFonts.poppins(fontWeight: FontWeight.w500)),
                 backgroundColor: Colors.green.shade50,
               );
@@ -27325,7 +27535,7 @@ class _RewardScreenState extends State<RewardScreen>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _buildSectionTitle("Dons et solidarité"),
+        _buildSectionTitle('donationsAndSolidarity'.tr),
         _buildSDGGrid(),
         _buildPlantTreeCard(),
         if (activeCampaigns.isNotEmpty)
@@ -27905,7 +28115,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
                               const SizedBox(height: 12),
                               ElevatedButton.icon(
                                 icon: const Icon(Icons.open_in_new, size: 18),
-                                label: const Text("Accéder à l'offre"),
+                                label: Text('accessOfferButton'.tr),
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: Colors.green.shade700,
                                   foregroundColor: Colors.white,
@@ -28638,7 +28848,7 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
   final TextEditingController _ticketCountController =
       TextEditingController(text: "1");
   int _ticketCount = 1;
-  int _currentUserLamePoints = 0;
+  double _currentUserLamePoints = 0.0;
 
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final FirebaseAuth _firebaseAuth = FirebaseAuth.instance;
@@ -28671,8 +28881,8 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
           await _firestore.collection('users').doc(currentUser.uid).get();
       if (mounted && userDoc.exists) {
         setState(() {
-          _currentUserLamePoints =
-              (userDoc.data()?['lame_points'] as num?)?.toInt() ?? 0;
+          _currentUserLamePoints = roundLames(
+              (userDoc.data()?['lame_points'] as num?)?.toDouble() ?? 0.0);
         });
       }
     } catch (e) {
@@ -29395,8 +29605,8 @@ class SecurityBlockedScreen extends StatelessWidget {
             children: [
               const Icon(Icons.security, size: 80, color: Colors.white),
               const SizedBox(height: 20),
-              const Text(
-                "Accès Refusé",
+              Text(
+                'accessDenied'.tr,
                 style: TextStyle(
                     color: Colors.white,
                     fontSize: 24,
@@ -29537,11 +29747,11 @@ class _NotificationHistorySheetState extends State<NotificationHistorySheet> {
 
                     if (status == 'approved' || status == 'recus') {
                       statusColor = Colors.green;
-                      statusText = "Validé";
+                      statusText = 'validatedStatus'.tr;
                       statusIcon = Icons.check_circle;
                     } else if (status == 'rejected') {
                       statusColor = Colors.red;
-                      statusText = "Refusé";
+                      statusText = 'refusedStatus'.tr;
                       statusIcon = Icons.cancel;
                     } else {
                       statusColor = Colors.orange;
@@ -30908,8 +31118,8 @@ Future<void> maybeShowAppRatingDialog(BuildContext context) async {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text(
-                'Touchez une étoile pour noter votre expérience et nous aider à planter encore plus d\'arbres !',
+              Text(
+                'rateExperiencePrompt'.tr,
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 14, color: Colors.black87),
               ),
@@ -30942,9 +31152,9 @@ Future<void> maybeShowAppRatingDialog(BuildContext context) async {
                             mode: LaunchMode.externalApplication);
                       } else if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
+                          SnackBar(
                             content: Text(
-                                'Merci pour votre retour ! Nous continuons d\'améliorer l\'app.'),
+                                'thankYouFeedback'.tr),
                             backgroundColor: Colors.green,
                           ),
                         );

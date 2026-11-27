@@ -80,6 +80,95 @@ const verifyAdmin = (context) => {
     }
 };
 
+// Helper : Arrondi sécurisé des Lames à 2 décimales (supporte les multiplicateurs décimaux ex: x1.01)
+function roundLames(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 0;
+    return Math.round(n * 100) / 100;
+}
+
+// Helper : Cache météo serveur (15 min par zone ~11km) pour vérifier le bonus météo x1.5 côté serveur
+const _serverWeatherCache = new Map();
+async function verifyWeatherBoostServerSide(location) {
+    if (!location || location.latitude === undefined || location.longitude === undefined) {
+        return { verified: false, fallback: false };
+    }
+    const lat = Number(location.latitude);
+    const lng = Number(location.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        return { verified: false, fallback: false };
+    }
+    const cacheKey = `${lat.toFixed(1)},${lng.toFixed(1)}`;
+    const now = Date.now();
+    const cached = _serverWeatherCache.get(cacheKey);
+    if (cached && (now - cached.ts) < 15 * 60 * 1000) {
+        return { verified: cached.isBadWeather, fallback: false };
+    }
+    try {
+        const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&current_weather=true`;
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 4000);
+        const resp = await fetch(url, { signal: controller.signal });
+        clearTimeout(timeoutId);
+        if (!resp.ok) return { verified: false, fallback: true };
+        const json = await resp.json();
+        const cw = json?.current_weather;
+        if (!cw) return { verified: false, fallback: true };
+        const code = Number(cw.weathercode ?? 0);
+        const temp = Number(cw.temperature ?? 20);
+        const wind = Number(cw.windspeed ?? 0);
+        const isBadWeather = code >= 51 || code === 45 || code === 48 || temp < 2.0 || temp > 32.0 || wind > 30.0;
+        _serverWeatherCache.set(cacheKey, { isBadWeather, ts: now });
+        // Nettoyer le cache si trop grand
+        if (_serverWeatherCache.size > 500) {
+            const firstKey = _serverWeatherCache.keys().next().value;
+            _serverWeatherCache.delete(firstKey);
+        }
+        return { verified: isBadWeather, fallback: false };
+    } catch (err) {
+        console.warn('⚠️ [WEATHER] Impossible de vérifier la météo côté serveur:', err.message);
+        return { verified: false, fallback: true };
+    }
+}
+
+// Helper : Évaluation centralisée des 12 badges d'accomplissement officiels (10 initiaux + 2 nouveaux : streak_master & five_hundred_km)
+function evaluateAllBadges({
+    totalDistanceKm = 0,
+    totalTrips = 0,
+    totalCalories = 0,
+    friendCount = 0,
+    currentLevel = 1,
+    isVip = false,
+    consecutiveLogins = 0,
+    existingBadges = []
+}) {
+    const badgeSet = new Set(Array.isArray(existingBadges) ? existingBadges : []);
+    const newlyUnlocked = [];
+    function checkBadge(badgeId, condition) {
+        if (condition && !badgeSet.has(badgeId)) {
+            badgeSet.add(badgeId);
+            newlyUnlocked.push(badgeId);
+        }
+    }
+    checkBadge('first_km', totalDistanceKm >= 1.0);
+    checkBadge('endurance_10km', totalDistanceKm >= 10.0);
+    checkBadge('marathon', totalDistanceKm >= 42.0);
+    checkBadge('hundred_km', totalDistanceKm >= 100.0);
+    checkBadge('five_hundred_km', totalDistanceKm >= 500.0);
+    checkBadge('fifty_trips', totalTrips >= 50);
+    checkBadge('hundred_trips', totalTrips >= 100);
+    checkBadge('burn_thousand_calories', totalCalories >= 1000);
+    checkBadge('social_butterfly', friendCount >= 10);
+    checkBadge('streak_master', consecutiveLogins >= 15);
+    checkBadge('level_master', currentLevel >= 50);
+    checkBadge('vip_member', isVip === true);
+
+    return {
+        allBadges: Array.from(badgeSet),
+        newlyUnlocked
+    };
+}
+
 // Helper : Calcul du Niveau Serveur (source unique de vérité)
 function calculateLevelFromLame(totalLameEarned) {
     let currentLevel = 1;
@@ -673,8 +762,8 @@ Règles absolues :
                     }
                 }
 
-                // Plafonnement du montant
-                let amountToAdd = Math.round(data.amountToAdd || 0);
+                // Plafonnement du montant (support des Lames décimales à 2 chiffres)
+                let amountToAdd = roundLames(data.amountToAdd || 0);
                 if (isVerifiedChallenge) {
                     if (challengeId && challengeId.startsWith('poi_')) {
                         if (amountToAdd <= 0) {
@@ -693,6 +782,22 @@ Règles absolues :
                         } else {
                             amountToAdd = challengeReward; // Sécurité : on ne peut pas recevoir moins que la base
                         }
+                    }
+                }
+
+                // Vérification météo côté serveur AVANT la transaction Firestore (pas d'appel réseau dans la transaction)
+                let serverVerifiedWeatherMult = 1.0;
+                if (!isVerifiedChallenge && data.weatherBoost === true) {
+                    const weatherLoc = endLocation || startLocation || data.userLocation || null;
+                    const weatherCheck = await verifyWeatherBoostServerSide(weatherLoc);
+                    if (weatherCheck.verified) {
+                        serverVerifiedWeatherMult = 1.5;
+                    } else if (weatherCheck.fallback) {
+                        // Open-Meteo temporairement indisponible : tolérance au client pour ne pas pénaliser l'utilisateur
+                        serverVerifiedWeatherMult = 1.5;
+                    } else {
+                        console.warn(`⚠️ [ANTI-TRICHE MÉTÉO] weatherBoost refusé côté serveur pour ${userId}`);
+                        serverVerifiedWeatherMult = 1.0;
                     }
                 }
 
@@ -832,7 +937,7 @@ Règles absolues :
                             }
 
                             const streakInfo = getEffectiveStreakMultiplier(preUserData, statsData);
-                            const weatherMult = data.weatherBoost === true ? 1.5 : 1.0;
+                            const weatherMult = serverVerifiedWeatherMult;
                             const preLevel = calculateLevelFromLame(preUserData.total_lame_earned || 0);
                             const levelMult = 1.0 + (preLevel * 0.01);
                             let preIsVip = preUserData.is_vip === true;
@@ -845,17 +950,18 @@ Règles absolues :
                                 }
                             }
                             const vipMult = preIsVip ? 1.15 : 1.0;
-                            const adPointsMult = Number(statsData.ad_points || 0) >= 10 ? 1.2 : 1.0;
+                            const decayedAdPoints = computeDecayedAdPoints(statsData.ad_points ?? 0, statsData.last_ad_point_decay_time);
+                            const adPointsMult = decayedAdPoints >= 10 ? 1.2 : 1.0;
 
                             const totalServerMult = weatherMult * streakInfo.multiplier * vipMult * levelMult * adPointsMult * storeMultiplier * activeShopBoost;
-                            const serverComputedLames = Math.min(1500, Math.max(1, Math.round(serverBaseScore * totalServerMult)));
+                            const serverComputedLames = Math.min(1500, Math.max(0.01, roundLames(serverBaseScore * totalServerMult)));
 
                             if (travelMode === 'transit') {
                                 // Pour transit, plafonner au calcul serveur (+25% de marge pour correspondances multi-lignes)
-                                const transitMax = Math.min(1500, Math.max(1, Math.ceil(serverBaseScore * totalServerMult * 1.25)));
+                                const transitMax = Math.min(1500, Math.max(0.01, roundLames(serverBaseScore * totalServerMult * 1.25)));
                                 amountToAdd = Math.min(amountToAdd, transitMax);
                             } else {
-                                // Pour marche et vélo, le serveur fait foi
+                                // Pour marche et vélo, le serveur fait foi (avec précision à 2 décimales)
                                 amountToAdd = serverComputedLames;
                             }
 
@@ -1004,12 +1110,13 @@ Règles absolues :
                             }
 
                             const userData = userDoc.data() || {};
-                            const currentLame = userData.lame_points || 0;
-                            const currentTotalEarned = userData.total_lame_earned || 0;
-                            const newTotalEarned = currentTotalEarned + amountToAdd;
+                            const currentLame = Number(userData.lame_points) || 0;
+                            const currentTotalEarned = Number(userData.total_lame_earned) || 0;
+                            const newLameBalance = roundLames(currentLame + amountToAdd);
+                            const newTotalEarned = roundLames(currentTotalEarned + amountToAdd);
 
                             const updateData = {
-                                lame_points: currentLame + amountToAdd,
+                                lame_points: newLameBalance,
                                 total_lame_earned: newTotalEarned,
                                 updated_at: admin.firestore.FieldValue.serverTimestamp()
                             };
@@ -1018,8 +1125,9 @@ Règles absolues :
                             const currentTrips = Number(userData.total_trips_count) || 0;
                             const currentCals = Number(userData.total_calories_burned) || 0;
                             const currentFriends = (userData.friend_ids || []).length;
-                            const existingBadges = new Set(userData.unlocked_badges || []);
-                            const localNewBadges = [];
+                            const currentConsecutiveLogins = streakExpiredToReset
+                                ? 0
+                                : Number(statsData.consecutive_logins ?? userData.consecutive_logins ?? 0);
 
                             let newDist = currentDist;
                             let newTrips = currentTrips;
@@ -1059,34 +1167,26 @@ Règles absolues :
                             }
                             const userLevel = effectiveLevel;
 
-                            // 🏅 ÉVALUATION SÉCURISÉE DES 10 BADGES OFFICIELS (Anti-triche serveur)
-                            function checkBadge(badgeId, condition) {
-                                if (condition && !existingBadges.has(badgeId)) {
-                                    existingBadges.add(badgeId);
-                                    localNewBadges.push(badgeId);
-                                }
-                            }
-
-                            checkBadge('first_km', newDist >= 1.0);
-                            checkBadge('endurance_10km', newDist >= 10.0);
-                            checkBadge('marathon', newDist >= 42.0);
-                            checkBadge('hundred_km', newDist >= 100.0);
-                            checkBadge('fifty_trips', newTrips >= 50);
-                            checkBadge('hundred_trips', newTrips >= 100);
-                            checkBadge('burn_thousand_calories', newCals >= 1000);
-                            checkBadge('social_butterfly', currentFriends >= 10);
-                            checkBadge('level_master', userLevel >= 50);
-                            checkBadge('vip_member', isVipUser);
-
-                            const allBadges = Array.from(existingBadges);
+                            // 🏅 ÉVALUATION SÉCURISÉE DES 12 BADGES OFFICIELS (Anti-triche serveur)
+                            const badgeEval = evaluateAllBadges({
+                                totalDistanceKm: newDist,
+                                totalTrips: newTrips,
+                                totalCalories: newCals,
+                                friendCount: currentFriends,
+                                currentLevel: userLevel,
+                                isVip: isVipUser,
+                                consecutiveLogins: currentConsecutiveLogins,
+                                existingBadges: userData.unlocked_badges || []
+                            });
+                            const allBadges = badgeEval.allBadges;
                             updateData.unlocked_badges = allBadges;
-                            newlyUnlockedBadges = localNewBadges;
+                            newlyUnlockedBadges = badgeEval.newlyUnlocked;
 
                             transaction.update(userRef, updateData);
 
                             // Synchronisation du profil public (le classement lit public_profiles)
                             const publicTripUpdate = {
-                                lame_points: currentLame + amountToAdd,
+                                lame_points: newLameBalance,
                                 total_lame_earned: newTotalEarned,
                                 current_level: updateData.current_level || userLevel,
                                 is_vip: isVipUser,
@@ -1165,43 +1265,50 @@ Règles absolues :
 
             const result = await db.runTransaction(async (transaction) => {
                 const userDoc = await transaction.get(userRef);
+                const statsDoc = await transaction.get(db.collection('user_stats').doc(userId));
                 if (!userDoc.exists) throw new HttpsError('not-found', 'Utilisateur introuvable');
 
                 const userData = userDoc.data() || {};
+                const statsData = statsDoc.exists ? statsDoc.data() : {};
                 const dist = Number(userData.total_distance_km) || 0.0;
                 const trips = Number(userData.total_trips_count) || 0;
                 const cals = Number(userData.total_calories_burned) || 0;
                 const friends = (userData.friend_ids || []).length;
-                const isVip = userData.is_vip || false;
-                const level = userData.current_level || 1;
-                const existingBadges = new Set(userData.unlocked_badges || []);
-                const newlyUnlocked = [];
+                const consecutiveLogins = Number(statsData.consecutive_logins ?? userData.consecutive_logins ?? 0);
 
-                function checkBadge(badgeId, condition) {
-                    if (condition && !existingBadges.has(badgeId)) {
-                        existingBadges.add(badgeId);
-                        newlyUnlocked.push(badgeId);
+                const levelUpdate = {};
+                const computedLevel = checkAndApplyVipStatus(userData.total_lame_earned || 0, levelUpdate);
+                let isVip = (levelUpdate.is_vip !== undefined) ? levelUpdate.is_vip : (userData.is_vip || false);
+                if (isVip && computedLevel < 30 && userData.vip_expires_at) {
+                    const vipExpMs = typeof userData.vip_expires_at.toMillis === 'function'
+                        ? userData.vip_expires_at.toMillis()
+                        : new Date(userData.vip_expires_at).getTime();
+                    if (!isNaN(vipExpMs) && vipExpMs <= Date.now()) {
+                        isVip = false;
+                        levelUpdate.is_vip = false;
                     }
                 }
 
-                checkBadge('first_km', dist >= 1.0);
-                checkBadge('endurance_10km', dist >= 10.0);
-                checkBadge('marathon', dist >= 42.0);
-                checkBadge('hundred_km', dist >= 100.0);
-                checkBadge('fifty_trips', trips >= 50);
-                checkBadge('hundred_trips', trips >= 100);
-                checkBadge('burn_thousand_calories', cals >= 1000);
-                checkBadge('social_butterfly', friends >= 10);
-                checkBadge('level_master', level >= 50);
-                checkBadge('vip_member', isVip);
+                const { allBadges, newlyUnlocked } = evaluateAllBadges({
+                    totalDistanceKm: dist,
+                    totalTrips: trips,
+                    totalCalories: cals,
+                    friendCount: friends,
+                    currentLevel: computedLevel,
+                    isVip,
+                    consecutiveLogins,
+                    existingBadges: userData.unlocked_badges || []
+                });
 
-                const allBadges = Array.from(existingBadges);
                 transaction.update(userRef, {
+                    ...levelUpdate,
                     unlocked_badges: allBadges,
                     updated_at: admin.firestore.FieldValue.serverTimestamp()
                 });
 
                 transaction.set(db.collection('public_profiles').doc(userId), {
+                    current_level: computedLevel,
+                    is_vip: isVip,
                     unlocked_badges: allBadges,
                     total_distance_km: dist,
                     total_trips_count: trips,
@@ -1345,7 +1452,7 @@ Règles absolues :
                         await admin.firestore().collection('mail').add({
                             to: userEmail,
                             message: {
-                                subject: 'Confirmation de votre récompense EcoNav',
+                                subject: 'Confirmation de votre récompense WalkMoney',
                                 html: `<p>Bonjour,</p><p>Votre commande pour <strong>${safeTitle}</strong> (-${result.actualCost} Lames) a bien été enregistrée et activée sur votre compte.</p><p>Merci pour votre engagement écologique !</p>`
                             },
                             created_at: admin.firestore.FieldValue.serverTimestamp()
@@ -1450,27 +1557,43 @@ Règles absolues :
                     const bonusSerie = Math.min(paliersActuels * 0.1, 0.5);
                     const newNextLevelBoost = 1.0 + bonusSerie;
 
-                    const currentLame = userData.lame_points || 0;
-                    const currentTotalEarned = userData.total_lame_earned || 0;
-                    const newTotalEarned = currentTotalEarned + 1;
+                    const currentLame = Number(userData.lame_points) || 0;
+                    const currentTotalEarned = Number(userData.total_lame_earned) || 0;
+                    const newBalance = roundLames(currentLame + 1);
+                    const newTotalEarned = roundLames(currentTotalEarned + 1);
 
                     const userUpdate = {
-                        lame_points: currentLame + 1,
+                        lame_points: newBalance,
                         total_lame_earned: newTotalEarned,
                         consecutive_logins: consecutiveLogins,
+                        next_level_boost: newNextLevelBoost,
                         last_login_date: admin.firestore.FieldValue.serverTimestamp(),
                         updated_at: admin.firestore.FieldValue.serverTimestamp()
                     };
 
-                    checkAndApplyVipStatus(newTotalEarned, userUpdate);
+                    const computedLevel = checkAndApplyVipStatus(newTotalEarned, userUpdate);
+                    const effectiveVip = userUpdate.is_vip ?? (userData.is_vip || false);
+                    const badgeEval = evaluateAllBadges({
+                        totalDistanceKm: Number(userData.total_distance_km) || 0.0,
+                        totalTrips: Number(userData.total_trips_count) || 0,
+                        totalCalories: Number(userData.total_calories_burned) || 0,
+                        friendCount: (userData.friend_ids || []).length,
+                        currentLevel: computedLevel,
+                        isVip: effectiveVip,
+                        consecutiveLogins: consecutiveLogins,
+                        existingBadges: userData.unlocked_badges || []
+                    });
+                    userUpdate.unlocked_badges = badgeEval.allBadges;
+                    newlyUnlockedBadges = badgeEval.newlyUnlocked;
 
                     // Mise à jour users & user_stats synchronisée
                     transaction.update(userRef, userUpdate);
                     transaction.set(admin.firestore().collection('public_profiles').doc(userId), {
-                        lame_points: currentLame + 1,
+                        lame_points: newBalance,
                         total_lame_earned: newTotalEarned,
                         current_level: userUpdate.current_level,
-                        is_vip: userUpdate.is_vip ?? (userData.is_vip || false),
+                        is_vip: effectiveVip,
+                        unlocked_badges: badgeEval.allBadges,
                         updated_at: admin.firestore.FieldValue.serverTimestamp()
                     }, { merge: true });
                     transaction.set(statsRef, {
@@ -1496,8 +1619,9 @@ Règles absolues :
                         updated: true,
                         consecutiveLogins,
                         nextLevelBoost: newNextLevelBoost,
-                        newBalance: currentLame + 1,
-                        newTotalEarned: newTotalEarned
+                        newBalance: newBalance,
+                        newTotalEarned: newTotalEarned,
+                        newlyUnlockedBadges: newlyUnlockedBadges
                     };
                 });
 
@@ -1868,11 +1992,13 @@ Règles absolues :
                     return {
                         rank: index + 1,
                         id: doc.id,
-                        username: data.username || 'EcoNavigo',
-                        total_lame_earned: data.total_lame_earned || 0,
-                        lame_points: data.lame_points || 0,
+                        username: data.username || 'WalkMoneyer',
+                        total_lame_earned: roundLames(data.total_lame_earned || 0),
+                        lame_points: roundLames(data.lame_points || 0),
                         current_level: data.current_level || 1,
                         country: data.country || 'Monde',
+                        photo_url: data.photo_url || null,
+                        is_vip: data.is_vip === true,
                         unlocked_badges: data.unlocked_badges || []
                     };
                 });
@@ -1900,10 +2026,10 @@ Règles absolues :
             return acc;
         }, []);
 
-        exports.deleteUserAccount = onCall({ timeoutSeconds: 300, memory: '512MiB' }, async (request) => {
+        exports.deleteUserAccount = onCall({ timeoutSeconds: 300, memory: '512MiB', enforceAppCheck: false }, async (request) => {
             const data = request.data;
             const context = request;
-            verifyAppCheck(context);
+            // Note RGPD (Art. 17) : ne jamais bloquer la suppression de compte sur App Check ou e-mail non vérifié.
             if (!context.auth) {
                 throw new HttpsError('unauthenticated', 'Utilisateur non authentifié');
             }
@@ -1982,7 +2108,9 @@ Règles absolues :
                     'contest_entries',
                     'cashback_claims',
                     'ocr_validations',
-                    'campaign_donations'
+                    'campaign_donations',
+                    'user_activity_logs',
+                    'challenge_proof_claims'
                 ];
                 for (const col of collectionsToDelete) {
                     const snapshot = await admin.firestore().collection(col).where('user_id', '==', userId).get();
@@ -2097,6 +2225,22 @@ Règles absolues :
                 await admin.firestore().collection('user_stats').doc(userId).delete();
                 await admin.firestore().collection('public_profiles').doc(userId).delete();
 
+                // 9b. Retirer immédiatement l'utilisateur du classement agrégé leaderboards/daily_top si présent
+                try {
+                    const lbRef = admin.firestore().collection('leaderboards').doc('daily_top');
+                    await admin.firestore().runTransaction(async (tx) => {
+                        const lbDoc = await tx.get(lbRef);
+                        if (!lbDoc.exists) return;
+                        const entries = Array.isArray(lbDoc.data()?.entries) ? lbDoc.data().entries : [];
+                        const filtered = entries.filter(e => e && e.id !== userId).map((e, i) => ({ ...e, rank: i + 1 }));
+                        if (filtered.length !== entries.length) {
+                            tx.update(lbRef, { entries: filtered, count: filtered.length });
+                        }
+                    });
+                } catch (lbErr) {
+                    console.warn(`⚠️ Erreur retrait classement pour ${userId}:`, lbErr.message);
+                }
+
                 // 10. Supprimer le compte Firebase Auth (avec capture d'erreur si déjà supprimé)
                 try {
                     await admin.auth().deleteUser(userId);
@@ -2141,11 +2285,20 @@ Règles absolues :
                 const statsDoc = await transaction.get(statsRef);
                 const statsData = statsDoc.exists ? statsDoc.data() : {};
                 const before = Number(statsData.ad_points ?? 0);
-                const after = computeDecayedAdPoints(before, statsData.last_ad_point_decay_time);
-                if (after !== before) {
+                const lastDecay = statsData.last_ad_point_decay_time;
+                const after = computeDecayedAdPoints(before, lastDecay);
+                if (after !== before && lastDecay) {
+                    const lastMs = typeof lastDecay.toMillis === 'function'
+                        ? lastDecay.toMillis()
+                        : new Date(lastDecay).getTime();
+                    const cycleMs = 5 * 3600 * 1000;
+                    const cycles = !isNaN(lastMs) ? Math.floor((Date.now() - lastMs) / cycleMs) : 0;
+                    const newDecayTs = (cycles > 0 && after > 0)
+                        ? admin.firestore.Timestamp.fromMillis(lastMs + cycles * cycleMs)
+                        : admin.firestore.FieldValue.serverTimestamp();
                     transaction.set(statsRef, {
                         ad_points: after,
-                        last_ad_point_decay_time: admin.firestore.FieldValue.serverTimestamp()
+                        last_ad_point_decay_time: newDecayTs
                     }, { merge: true });
                 }
                 return { adPoints: after };
@@ -2533,7 +2686,7 @@ Règles absolues :
                         await admin.firestore().collection('mail').add({
                             to: userEmail,
                             message: {
-                                subject: 'Merci pour votre demande / don EcoNav ! 🌱',
+                                subject: 'Merci pour votre demande / don WalkMoney ! 🌱',
                                 html: `<p>Bonjour,</p><p>Nous confirmons la prise en compte de votre contribution de <strong>${cost} Lames</strong> pour : <strong>${safeHtmlTitle}</strong>.</p><p>Merci d'agir pour un avenir durable !</p>`
                             },
                             created_at: admin.firestore.FieldValue.serverTimestamp()
@@ -2825,12 +2978,13 @@ Règles absolues :
                         const cashbackAmount = amount * (totalRate / 100.0);
                         const commissionCentsToReport = Math.round(cashbackAmount * 100);
 
-                        // 3. Calcul du Bonus de Lames en fonction du Niveau
-                        const totalLameEarned = userData.total_lame_earned || 0;
+                        // 3. Calcul du Bonus de Lames en fonction du Niveau (précision à 2 décimales)
+                        const totalLameEarned = Number(userData.total_lame_earned) || 0;
                         const currentLevel = calculateLevelFromLame(totalLameEarned);
                         const levelMultiplier = 1.0 + (currentLevel * 0.01);
-                        const lameBonus = Math.round((cashbackAmount * 10) * levelMultiplier);
-                        const newTotalLameEarned = totalLameEarned + lameBonus;
+                        const lameBonus = roundLames((cashbackAmount * 10) * levelMultiplier);
+                        const newTotalLameEarned = roundLames(totalLameEarned + lameBonus);
+                        const newLameBalance = roundLames((Number(userData.lame_points) || 0) + lameBonus);
 
                         // --- 4. TOUTES LES ÉCRITURES SÉCURISÉES DE LA TRANSACTION ---
 
@@ -2865,19 +3019,32 @@ Règles absolues :
 
                         // Mise à jour du profil utilisateur (users)
                         const userUpdate = {
-                            lame_points: admin.firestore.FieldValue.increment(lameBonus),
-                            total_lame_earned: admin.firestore.FieldValue.increment(lameBonus)
+                            lame_points: newLameBalance,
+                            total_lame_earned: newTotalLameEarned
                         };
-                        checkAndApplyVipStatus(newTotalLameEarned, userUpdate);
+                        const computedLevel = checkAndApplyVipStatus(newTotalLameEarned, userUpdate);
+                        const effectiveVip = userUpdate.is_vip ?? (userData.is_vip || false);
+                        const badgeEval = evaluateAllBadges({
+                            totalDistanceKm: Number(userData.total_distance_km) || 0.0,
+                            totalTrips: Number(userData.total_trips_count) || 0,
+                            totalCalories: Number(userData.total_calories_burned) || 0,
+                            friendCount: (userData.friend_ids || []).length,
+                            currentLevel: computedLevel,
+                            isVip: effectiveVip,
+                            consecutiveLogins: Number(statsData.consecutive_logins ?? userData.consecutive_logins ?? 0),
+                            existingBadges: userData.unlocked_badges || []
+                        });
+                        userUpdate.unlocked_badges = badgeEval.allBadges;
                         transaction.update(userRef, userUpdate);
 
                         // Synchronisation du profil public pour le classement
                         const publicProfileRef = admin.firestore().collection('public_profiles').doc(userId);
                         transaction.set(publicProfileRef, {
-                            lame_points: (userData.lame_points || 0) + lameBonus,
+                            lame_points: newLameBalance,
                             total_lame_earned: newTotalLameEarned,
                             current_level: userUpdate.current_level || currentLevel,
-                            is_vip: userUpdate.is_vip ?? (userData.is_vip || false),
+                            is_vip: effectiveVip,
+                            unlocked_badges: badgeEval.allBadges,
                             updated_at: admin.firestore.FieldValue.serverTimestamp()
                         }, { merge: true });
 
@@ -2973,7 +3140,7 @@ Règles absolues :
                     await admin.firestore().collection('mail').add({
                         to: userEmail,
                         message: {
-                            subject: 'Cashback validé sur votre achat EcoNav !',
+                            subject: 'Cashback validé sur votre achat WalkMoney !',
                             html: `<p>Bonjour,</p><p>Votre ticket de caisse a été validé avec succès.</p><p>Récompense créditée sur votre compte : <strong>+${transactionResult.lameBonus} Lames</strong> (calculées sur la base de ${transactionResult.cashbackAmount.toFixed(2)}€ de cashback).</p>${transactionResult.is_capped ? '<p><em>Note : Le montant pris en compte pour le cashback est plafonné à 100,00 € par ticket conformément à nos conditions générales.</em></p>' : ''}<p>Bravo pour votre démarche éco-responsable !</p>`
                         },
                         created_at: admin.firestore.FieldValue.serverTimestamp()
@@ -3113,7 +3280,7 @@ Règles absolues :
                     description: description || '',
                     offer_type: offer_type, // ex: 'freeOffer', 'promoCode', 'transfer', 'contest', 'auction', 'raffle', 'campaignDonation'
                     eco_cost: eco_cost,
-                    brand_name: brand_name || 'EcoNav',
+                    brand_name: brand_name || 'WalkMoney',
                     is_active: is_active,
                     details_json: details_json, // Pour stocker des infos supplémentaires (ex: code promo, lien, etc.)
                     sort_order: sort_order,
@@ -3251,7 +3418,7 @@ Règles absolues :
                     id: "raffle_vtt_electrique",
                     title: "Tirage au sort : VTT Électrique",
                     description: "Achetez des tickets de tombola et tentez de remporter ce VTT Électrique !",
-                    brand_name: "Grand Tirage EcoNav",
+                    brand_name: "Grand Tirage WalkMoney",
                     offer_type: "raffle",
                     eco_cost: 500,
                     is_active: true,
@@ -3270,7 +3437,7 @@ Règles absolues :
                     id: "raffle_ps5_slim",
                     title: "Tirage au sort : Console PS5 Slim",
                     description: "Tirage au sort exclusif pour gagner une console PS5 Slim 1To !",
-                    brand_name: "Grand Tirage EcoNav",
+                    brand_name: "Grand Tirage WalkMoney",
                     offer_type: "raffle",
                     eco_cost: 200,
                     is_active: true,
@@ -3561,7 +3728,7 @@ Règles absolues :
                 await sendNotification(
                     friendId,
                     "Nouvelle demande d'ami 👥",
-                    `${senderName} souhaite devenir votre ami sur EcoNav.`,
+                    `${senderName} souhaite devenir votre ami sur WalkMoney.`,
                     { type: 'friend_request', sender_id: currentUserId }
                 );
             } catch (_) { }
@@ -3703,7 +3870,7 @@ Règles absolues :
                             await admin.firestore().collection('user_claimed_offers').add({
                                 user_id: winnerId,
                                 reward_id: doc.id,
-                                details: { offer_title: data.title || data.product_name || 'Enchère EcoNav', winning_bid: winningBid },
+                                details: { offer_title: data.title || data.product_name || 'Enchère WalkMoney', winning_bid: winningBid },
                                 claimed_at: admin.firestore.FieldValue.serverTimestamp(),
                                 status: 'approved'
                             });
@@ -3716,7 +3883,7 @@ Règles absolues :
                                 await admin.firestore().collection('mail').add({
                                     to: winnerEmail,
                                     message: {
-                                        subject: '🏆 Félicitations, vous avez remporté l\'enchère EcoNav !',
+                                        subject: '🏆 Félicitations, vous avez remporté l\'enchère WalkMoney !',
                                         html: `<p>Félicitations ! Vous avez remporté l'enchère pour <strong>${safeTitle}</strong> avec une mise de <strong>${winningBid} Lames</strong>.</p>`
                                     },
                                     created_at: admin.firestore.FieldValue.serverTimestamp()
@@ -3817,19 +3984,19 @@ Règles absolues :
                             await admin.firestore().collection('user_claimed_offers').add({
                                 user_id: winnerId,
                                 reward_id: doc.id,
-                                details: { offer_title: data.title || 'Loterie EcoNav' },
+                                details: { offer_title: data.title || 'Loterie WalkMoney' },
                                 claimed_at: admin.firestore.FieldValue.serverTimestamp(),
                                 status: 'approved'
                             });
 
                             const winnerDoc = await admin.firestore().collection('users').doc(winnerId).get();
                             const winnerEmail = winnerDoc.exists ? winnerDoc.data()?.email : null;
-                            const safeTitle = esc(data.title || 'Loterie EcoNav');
+                            const safeTitle = esc(data.title || 'Loterie WalkMoney');
                             if (winnerEmail) {
                                 await admin.firestore().collection('mail').add({
                                     to: winnerEmail,
                                     message: {
-                                        subject: '🎉 Félicitations, vous avez gagné le tirage au sort EcoNav !',
+                                        subject: '🎉 Félicitations, vous avez gagné le tirage au sort WalkMoney !',
                                         html: `<p>Félicitations ! Vous avez été tiré(e) au sort pour le lot : <strong>${safeTitle}</strong>.</p>`
                                     },
                                     created_at: admin.firestore.FieldValue.serverTimestamp()
@@ -3855,7 +4022,7 @@ Règles absolues :
                             await sendNotification(
                                 winnerId,
                                 "🎉 Tirage au sort gagnant !",
-                                `Félicitations ! Vous avez été tiré(e) au sort pour le lot : ${data.title || 'Loterie EcoNav'} !`,
+                                `Félicitations ! Vous avez été tiré(e) au sort pour le lot : ${data.title || 'Loterie WalkMoney'} !`,
                                 { type: 'raffle_won', reward_id: doc.id }
                             );
                         }
@@ -3925,7 +4092,7 @@ Règles absolues :
                 await sendNotification(
                     friendId,
                     "Demande d'ami acceptée 🎉",
-                    `${receiverName} a accepté votre demande d'ami sur EcoNav !`,
+                    `${receiverName} a accepté votre demande d'ami sur WalkMoney !`,
                     { type: 'friend_accepted', friend_id: currentUserId }
                 );
             } catch (_) { }
@@ -4042,11 +4209,10 @@ Règles absolues :
                         return;
                     }
 
+                    // Sécurité : seuls les champs certifiés côté serveur par validateTrip font foi
                     const isCompleted =
-                        data.status === 'rewardClaimed' ||
-                        data.status === 'completed' ||
                         data.reward_already_credited === true ||
-                        (typeof data.total_steps === 'number' && data.total_steps > 0 && data.current_step >= data.total_steps);
+                        data.status === 'rewardClaimed';
 
                     if (isCompleted) {
                         completedPoiIds.add(cId);
@@ -4061,19 +4227,31 @@ Règles absolues :
                 }
 
                 const userData = userDoc.data() || {};
-                const currentLame = userData.lame_points || 0;
-                const currentTotalEarned = userData.total_lame_earned || 0;
-                const newLame = currentLame + SUPER_BONUS;
-                const newTotalEarned = currentTotalEarned + SUPER_BONUS;
+                const currentLame = Number(userData.lame_points) || 0;
+                const currentTotalEarned = Number(userData.total_lame_earned) || 0;
+                const newLame = roundLames(currentLame + SUPER_BONUS);
+                const newTotalEarned = roundLames(currentTotalEarned + SUPER_BONUS);
 
                 const userUpdate = {
                     lame_points: newLame,
                     total_lame_earned: newTotalEarned,
                     updated_at: admin.firestore.FieldValue.serverTimestamp()
                 };
-                checkAndApplyVipStatus(newTotalEarned, userUpdate);
+                const computedLevel = checkAndApplyVipStatus(newTotalEarned, userUpdate);
+                const effectiveVip = userUpdate.is_vip ?? (userData.is_vip || false);
+                const badgeEval = evaluateAllBadges({
+                    totalDistanceKm: Number(userData.total_distance_km) || 0.0,
+                    totalTrips: Number(userData.total_trips_count) || 0,
+                    totalCalories: Number(userData.total_calories_burned) || 0,
+                    friendCount: (userData.friend_ids || []).length,
+                    currentLevel: computedLevel,
+                    isVip: effectiveVip,
+                    consecutiveLogins: Number(statsData.consecutive_logins ?? userData.consecutive_logins ?? 0),
+                    existingBadges: userData.unlocked_badges || []
+                });
+                userUpdate.unlocked_badges = badgeEval.allBadges;
 
-                // Crédit atomique des 5000 Lames + mise à jour niveau/VIP
+                // Crédit atomique des 5000 Lames + mise à jour niveau/VIP/badges
                 transaction.update(userRef, userUpdate);
 
                 transaction.set(statsRef, {
@@ -4088,7 +4266,8 @@ Règles absolues :
                     lame_points: newLame,
                     total_lame_earned: newTotalEarned,
                     current_level: userUpdate.current_level || userData.current_level || 1,
-                    is_vip: userUpdate.is_vip ?? (userData.is_vip || false),
+                    is_vip: effectiveVip,
+                    unlocked_badges: badgeEval.allBadges,
                     updated_at: admin.firestore.FieldValue.serverTimestamp()
                 }, { merge: true });
 
@@ -4132,6 +4311,24 @@ Règles absolues :
                 super_challenge_bonus_claimed: false,
                 updated_at: admin.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
+
+            // Nettoyage serveur des anciens défis locaux POI du cycle précédent (les règles Firestore bloquent la suppression client)
+            try {
+                const oldPoiSnap = await db.collection('user_challenges')
+                    .where('user_id', '==', userId)
+                    .get();
+                const poiDocs = oldPoiSnap.docs.filter(d => String(d.data()?.challenge_id || d.id).includes('poi_'));
+                if (poiDocs.length > 0) {
+                    const chunks = chunkArray(poiDocs, 400);
+                    for (const chunk of chunks) {
+                        const b = db.batch();
+                        chunk.forEach(doc => b.delete(doc.ref));
+                        await b.commit();
+                    }
+                }
+            } catch (cleanErr) {
+                console.warn(`⚠️ Erreur nettoyage POI user_challenges pour ${userId}:`, cleanErr.message);
+            }
 
             return { refreshed: true, timestamp: now.toISOString() };
         });
@@ -4226,7 +4423,7 @@ Règles absolues :
                         total_lame_earned: 0,
                         is_vip: false,
                         role: 'user',
-                        consecutive_logins: 1,
+                        consecutive_logins: 0,
                         current_level: 1,
                         next_level_boost: 1.0,
                         total_distance_km: 0.0,
@@ -4494,13 +4691,15 @@ Règles absolues :
             }
 
             const userId = request.auth.uid;
-            const { country, photoUrl } = request.data || {};
+            const { country, photoUrl, clearPhoto } = request.data || {};
             const updates = {};
 
             if (typeof country === 'string' && country.trim().length >= 2 && country.trim().length <= 60) {
                 updates.country = country.trim();
             }
-            if (typeof photoUrl === 'string' && photoUrl.trim().length > 0 && photoUrl.trim().length <= 1000) {
+            if (clearPhoto === true || photoUrl === null || photoUrl === '') {
+                updates.photo_url = null;
+            } else if (typeof photoUrl === 'string' && photoUrl.trim().length > 0 && photoUrl.trim().length <= 1000) {
                 const trimmedUrl = photoUrl.trim();
                 if (trimmedUrl.startsWith('https://') || trimmedUrl.startsWith('http://')) {
                     updates.photo_url = trimmedUrl;

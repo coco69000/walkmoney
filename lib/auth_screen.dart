@@ -276,7 +276,6 @@ class AuthController extends GetxController {
         try {
           final callable =
               FirebaseFunctions.instance.httpsCallable('claimInitialUsername');
-          await callable.call({'username': username});
           await callable.call({
             'username': username,
             'country': initialCountry,
@@ -300,26 +299,7 @@ class AuthController extends GetxController {
           debugPrint("Erreur RevenueCat logIn : $e");
         }
 
-        // 4. Détection de pays en tâche de fond (écritures séparées pour éviter l'échec du batch si public_profiles est protégé)
-        IpGeoService.getCountryName().then((detectedCountry) async {
-          try {
-            await FirebaseFirestore.instance
-                .collection('users')
-                .doc(uid)
-                .set({'country': detectedCountry}, SetOptions(merge: true));
-          } catch (e) {
-            debugPrint("Erreur sauvegarde pays users : $e");
-          }
-          try {
-            await FirebaseFirestore.instance
-                .collection('public_profiles')
-                .doc(uid)
-                .set({'country': detectedCountry}, SetOptions(merge: true));
-          } catch (e) {
-            debugPrint("Erreur sauvegarde pays public_profiles : $e");
-          }
-        }).catchError((_) {});
-        // 4. Fallback en tâche de fond via Cloud Function sécurisée si le pays était 'Monde'
+        // 3. Fallback en tâche de fond via Cloud Function sécurisée si le pays était 'Monde'
         if (initialCountry == 'Monde') {
           IpGeoService.getCountryName().then((detectedCountry) async {
             if (detectedCountry != 'Monde') {
@@ -695,7 +675,7 @@ class AuthScreen extends StatelessWidget {
               const Icon(Icons.eco, size: 60, color: Colors.white),
               const SizedBox(height: 10),
               const Text(
-                "EcoNav",
+                "WalkMoney",
                 style: TextStyle(
                   fontSize: 32,
                   fontWeight: FontWeight.bold,

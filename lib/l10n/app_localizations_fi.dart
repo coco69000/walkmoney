@@ -9,7 +9,7 @@ class AppLocalizationsFi extends AppLocalizations {
   AppLocalizationsFi([String locale = 'fi']) : super(locale);
 
   @override
-  String get appName => 'EcoNav';
+  String get appName => 'WalkMoney';
 
   @override
   String get settings => 'Asetukset';

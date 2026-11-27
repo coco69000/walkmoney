@@ -9,7 +9,7 @@ class AppLocalizationsEs extends AppLocalizations {
   AppLocalizationsEs([String locale = 'es']) : super(locale);
 
   @override
-  String get appName => 'EcoNav';
+  String get appName => 'WalkMoney';
 
   @override
   String get settings => 'Ajustes';

@@ -28,3 +28,18 @@ const double MAX_VEHICLE_SPEED_VIOLATION_KMH = 80.0;
 const double WARNING_SPEED_THRESHOLD_KMH = 60.0;
 const int MAX_LEVEL = 50;
 const int VIP_UNLOCK_LEVEL = 30;
+
+// --- Helpers Lames décimales (précision 2 décimales pour multiplicateurs ex: x1.01) ---
+double roundLames(num value) {
+  final double d = value.toDouble();
+  if (d.isNaN || d.isInfinite) return 0.0;
+  return (d * 100.0).roundToDouble() / 100.0;
+}
+
+String formatLames(num value) {
+  final double rounded = roundLames(value);
+  if ((rounded - rounded.roundToDouble()).abs() < 0.005) {
+    return rounded.round().toString();
+  }
+  return rounded.toStringAsFixed(2);
+}

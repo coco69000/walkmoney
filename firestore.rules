@@ -34,14 +34,27 @@ service cloud.firestore {
     // ── PROFILS PUBLICS (Pour le classement - données anonymisées et minimales) ──
     match /public_profiles/{userId} {
       allow read: if isAuthenticated();
-      allow create: if isOwner(userId);
+      allow create: if isOwner(userId)
+        && (!('lame_points' in request.resource.data) || request.resource.data.lame_points == 0)
+        && (!('total_lame_earned' in request.resource.data) || request.resource.data.total_lame_earned == 0)
+        && (!('is_vip' in request.resource.data) || request.resource.data.is_vip == false)
+        && (!('role' in request.resource.data) || request.resource.data.role == 'user')
+        && (!('current_level' in request.resource.data) || request.resource.data.current_level == 1)
+        && (!('unlocked_badges' in request.resource.data) || request.resource.data.unlocked_badges.size() == 0)
+        && (!('total_distance_km' in request.resource.data) || request.resource.data.total_distance_km == 0)
+        && (!('total_trips_count' in request.resource.data) || request.resource.data.total_trips_count == 0);
       allow update: if isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'is_vip',
         'lame_points',
         'total_lame_earned',
-        'role'
+        'role',
+        'current_level',
+        'unlocked_badges',
+        'total_distance_km',
+        'total_trips_count'
       ]);
-      allow delete: if isOwner(userId) || isAdmin();
+      // Suppression gérée exclusivement par la Cloud Function deleteUserAccount (empêche l'exploit delete+recreate)
+      allow delete: if isAdmin();
     }
 
     // ── PROFIL UTILISATEUR (Données privées: email, domicile, travail, Lames) ──
@@ -107,7 +120,7 @@ service cloud.firestore {
     // ── STATISTIQUES UTILISATEUR (Collection Racine) ─────────────────────────
     match /user_stats/{userId} {
       allow read: if isOwner(userId) || isAdmin();
-      // Permet au client de rafraîchir les timestamps de défis locaux, mais interdit de modifier les totaux/points
+      // Interdit au client de modifier les totaux, points, séries, boost et état du Super Défi
       allow create: if isOwner(userId) && !request.resource.data.keys().hasAny([
         'ad_points',
         'store_boosts',
@@ -117,7 +130,17 @@ service cloud.firestore {
         'total_duration_seconds',
         'total_calories',
         'daily_ad_views',
-        'daily_store_boosts'
+        'daily_store_boosts',
+        'next_level_boost',
+        'consecutive_logins',
+        'last_login_date',
+        'super_challenge_bonus_claimed',
+        'super_challenge_claimed_at',
+        'last_challenges_refresh',
+        'last_trip_timestamp',
+        'last_ad_point_timestamp',
+        'last_ad_point_decay_time',
+        'last_ad_day'
       ]);
       allow update: if isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'ad_points',
@@ -128,7 +151,17 @@ service cloud.firestore {
         'total_duration_seconds',
         'total_calories',
         'daily_ad_views',
-        'daily_store_boosts'
+        'daily_store_boosts',
+        'next_level_boost',
+        'consecutive_logins',
+        'last_login_date',
+        'super_challenge_bonus_claimed',
+        'super_challenge_claimed_at',
+        'last_challenges_refresh',
+        'last_trip_timestamp',
+        'last_ad_point_timestamp',
+        'last_ad_point_decay_time',
+        'last_ad_day'
       ]);
       allow delete: if false;
     }
@@ -174,7 +207,12 @@ service cloud.firestore {
     // ── COMMERCES & TRANSACTIONS ─────────────────────────────────────────────
     match /stores/{storeId} {
       allow read: if true;
-      allow write: if isAdmin();
+      allow create: if isAdmin() || (
+        isAuthenticated() && request.resource.data.owner_id == request.auth.uid
+      );
+      allow update, delete: if isAdmin() || (
+        isAuthenticated() && resource.data.owner_id == request.auth.uid
+      );
 
       match /store_transactions/{transId} {
         allow read: if isAuthenticated();
@@ -232,7 +270,7 @@ service cloud.firestore {
 
     // ── CLASSEMENT & LOGS ────────────────────────────────────────────────────
     match /leaderboards/{boardId} {
-      allow read: if true;
+      allow read: if isAuthenticated();
       allow write: if false; // Généré par la fonction planifiée updateDailyLeaderboard
     }
 

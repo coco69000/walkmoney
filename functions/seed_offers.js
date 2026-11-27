@@ -125,7 +125,7 @@ const rewardOffers = [
     {
         title: "Tirage au sort : VTT Électrique",
         description: "Achetez des tickets de tombola et tentez de remporter ce VTT Électrique !",
-        brand_name: "Grand Tirage EcoNav",
+        brand_name: "Grand Tirage WalkMoney",
         offer_type: "contest",
         eco_cost: 500,
         is_active: true,
@@ -142,7 +142,7 @@ const rewardOffers = [
     {
         title: "Tirage au sort : Console PS5 Slim",
         description: "Tirage au sort exclusif pour gagner une console PS5 Slim 1To !",
-        brand_name: "Grand Tirage EcoNav",
+        brand_name: "Grand Tirage WalkMoney",
         offer_type: "contest",
         eco_cost: 200,
         is_active: true,

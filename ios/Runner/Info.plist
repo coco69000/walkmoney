@@ -26,19 +26,19 @@
 		<true/>
 		<!-- 1. GÉOLOCALISATION (Arrière-plan + Premier plan) -->
 		<key>NSLocationWhenInUseUsageDescription</key>
-		<string>EcoNav a besoin de votre position pour calculer vos trajets écologiques et attribuer vos Lames.</string>
+		<string>WalkMoney a besoin de votre position pour calculer vos trajets écologiques et attribuer vos Lames.</string>
 		<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-		<string>EcoNav a besoin du suivi continu de votre position en arrière-plan pour valider vos déplacements et vos défis.</string>
+		<string>WalkMoney a besoin du suivi continu de votre position en arrière-plan pour valider vos déplacements et vos défis.</string>
 		<key>NSLocationAlwaysUsageDescription</key>
-		<string>EcoNav a besoin de votre position même fermée pour suivre vos trajets.</string>
+		<string>WalkMoney a besoin de votre position même fermée pour suivre vos trajets.</string>
 		<!-- 2. CAPTEURS DE MOUVEMENT / FITNESS (Accéléromètre & Anti-triche) -->
 		<key>NSMotionUsageDescription</key>
-		<string>EcoNav utilise les capteurs de mouvement pour détecter précisément vos accélérations et freinages.</string>
+		<string>WalkMoney utilise les capteurs de mouvement pour détecter précisément vos accélérations et freinages.</string>
 		<!-- 3. APPAREIL PHOTO & GALERIE (Scan de tickets de caisse & OCR) -->
 		<key>NSCameraUsageDescription</key>
-		<string>EcoNav a besoin de la caméra pour scanner vos tickets de caisse et valider votre cashback.</string>
+		<string>WalkMoney a besoin de la caméra pour scanner vos tickets de caisse et valider votre cashback.</string>
 		<key>NSPhotoLibraryUsageDescription</key>
-		<string>EcoNav a besoin d'accéder à vos photos pour soumettre des preuves d'achats.</string>
+		<string>WalkMoney a besoin d'accéder à vos photos pour soumettre des preuves d'achats.</string>
 		<!-- 4. MODES ARRIÈRE-PLAN ACTIVÉS -->
 		<key>UIBackgroundModes</key>
 		<array>
