@@ -1243,11 +1243,6 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
               }
             }
             transitStopFound = true;
-
-            if (Get.isRegistered<NavigationController>()) {
-              Get.find<NavigationController>().currentInstructionText.value =
-                  'busStopReachedWaiting'.tr;
-            }
           }
 
           String? currentLine =
@@ -1263,11 +1258,6 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
               'type': 'correspondence',
               'line': currentLine,
             });
-
-            if (Get.isRegistered<NavigationController>()) {
-              Get.find<NavigationController>().currentInstructionText.value =
-                  "🔄 Correspondance: Prenez la ligne $currentLine ici.";
-            }
           }
           lastTransitLine = currentLine;
 
@@ -1283,19 +1273,23 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
             });
           }
 
-          if (stepIndex == steps.length - 1 ||
-              (stepIndex < steps.length - 1 &&
-                  steps[stepIndex + 1]['travel_mode'] != 'TRANSIT')) {
+          // Toujours enregistrer l'arrêt de descente du 1er tronçon TRANSIT
+          // (même en cas de correspondance directe TRANSIT -> TRANSIT sans marche intermédiaire)
+          if (step['end_location'] != null) {
             double lat = (step['end_location']['lat'] as num).toDouble();
             double lng = (step['end_location']['lng'] as num).toDouble();
             final LatLng legAlight = LatLng(lat, lng);
-            // Garder le 1er arrêt de descente (les correspondances suivantes mettent à jour dans _updateInstruction)
             alightingStopLocation ??= legAlight;
-            busStops.add({
-              'location': legAlight,
-              'type': 'arrival',
-              'line': currentLine,
-            });
+
+            if (stepIndex == steps.length - 1 ||
+                (stepIndex < steps.length - 1 &&
+                    steps[stepIndex + 1]['travel_mode'] != 'TRANSIT')) {
+              busStops.add({
+                'location': legAlight,
+                'type': 'arrival',
+                'line': currentLine,
+              });
+            }
           }
 
           String segmentColor = "#3d5afe";
@@ -2185,28 +2179,55 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
     return _pendingLocationFuture!;
   }
 
+  Completer<LocationPermission>? _permissionRequestLock;
+
+  Future<LocationPermission> _requestLocationPermissionLocked() async {
+    LocationPermission permission = await Geolocator.checkPermission();
+    if (permission != LocationPermission.denied) {
+      return permission;
+    }
+    if (_permissionRequestLock != null) {
+      return _permissionRequestLock!.future;
+    }
+    final completer = Completer<LocationPermission>();
+    _permissionRequestLock = completer;
+    try {
+      permission = await Geolocator.requestPermission();
+      completer.complete(permission);
+      return permission;
+    } catch (e) {
+      completer.complete(LocationPermission.denied);
+      return LocationPermission.denied;
+    } finally {
+      _permissionRequestLock = null;
+    }
+  }
+
   Future<Position> _fetchLocationSafely() async {
     bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) {
       return Future.error('locationServicesDisabled'.tr);
     }
 
-    // On VÉRIFIE la permission avant de la demander
-    LocationPermission permission = await Geolocator.checkPermission();
+    // On VÉRIFIE/DEMANDE la permission via le verrou partagé (évite PermissionRequestInProgressException)
+    LocationPermission permission = await _requestLocationPermissionLocked();
     if (permission == LocationPermission.denied) {
-      // Si refusé, on demande (une seule fenêtre apparaîtra grâce au verrou)
-      permission = await Geolocator.requestPermission();
-      if (permission == LocationPermission.denied) {
-        return Future.error('gpsPermissionDenied'.tr);
-      }
+      return Future.error('gpsPermissionDenied'.tr);
     }
 
     if (permission == LocationPermission.deniedForever) {
       return Future.error('gpsPermissionPermanentlyDenied'.tr);
     }
 
-    return await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high);
+    try {
+      return await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.high,
+      ).timeout(const Duration(seconds: 10));
+    } catch (_) {
+      final lastKnown = await Geolocator.getLastKnownPosition();
+      if (lastKnown != null) return lastKnown;
+      rethrow;
+    }
   }
 
   void setDestination(String name, LatLng coords,
@@ -2640,6 +2661,12 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   }
 
   bool _isLocationInitializing = false;
+  bool _hasInitializedLocation = false;
+
+  Future<void> retryInitLocationIfNeeded() async {
+    if (_hasInitializedLocation && _idlePositionStream != null) return;
+    await _checkPermissionsAndInitLocation();
+  }
 
   Future<void> _checkPermissionsAndInitLocation() async {
     if (_isLocationInitializing) return;
@@ -2652,19 +2679,27 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
         return;
       }
 
-      LocationPermission permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-        if (permission == LocationPermission.denied ||
-            permission == LocationPermission.deniedForever) {
-          return;
-        }
-      } else if (permission == LocationPermission.deniedForever) {
+      final LocationPermission permission =
+          await _requestLocationPermissionLocked();
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
         return;
       }
 
+      // 1. Centrage instantané via la dernière position connue si disponible
+      try {
+        final Position? lastKnown = await Geolocator.getLastKnownPosition();
+        if (lastKnown != null) {
+          final LatLng ll = LatLng(lastKnown.latitude, lastKnown.longitude);
+          _updateDriverMarker(ll, lastKnown.heading);
+          await moveMapCamera(ll, zoom: 15.5);
+        }
+      } catch (_) {}
+
+      // 2. Affinage avec la position GPS actuelle + démarrage du suivi idle
       await recenterMap();
       startIdleTracking();
+      _hasInitializedLocation = true;
     } catch (e) {
       debugPrint("ℹ️ Erreur init location: $e");
     } finally {
@@ -2844,6 +2879,7 @@ class NavigationController extends GetxController {
 
   // ── FLAGS POPUPS (éviter doublons) ───────────────────────────────────────
   bool _isScheduleDialogOpen = false;
+  bool _rewardsDistributedForCurrentTrip = false;
   int _currentStepIndex =
       0; // Index séquentiel pour les instructions de navigation
 
@@ -3164,6 +3200,9 @@ class NavigationController extends GetxController {
     _targetBusStopSchedule = schedule;
     _hasReachedBusStop = false;
     _busStopArrivalTime = null;
+    _transitOffRouteSince = null;
+    _transitOffRouteLongWarning = false;
+    _transitMonitor?.reset();
   }
 
   void clearTargetTransitStop() {
@@ -3173,6 +3212,9 @@ class NavigationController extends GetxController {
     _targetBusStopSchedule = null;
     _hasReachedBusStop = false;
     _busStopArrivalTime = null;
+    _transitOffRouteSince = null;
+    _transitOffRouteLongWarning = false;
+    _transitMonitor?.reset();
   }
 
   // Getters publics pour accéder aux états du transit (réactifs via Rx pour TransitStatusWidget)
@@ -3390,8 +3432,7 @@ class NavigationController extends GetxController {
     // CORRIGÉ : On enregistre la vitesse pour le récapitulatif final (tous les modes)
     _speedHistory.add(currentSpeedKmh);
 
-    if (homeController.currentTravelMode.value != TravelMode.transit &&
-        !_isSwitchingModeDialogTrace) {
+    if (!_isSwitchingModeDialogTrace) {
       bool stopNow = _analyzeSpeedCompliance(currentSpeedKmh);
       if (stopNow) return;
     }
@@ -3566,19 +3607,48 @@ class NavigationController extends GetxController {
       }
     }
 
-    // Détection d'écart du tracé (transit) — uniquement une fois à bord du bus et avec un fix GPS fiable (<= 35m)
+    // Détection automatique d'embarquement si l'utilisateur est sur une étape TRANSIT en mouvement
+    // (ex: déjà à bord au lancement ou sortie de tunnel métro)
+    final bool isCurrentStepTransit = directions.isNotEmpty &&
+        _currentStepIndex < directions.length &&
+        (directions[_currentStepIndex]['travel_mode'] ?? '') == 'TRANSIT';
+
+    if (homeController.currentTravelMode.value == TravelMode.transit &&
+        isCurrentStepTransit &&
+        !isOnBus.value &&
+        currentSpeedKmh > 12.0 &&
+        distanceDeviation <= 50.0) {
+      isOnBus.value = true;
+      _hasReachedBusStop = false;
+      _busStopArrivalTime = null;
+      _targetBusStopLocation = null;
+    }
+
+    // Détection d'écart du tracé (transit) avec fix GPS fiable (<= 35m)
     final bool hasReliableTransitGps =
         !position.accuracy.isNaN && position.accuracy <= 35.0;
     if (homeController.currentTravelMode.value == TravelMode.transit &&
-        isOnBus.value &&
         hasReliableTransitGps &&
         _transitMonitor != null &&
         homeController.polylineCoordinates.isNotEmpty) {
-      bool isOnRoute = _transitMonitor!.checkPosition(
-        rawPos,
-        homeController.polylineCoordinates,
-        currentSpeedKmh,
-      );
+      bool isOnRoute = true;
+      if (isOnBus.value) {
+        isOnRoute = _transitMonitor!.checkPosition(
+          rawPos,
+          homeController.polylineCoordinates,
+          currentSpeedKmh,
+          checkParallelWalk: isCurrentStepTransit,
+        );
+      } else {
+        // Même avant d'être monté dans le bus/métro, empêcher le contournement en voiture loin du tracé
+        if (distanceDeviation > 500.0) {
+          isOnRoute = false;
+          _transitOffRouteSince ??= DateTime.now();
+        } else {
+          _transitOffRouteSince = null;
+          _transitOffRouteLongWarning = false;
+        }
+      }
 
       if (!isOnRoute && _transitOffRouteSince != null) {
         final offRouteDuration =
@@ -3729,6 +3799,7 @@ class NavigationController extends GetxController {
     }
 
     // Initialisation du trajet
+    _rewardsDistributedForCurrentTrip = false;
     _startTime = DateTime.now();
     _speedHistory.clear();
     _recentWalkingSpeeds.clear();
@@ -3895,11 +3966,25 @@ class NavigationController extends GetxController {
     double elevFactor = _getElevationSpeedFactor();
 
     if (mode == TravelMode.transit) {
-      // En transit, on ne veut pas déclencher le système anti-triche pour la vitesse normale,
-      // mais on peut détecter des valeurs absurdes (GPS erratique ou simulation).
+      // 1. Vitesse absurde (> 150 km/h : GPS simulé ou TGV)
       if (speedKmh > 150.0) {
         _triggerCarDetected();
         return true;
+      }
+      // 2. Anti-triche sur les segments PIÉTONS d'un trajet transit (voiture au lieu de marcher vers l'arrêt/destination)
+      final bool isWalkingTransitLeg = !isOnBus.value &&
+          directions.isNotEmpty &&
+          _currentStepIndex < directions.length &&
+          (directions[_currentStepIndex]['travel_mode'] ?? '') == 'WALKING';
+      if (isWalkingTransitLeg && speedKmh > 35.0) {
+        _highSpeedBurstStartTime ??= DateTime.now();
+        if (DateTime.now().difference(_highSpeedBurstStartTime!) >
+            const Duration(seconds: 15)) {
+          _triggerCarDetected();
+          return true;
+        }
+      } else {
+        _highSpeedBurstStartTime = null;
       }
       return false;
     }
@@ -4640,6 +4725,12 @@ class NavigationController extends GetxController {
           );
           // -----------------------------------------------------------------
         } else if (oldMode == 'TRANSIT' && newMode == 'WALKING') {
+          isOnBus.value = false;
+          _alightingBusStopLocation = null;
+          _transitOffRouteSince = null;
+          _transitOffRouteLongWarning = false;
+          _transitMonitor?.reset();
+
           final String arrStop =
               (oldStep['transit_details']?['arrival_stop']?['name'] ?? '')
                   as String;
@@ -5235,8 +5326,9 @@ class NavigationController extends GetxController {
                       borderRadius: BorderRadius.circular(10))),
               onPressed: () {
                 Navigator.pop(ctx);
-                // On ne veut pas créditer de lames automatiquement ici (défi déjà traité)
+                // Les récompenses ont déjà été déclenchées automatiquement à l'arrivée
                 _distributeRewardsAndCallbacks(forceChallenge: true);
+                _finalizeTripUiCleanup();
               },
               child: Text('seeMyChallenges'.tr,
                   style: const TextStyle(fontSize: 15, color: Colors.white)),
@@ -5304,7 +5396,9 @@ class NavigationController extends GetxController {
                     borderRadius: BorderRadius.circular(10))),
             onPressed: () {
               Navigator.pop(ctx);
+              // Crédit déjà déclenché automatiquement à l'arrivée (garde-fou anti-doublon)
               _distributeRewardsAndCallbacks();
+              _finalizeTripUiCleanup();
             },
             child: Text('claimMyLames'.tr,
                 style: TextStyle(
@@ -5453,12 +5547,34 @@ class NavigationController extends GetxController {
           keepStoreCallbacks: true,
           deferCleanup: true);
       _distributeRewardsAndCallbacks();
+      _finalizeTripUiCleanup();
     } else {
       _showNotification('🏁 ' + 'arrivalNotificationTitle'.tr, 'tripCompleted'.tr, id: 3);
       stopNavigation(
           keepChallengeCallbacks: isChallengeTrip,
           keepStoreCallbacks: isStoreTrip,
-          deferCleanup: true); // On garde les callbacks & données pour la popup !
+          deferCleanup: true); // On garde les données pour la popup & le crédit immédiat
+
+      // 🛡️ CRÉDIT AUTOMATIQUE IMMÉDIAT : même si l'utilisateur ferme l'app sans cliquer
+      // sur "Récupérer mes lames" dans le popup, le trajet est immédiatement crédité sur le compte
+      // (et sauvegardé en filet de sécurité dans SharedPreferences jusqu'à confirmation serveur).
+      if (!isChallengeTrip && activeWorkCommuteType == null && lamesGagnees > 0) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final pendingPayload = {
+            'timestamp': DateTime.now().millisecondsSinceEpoch,
+            'gain': lamesGagnees,
+            'distanceMeters': homeController.activeRouteRawDistanceMeters.value,
+            'durationSeconds': duration.inSeconds.toDouble().clamp(1.0, 86400.0),
+            'travelMode': mode.toString(),
+            'tripId': _lastCompletedTripId,
+          };
+          await prefs.setString('bg_pending_arrival_json', jsonEncode(pendingPayload));
+        } catch (_) {}
+      }
+      _distributeRewardsAndCallbacks(
+          forceChallenge: isChallengeTrip, skipCleanup: true);
+
       _showArrivalRecapPopup(duration, avgSpeed, isChallenge: isChallengeTrip);
     }
   }
@@ -5584,8 +5700,15 @@ class NavigationController extends GetxController {
     );
   }
 
-  void _distributeRewardsAndCallbacks({bool forceChallenge = false}) {
-    final bool isChallenge = activeChallenge != null || forceChallenge;
+  void _distributeRewardsAndCallbacks(
+      {bool forceChallenge = false, bool skipCleanup = false}) {
+    if (_rewardsDistributedForCurrentTrip) {
+      if (!skipCleanup) {
+        _finalizeTripUiCleanup();
+      }
+      return;
+    }
+    _rewardsDistributedForCurrentTrip = true;
 
     if (homeController.isNavigatingToStore.value &&
         onStoreDestinationReached != null) {
@@ -5593,7 +5716,7 @@ class NavigationController extends GetxController {
       onStoreDestinationReached = null;
       cb!();
     } else if (activeChallenge != null && _onChallengeReached != null) {
-      // CORRECTION : On exécute le callback pour les défis toujours, y compris après le popup.
+      // CORRECTION : On exécute le callback pour les défis toujours.
       // Ceci garantit que le statut passe de inProgress à completedPendingReward dans l'onglet Défis.
       _onChallengeReached!(activeChallenge!);
     } else if (activeWorkCommuteType != null && _onWorkReached != null) {
@@ -5606,7 +5729,15 @@ class NavigationController extends GetxController {
       }
     }
 
-    // Nettoyage final
+    if (!skipCleanup) {
+      _finalizeTripUiCleanup();
+    }
+
+    // Le snackbar de succès est affiché uniquement après confirmation serveur (validateTrip)
+    // pour éviter d'afficher "Lames ajoutées !" en cas de rejet serveur.
+  }
+
+  void _finalizeTripUiCleanup() {
     activeChallenge = null;
     onStoreDestinationReached = null;
     _speedHistory.clear();
@@ -5617,9 +5748,6 @@ class NavigationController extends GetxController {
     SharedPreferences.getInstance().then((prefs) {
       prefs.remove('active_nav_running');
     });
-
-    // Le snackbar de succès est affiché uniquement après confirmation serveur (validateTrip)
-    // pour éviter d'afficher "Lames ajoutées !" en cas de rejet serveur.
   }
 }
 
@@ -5664,7 +5792,8 @@ class TransitMonitor {
 
   // ✅ Vérification tracé + anti-exploit trottoir parallèle (sur le tracé à allure piéton prolongée)
   bool checkPosition(
-      LatLng userPosition, List<LatLng> routePolyline, double currentSpeedKmh) {
+      LatLng userPosition, List<LatLng> routePolyline, double currentSpeedKmh,
+      {bool checkParallelWalk = true}) {
     // 1. Tolérance urbaine réaliste de 50m (précision GPS 15-40m + tracés Google Transit simplifiés)
     bool isOnRoute = gmaps_utils.PolyUtils.isLocationOnEdgeTolerance(
         gmaps_utils.Point(userPosition.latitude, userPosition.longitude),
@@ -5674,9 +5803,9 @@ class TransitMonitor {
         false,
         50.0);
 
-    // 2. 🔥 ANTI-EXPLOIT TROTTOIR PARALLÈLE (uniquement lorsque sur le tracé à vitesse de marche soutenue > 90s)
+    // 2. 🔥 ANTI-EXPLOIT TROTTOIR PARALLÈLE (uniquement lorsque sur un tronçon TRANSIT à vitesse de marche soutenue > 90s)
     if (isOnRoute) {
-      if (currentSpeedKmh >= 2.0 && currentSpeedKmh <= 7.5) {
+      if (checkParallelWalk && currentSpeedKmh >= 2.0 && currentSpeedKmh <= 7.5) {
         _parallelWalkStart ??= DateTime.now();
         if (DateTime.now().difference(_parallelWalkStart!).inSeconds >= 90) {
           if (_lastWarningSent != TransitIssue.offRoute) {
@@ -11061,7 +11190,11 @@ class _MainScreenControllerState extends State<MainScreenController>
       print(
           "CRITICAL: MainScreenController initialized without a current user.");
     }
-    _requestNotificationPermissions();
+    // Décaler légèrement la demande de permission notifications afin qu'elle n'entre pas en conflit
+    // sur Android avec la boîte de dialogue de permission GPS demandée au chargement de la carte.
+    Future.delayed(const Duration(milliseconds: 1500), () {
+      if (mounted) _requestNotificationPermissions();
+    });
 
     // Écouter le service background pour le retour domicile
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
@@ -11109,6 +11242,9 @@ class _MainScreenControllerState extends State<MainScreenController>
       if (_homeController.mapStatus.value == Constants.onDestination) {
         FlutterBackgroundService().invoke('pause_navigation_tracking');
         _navigationController.resumeForegroundPositionStream();
+      } else {
+        // Si l'utilisateur vient d'activer le GPS ou d'accorder la permission dans les paramètres
+        _homeController.retryInitLocationIfNeeded();
       }
       // Traiter une éventuelle arrivée détectée pendant que l'app était en arrière-plan
       _navigationController.flushPendingForegroundArrival();
@@ -11237,22 +11373,49 @@ class _MainScreenControllerState extends State<MainScreenController>
   Future<void> _fetchUserProfileData() async {
     if (_currentUserId == null) return;
     try {
-      final userDoc =
-          await _firestore.collection('users').doc(_currentUserId).get();
-      final statsDoc =
-          await _firestore.collection('user_stats').doc(_currentUserId).get();
+      DocumentSnapshot<Map<String, dynamic>> userDoc;
+      DocumentSnapshot<Map<String, dynamic>> statsDoc;
+      try {
+        userDoc = await _firestore
+            .collection('users')
+            .doc(_currentUserId)
+            .get(const GetOptions(source: Source.server));
+        statsDoc = await _firestore
+            .collection('user_stats')
+            .doc(_currentUserId)
+            .get(const GetOptions(source: Source.server));
+      } catch (_) {
+        userDoc = await _firestore.collection('users').doc(_currentUserId).get();
+        statsDoc =
+            await _firestore.collection('user_stats').doc(_currentUserId).get();
+      }
 
       if (userDoc.exists) {
         _lastUserDoc = userDoc;
         _lastStatsDoc = statsDoc.exists ? statsDoc : null;
         UserProfile profile = UserProfile.fromFirestore(userDoc,
             statsSnapshot: _lastStatsDoc);
-        // Reset mensuel des absences au travail (sans réclamer silencieusement la récompense quotidienne)
-        UserProfile updatedProfile = await _processDailyLogin(profile);
-        // Appliquer la décroissance des Ad Points si nécessaire
-        updatedProfile = await _applyAdPointDecayIfNeeded(updatedProfile);
 
+        // Mise à jour immédiate de l'UI (solde, niveau, badges) avant tout traitement secondaire
         if (mounted) {
+          setState(() => _userProfile = profile);
+          _userProfileNotifier.value = profile;
+        }
+
+        // Reset mensuel des absences au travail (sans bloquer la mise à jour du solde en cas d'erreur)
+        UserProfile updatedProfile = profile;
+        try {
+          updatedProfile = await _processDailyLogin(updatedProfile);
+        } catch (e) {
+          debugPrint("⚠️ Erreur _processDailyLogin (non bloquant): $e");
+        }
+        try {
+          updatedProfile = await _applyAdPointDecayIfNeeded(updatedProfile);
+        } catch (e) {
+          debugPrint("⚠️ Erreur _applyAdPointDecayIfNeeded (non bloquant): $e");
+        }
+
+        if (mounted && updatedProfile != profile) {
           setState(() => _userProfile = updatedProfile);
           _userProfileNotifier.value = updatedProfile;
         }
@@ -11384,10 +11547,11 @@ class _MainScreenControllerState extends State<MainScreenController>
   }
 
   Future<void> _fetchInitialData() async {
+    // Démarrer le listener temps réel IMMÉDIATEMENT afin que tout gain de Lames mette à jour l'UI instantanément
+    _startRealtimeUserProfileListener();
     await _fetchUserProfileData();
     await _loadPendingValidations();
     await _recoverPendingBackgroundArrival();
-    _startRealtimeUserProfileListener();
     _syncVerifiedEmailToFirestore();
     _fetchWeather(force: true);
   }
@@ -11738,8 +11902,35 @@ class _MainScreenControllerState extends State<MainScreenController>
       final double serverAmountAdded = roundLames(
           (resData?['amountAdded'] as num?)?.toDouble() ??
               amountToAdd.toDouble());
+      final double? serverNewBalance =
+          (resData?['newBalance'] as num?)?.toDouble();
+      final double? serverNewTotalEarned =
+          (resData?['newTotalEarned'] as num?)?.toDouble();
 
-      // Synchroniser le profil directement depuis Firestore (source de vérité)
+      // Nettoyer le filet de sécurité local dès confirmation serveur
+      if (tripId != null) {
+        SharedPreferences.getInstance()
+            .then((prefs) => prefs.remove('bg_pending_arrival_json'))
+            .catchError((_) {});
+      }
+
+      // Mise à jour INSTANTANÉE du solde local (sans attendre le rechargement Firestore)
+      if (mounted && _userProfile != null) {
+        final double instantBalance = serverNewBalance != null
+            ? roundLames(serverNewBalance)
+            : roundLames(_userProfile!.lamePoints + serverAmountAdded);
+        final double instantTotal = serverNewTotalEarned != null
+            ? roundLames(serverNewTotalEarned)
+            : roundLames((_userProfile!.totalLameEarned ?? 0.0) + serverAmountAdded);
+        final updatedInstant = _userProfile!.copyWith(
+          lamePoints: instantBalance,
+          totalLameEarned: instantTotal,
+        );
+        setState(() => _userProfile = updatedInstant);
+        _userProfileNotifier.value = updatedInstant;
+      }
+
+      // Synchroniser le profil complet depuis Firestore (source de vérité serveur)
       await _fetchUserProfileData();
 
       // Célébration des nouveaux badges débloqués par le serveur
@@ -11932,7 +12123,7 @@ class _MainScreenControllerState extends State<MainScreenController>
             await _fetchUserProfileData();
           },
           onPurchase: (int cost) async {
-            await _handlePurchase(cost);
+            await _fetchUserProfileData();
           },
         ),
       ),
@@ -12115,7 +12306,7 @@ class _MainScreenControllerState extends State<MainScreenController>
                     child: Chip(
                       avatar: const Icon(Icons.eco_rounded,
                           color: accentGold, size: 18),
-                      label: Text("${_userProfile!.lamePoints} L",
+                      label: Text("${formatLames(_userProfile!.lamePoints)} L",
                           style: const TextStyle(
                               fontWeight: FontWeight.bold, color: textDark)),
                       backgroundColor: cardWhite.withOpacity(0.9),
@@ -18216,34 +18407,6 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                     );
                   }),
 
-                  // --- BOUTON LOCALISATION (IDLE) ---
-                  Obx(() => Visibility(
-                        visible:
-                            homeController.mapStatus.value == Constants.idle,
-                        child: Positioned(
-                          bottom: 30,
-                          right: 20,
-                          child: FloatingActionButton(
-                            heroTag: "btn_locate_me",
-                            onPressed: () async {
-                              try {
-                                Position position =
-                                    await homeController.getMyCurrentLocation();
-                                await homeController.moveMapCamera(LatLng(
-                                    position.latitude, position.longitude));
-                              } catch (e) {
-                                _showSnackBar(
-                                    "Impossible d'obtenir votre position: $e",
-                                    backgroundColor: Colors.red);
-                              }
-                            },
-                            backgroundColor: Colors.white,
-                            child:
-                                Image.asset(Constants.locateMeIcon, scale: 4),
-                          ),
-                        ),
-                      )),
-
                   // --- BOUTON RECENTRER (NAVIGATION) ---
                   Obx(() {
                     final isNavigating = homeController.mapStatus.value ==
@@ -18422,6 +18585,55 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                           ),
                         ),
                       )),
+
+                  // --- BOUTON LOCALISER SUR LA CARTE (ONGLET ACCUEIL — TOUJOURS VISIBLE AU-DESSUS DU SHEET) ---
+                  Obx(() {
+                    final bool showLocate = homeController.mapStatus.value !=
+                        Constants.onDestination;
+                    if (!showLocate) return const SizedBox.shrink();
+                    final double topOffset = (_upperControlsBarHeight > 0
+                            ? _upperControlsBarHeight
+                            : MediaQuery.of(context).padding.top + 60.0) +
+                        12.0;
+                    return Positioned(
+                      top: topOffset,
+                      right: 16,
+                      child: Material(
+                        color: Colors.white,
+                        elevation: 4,
+                        shape: const CircleBorder(),
+                        child: InkWell(
+                          customBorder: const CircleBorder(),
+                          onTap: () async {
+                            try {
+                              final Position position =
+                                  await homeController.getMyCurrentLocation();
+                              final LatLng target = LatLng(
+                                  position.latitude, position.longitude);
+                              homeController._updateDriverMarker(
+                                  target, position.heading);
+                              await homeController.moveMapCamera(target,
+                                  zoom: 16.0);
+                              homeController.startIdleTracking();
+                            } catch (e) {
+                              _showSnackBar(
+                                  "Impossible d'obtenir votre position: $e",
+                                  backgroundColor: Colors.red);
+                            }
+                          },
+                          child: const SizedBox(
+                            width: 46,
+                            height: 46,
+                            child: Icon(
+                              Icons.my_location_rounded,
+                              color: primaryGreen,
+                              size: 24,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
                 ],
               ),
             ),
@@ -18466,11 +18678,22 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         children: [
           GestureDetector(
             onTap: widget.onShowLameHistory,
-            child: _customChip(
-              label: '${widget.userProfile.lamePoints} L',
-              backgroundColor: const Color(0xFF8FBC8F),
-              textColor: Colors.black,
-              icon: Icons.eco_rounded,
+            child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+              stream: FirebaseFirestore.instance
+                  .collection('users')
+                  .doc(widget.userProfile.id)
+                  .snapshots(),
+              builder: (context, snap) {
+                final double liveLames = roundLames(
+                    (snap.data?.data()?['lame_points'] as num?)?.toDouble() ??
+                        widget.userProfile.lamePoints);
+                return _customChip(
+                  label: '${formatLames(liveLames)} L',
+                  backgroundColor: const Color(0xFF8FBC8F),
+                  textColor: Colors.black,
+                  icon: Icons.eco_rounded,
+                );
+              },
             ),
           ),
           const SizedBox(width: 8),
@@ -26986,7 +27209,7 @@ class _RewardScreenState extends State<RewardScreen>
       bool isInstantApproval = false}) async {
     // 1. Retrieve the current user's email to satisfy the 4th argument
     final user = FirebaseAuth.instance.currentUser;
-    final String userEmail = user?.email ?? "corentinparrel2@gmail.com";
+    final String userEmail = user?.email ?? "";
 
     // 2. Pass 'userEmail' as the 4th argument
     bool success = await _spendLamePoints(

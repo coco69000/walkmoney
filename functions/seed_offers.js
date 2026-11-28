@@ -33,27 +33,34 @@ const db = admin.firestore();
 // 🛒 CATALOGUE DES ARTICLES DE BOUTIQUE (shop_items)
 const shopItems = [
     {
+        id: "boost_mult_1_5",
         name: "Multiplicateur de Lames x1.5 (24h)",
         cost_lame: 300,
         type: "Boost",
+        multiplier: 1.5,
         icon: "bolt",
         description: "Multiplie vos gains de Lames par 1.5 sur tous vos trajets pendant 24h."
     },
     {
+        id: "boost_mult_2_0",
         name: "Multiplicateur de Lames x2.0 (24h)",
         cost_lame: 600,
         type: "Boost",
+        multiplier: 2.0,
         icon: "flash_on",
         description: "Double tous vos gains de Lames pendant 24 heures !"
     },
     {
+        id: "badge_eco_warrior",
         name: "Badge Exclusif Éco-Guerrier",
         cost_lame: 1000,
         type: "Badge",
+        badge_id: "eco_warrior",
         icon: "military_tech",
         description: "Débloque le badge spécial Éco-Guerrier affiché sur votre profil."
     },
     {
+        id: "vip_pass_7d",
         name: "Pass Premium VIP (7 Jours)",
         cost_lame: 2500,
         type: "VIP",
@@ -64,8 +71,14 @@ const shopItems = [
         name: "Pack Rechargement 500 Lames",
         cost_lame: 400,
         type: "Reward",
+        id: "title_eco_ambassador",
+        name: "Titre de Profil Éco-Ambassadeur",
+        cost_lame: 500,
+        type: "Badge",
+        badge_id: "eco_ambassador",
         icon: "stars",
         description: "Bonus de 500 Lames crédité instantanément."
+        description: "Affichez fièrement le titre honorifique Éco-Ambassadeur sur votre profil public."
     }
 ];
 
@@ -181,14 +194,19 @@ async function seedDatabase() {
 
     try {
         // 1. Injection dans `shop_items`
+        // 1. Injection dans `shop_items` (idempotente avec IDs déterministes)
         console.log("\n🛒 Injection dans la collection 'shop_items'...");
         for (const item of shopItems) {
             const docRef = db.collection('shop_items').doc();
+            const docRef = item.id
+                ? db.collection('shop_items').doc(item.id)
+                : db.collection('shop_items').doc();
             await docRef.set({
                 ...item,
                 created_at: admin.firestore.FieldValue.serverTimestamp(),
                 updated_at: admin.firestore.FieldValue.serverTimestamp()
             });
+            }, { merge: true });
             console.log(`  ✅ Article ajouté : "${item.name}" (ID: ${docRef.id})`);
         }
 

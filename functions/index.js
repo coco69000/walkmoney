@@ -823,6 +823,9 @@ Règles absolues :
                 const statsRef = admin.firestore().collection('user_stats').doc(userId);
                 let newlyUnlockedBadges = [];
 
+                let newBalanceAfterTx = null;
+                let newTotalEarnedAfterTx = null;
+
                 try {
                     await admin.firestore().runTransaction(async (transaction) => {
                         const userDoc = await transaction.get(userRef);
@@ -1241,10 +1244,19 @@ Règles absolues :
                                 };
                             }
                             transaction.set(historyRef, historyData);
+                            newBalanceAfterTx = newLameBalance;
+                            newTotalEarnedAfterTx = newTotalEarned;
                         });
 
                     console.log(`✅ [VALIDATION SERVEUR] ${amountToAdd} Lames créditées pour ${userId} (${source}), badges: ${newlyUnlockedBadges.join(',')}`);
                     return { success: true, amountAdded: amountToAdd, newlyUnlockedBadges: newlyUnlockedBadges };
+                    return {
+                        success: true,
+                        amountAdded: amountToAdd,
+                        newBalance: newBalanceAfterTx,
+                        newTotalEarned: newTotalEarnedAfterTx,
+                        newlyUnlockedBadges: newlyUnlockedBadges
+                    };
 
                 } catch (error) {
                     console.error("❌ Erreur validateTrip :", error);
@@ -1353,19 +1365,30 @@ Règles absolues :
                     let itemType = 'Divers';
 
                     const itemDoc = await transaction.get(itemRef);
+                    let itemData = null;
                     if (itemDoc.exists) {
                         const iData = itemDoc.data();
                         actualCost = Math.round(iData.cost_lame || iData.cost || 0);
                         actualTitle = iData.name || actualTitle;
                         itemType = iData.type || itemType;
+                        itemData = itemDoc.data();
+                        actualCost = Math.round(itemData.cost_lame || itemData.cost || 0);
+                        actualTitle = itemData.name || actualTitle;
+                        itemType = itemData.type || itemType;
                     } else {
                         const rewardRef = admin.firestore().collection('rewards').doc(itemId);
                         const rewardDoc = await transaction.get(rewardRef);
                         if (rewardDoc.exists) {
                             const rData = rewardDoc.data();
                             actualCost = Math.round(rData.cost_lame || rData.cost || 0);
+                            if (rData.is_active === false) {
+                                throw new HttpsError('failed-precondition', 'Cette récompense n\'est plus disponible.');
+                            }
+                            itemData = rData;
+                            actualCost = Math.round(rData.eco_cost || rData.cost_lame || rData.cost || 0);
                             actualTitle = rData.title || actualTitle;
                             itemType = rData.type || itemType;
+                            itemType = rData.offer_type || rData.type || itemType;
                         } else {
                             throw new HttpsError('not-found', 'Objet de boutique introuvable dans le catalogue.');
                         }
@@ -1404,11 +1427,15 @@ Règles absolues :
 
                     // Application des effets selon le type
                     if (itemType === 'Boost' || (itemId && itemId.startsWith('boost_'))) {
-                        const multiplier = itemId.includes('2_0') ? 2.0 : 1.5;
+                        const explicitMult = Number(itemData?.multiplier);
+                        const titleLower = actualTitle.toLowerCase();
+                        const multiplier = (!isNaN(explicitMult) && explicitMult >= 1.1 && explicitMult <= 3.0)
+                            ? explicitMult
+                            : ((itemId.includes('2_0') || titleLower.includes('2.0') || titleLower.includes('x2')) ? 2.0 : 1.5);
                         userUpdate.active_boost_multiplier = multiplier;
                         userUpdate.active_boost_expires_at = admin.firestore.Timestamp.fromMillis(Date.now() + 24 * 3600 * 1000);
                     } else if (itemType === 'Badge' || (itemId && itemId.startsWith('badge_'))) {
-                        const badgeKey = itemId.replace('badge_', '') || 'eco_warrior';
+                        const badgeKey = itemData?.badge_id || itemId.replace('badge_', '') || 'eco_warrior';
                         userUpdate.unlocked_badges = admin.firestore.FieldValue.arrayUnion(badgeKey);
                         publicProfileUpdate.unlocked_badges = admin.firestore.FieldValue.arrayUnion(badgeKey);
                     } else if (itemType === 'VIP' || (itemId && itemId.startsWith('vip_'))) {
@@ -2825,28 +2852,14 @@ Règles absolues :
                     throw new HttpsError('deadline-exceeded', 'Le jeton de validation du reçu a expiré (limite de 5 minutes).');
                 }
 
-                const validText = (ocrData.extracted_text || rawText || '').trim();
+                const validText = (ocrData.extracted_text || '').trim();
 
-                // 🚨 FIX 8 : Utilisation prioritaire du montant certifié par l'IA/OCR
-                // Ne déclencher le fallback regex que si le montant IA est absent/invalide (<= 0), PAS s'il est > 500€ (il sera plafonné à 100€)
-                let rawAmount = Number(ocrData.extracted_amount);
+                // 🚨 FIX 8 : Seule l'IA Vision (processReceiptOCR) fait foi pour le montant certifié
+                // Aucun fallback regex ni texte fourni par le client n'est accepté.
+                const rawAmount = Number(ocrData.extracted_amount);
+
                 if (!rawAmount || isNaN(rawAmount) || rawAmount <= 0) {
-                    // Fallback éventuel par regex si extracted_amount n'était pas renseigné
-                    if (validText) {
-                        const matches = validText.match(/(?:total|net|montant|paye|cb|carte|eur|€)[^\d]*(\d+[\.,]\d{2})/gi);
-                        if (matches && matches.length > 0) {
-                            for (let i = matches.length - 1; i >= 0; i--) {
-                                const numMatch = matches[i].match(/(\d+[\.,]\d{2})/);
-                                if (numMatch) {
-                                    const parsedVal = parseFloat(numMatch[1].replace(',', '.'));
-                                    if (parsedVal > 0.50 && parsedVal <= 5000.0) {
-                                        rawAmount = parsedVal;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    throw new HttpsError('invalid-argument', 'Montant total invalide ou introuvable sur le ticket certifié par l\'IA.');
                 }
 
                         if (!rawAmount || isNaN(rawAmount) || rawAmount <= 0) {
