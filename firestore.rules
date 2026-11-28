@@ -68,12 +68,20 @@ service cloud.firestore {
         && (!('total_lame_earned' in request.resource.data) || request.resource.data.total_lame_earned == 0)
         && (!('is_vip' in request.resource.data) || request.resource.data.is_vip == false)
         && (!('role' in request.resource.data) || request.resource.data.role == 'user');
+        && (!('role' in request.resource.data) || request.resource.data.role == 'user')
+        && !('active_boost_multiplier' in request.resource.data)
+        && !('active_boost_expires_at' in request.resource.data)
+        && !('vip_expires_at' in request.resource.data)
+        && (!('unlocked_badges' in request.resource.data) || request.resource.data.unlocked_badges.size() == 0);
 
       // Mise à jour : STRICTEMENT par le propriétaire (les relations d'amis sont gérées par Cloud Functions sécurisées)
       allow update: if isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'lame_points',
         'total_lame_earned',
         'is_vip',
+        'vip_expires_at',
+        'active_boost_multiplier',
+        'active_boost_expires_at',
         'role',
         'current_level',
         'next_level_boost',
@@ -107,6 +115,13 @@ service cloud.firestore {
           'validation_status',
           'validated_at'
         ]);
+        allow update: if isOwner(userId)
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'validation_status',
+            'validated_at',
+            'started_at'
+          ])
+          && !(resource.data.get('cheat_detected', false) == true && request.resource.data.get('cheat_detected', false) != true);
         allow delete: if false; // Empêche la suppression des trajets flagués comme triche
       }
 
@@ -141,6 +156,11 @@ service cloud.firestore {
         'last_ad_point_timestamp',
         'last_ad_point_decay_time',
         'last_ad_day'
+        'last_ad_day',
+        'loyalty_progress',
+        'last_ocr_timestamp',
+        'last_bid_timestamp',
+        'total_lames_spent'
       ]);
       allow update: if isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'ad_points',
@@ -162,6 +182,11 @@ service cloud.firestore {
         'last_ad_point_timestamp',
         'last_ad_point_decay_time',
         'last_ad_day'
+        'last_ad_day',
+        'loyalty_progress',
+        'last_ocr_timestamp',
+        'last_bid_timestamp',
+        'total_lames_spent'
       ]);
       allow delete: if false;
     }
@@ -209,8 +234,20 @@ service cloud.firestore {
       allow read: if true;
       allow create: if isAdmin() || (
         isAuthenticated() && request.resource.data.owner_id == request.auth.uid
+        isAuthenticated()
+        && request.resource.data.owner_id == request.auth.uid
+        && (!('cashback_rate' in request.resource.data) || (request.resource.data.cashback_rate is number && request.resource.data.cashback_rate >= 0 && request.resource.data.cashback_rate <= 0.25))
+        && (!('lame_point_multiplier' in request.resource.data) || (request.resource.data.lame_point_multiplier is number && request.resource.data.lame_point_multiplier >= 1.0 && request.resource.data.lame_point_multiplier <= 1.0))
+        && (!('is_visibility_boost_enabled' in request.resource.data) || request.resource.data.is_visibility_boost_enabled == false)
       );
       allow update, delete: if isAdmin() || (
+      allow update: if isAdmin() || (
+        isAuthenticated()
+        && resource.data.owner_id == request.auth.uid
+        && (!('cashback_rate' in request.resource.data) || (request.resource.data.cashback_rate is number && request.resource.data.cashback_rate >= 0 && request.resource.data.cashback_rate <= 0.25))
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['lame_point_multiplier', 'is_visibility_boost_enabled'])
+      );
+      allow delete: if isAdmin() || (
         isAuthenticated() && resource.data.owner_id == request.auth.uid
       );
 

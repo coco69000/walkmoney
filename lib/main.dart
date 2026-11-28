@@ -2859,6 +2859,8 @@ class NavigationController extends GetxController {
   TransitMonitor? _transitMonitor;
   DateTime? _transitOffRouteSince;
   bool _transitOffRouteLongWarning = false;
+  DateTime? _lastTransitStepChangeTime;
+  final List<DateTime> _transitHighSpeedHits = [];
 
   // --- VARIABLES POUR LA DÉTECTION DE MODE ET VITESSE (ANTI-TRICHE) ---
   // Historique pour calcul de moyenne et variance
@@ -3613,9 +3615,13 @@ class NavigationController extends GetxController {
         _currentStepIndex < directions.length &&
         (directions[_currentStepIndex]['travel_mode'] ?? '') == 'TRANSIT';
 
+    final bool inTransferGraceWindow = _lastTransitStepChangeTime != null &&
+        DateTime.now().difference(_lastTransitStepChangeTime!).inSeconds < 12;
+
     if (homeController.currentTravelMode.value == TravelMode.transit &&
         isCurrentStepTransit &&
         !isOnBus.value &&
+        !inTransferGraceWindow &&
         currentSpeedKmh > 12.0 &&
         distanceDeviation <= 50.0) {
       isOnBus.value = true;
@@ -3966,10 +3972,19 @@ class NavigationController extends GetxController {
     double elevFactor = _getElevationSpeedFactor();
 
     if (mode == TravelMode.transit) {
-      // 1. Vitesse absurde (> 150 km/h : GPS simulé ou TGV)
-      if (speedKmh > 150.0) {
-        _triggerCarDetected();
-        return true;
+      // 1. Vitesse absurde (> 160 km/h : GPS simulé ou TGV) avec filtre anti-glitch (4 mesures en 10s)
+      if (speedKmh > 160.0) {
+        final now = DateTime.now();
+        _transitHighSpeedHits
+            .removeWhere((t) => now.difference(t).inSeconds > 10);
+        _transitHighSpeedHits.add(now);
+        if (_transitHighSpeedHits.length >= 4) {
+          _transitHighSpeedHits.clear();
+          _triggerCarDetected();
+          return true;
+        }
+      } else {
+        _transitHighSpeedHits.clear();
       }
       // 2. Anti-triche sur les segments PIÉTONS d'un trajet transit (voiture au lieu de marcher vers l'arrêt/destination)
       final bool isWalkingTransitLeg = !isOnBus.value &&
@@ -4659,6 +4674,37 @@ class NavigationController extends GetxController {
             bestStep++;
           }
         }
+        // Récupération après sortie de tunnel métro / RER : si loin de l'étape courante (> 80m),
+        // chercher une étape ultérieure dont le point de départ ou d'arrivée est à moins de 60m.
+        if (bestStep == _currentStepIndex && distToCurrentEnd > 80.0) {
+          for (int i = bestStep + 1; i < directions.length; i++) {
+            final cand = directions[i];
+            final candStart = cand['start_location'];
+            final candEnd = cand['end_location'];
+            double dStart = double.maxFinite;
+            double dEnd = double.maxFinite;
+            if (candStart is Map && candStart['lat'] is num && candStart['lng'] is num) {
+              dStart = Geolocator.distanceBetween(
+                userPos.latitude,
+                userPos.longitude,
+                (candStart['lat'] as num).toDouble(),
+                (candStart['lng'] as num).toDouble(),
+              );
+            }
+            if (candEnd is Map && candEnd['lat'] is num && candEnd['lng'] is num) {
+              dEnd = Geolocator.distanceBetween(
+                userPos.latitude,
+                userPos.longitude,
+                (candEnd['lat'] as num).toDouble(),
+                (candEnd['lng'] as num).toDouble(),
+              );
+            }
+            if ((dStart < 60.0 || dEnd < 60.0) && math.min(dStart, dEnd) < distToCurrentEnd) {
+              bestStep = i;
+              break;
+            }
+          }
+        }
       }
 
       // ── 3. Snackbars de transition lors du changement d'étape ───────
@@ -4723,6 +4769,9 @@ class NavigationController extends GetxController {
             nextDepartureTime,
             alightingLocation: nextAlightingLoc,
           );
+          if (oldMode == 'TRANSIT') {
+            _lastTransitStepChangeTime = DateTime.now();
+          }
           // -----------------------------------------------------------------
         } else if (oldMode == 'TRANSIT' && newMode == 'WALKING') {
           isOnBus.value = false;
@@ -4730,6 +4779,31 @@ class NavigationController extends GetxController {
           _transitOffRouteSince = null;
           _transitOffRouteLongWarning = false;
           _transitMonitor?.reset();
+
+          // Si une correspondance TRANSIT suit cette marche, pré-configurer son arrêt de départ
+          if (bestStep + 1 < directions.length &&
+              (directions[bestStep + 1]['travel_mode'] ?? '') == 'TRANSIT') {
+            final upcomingStep = directions[bestStep + 1];
+            final upStart = upcomingStep['start_location'];
+            if (upStart is Map && upStart['lat'] is num && upStart['lng'] is num) {
+              DateTime? upDepTime;
+              if (upcomingStep['transit_details']?['departure_time']?['value'] != null) {
+                upDepTime = DateTime.fromMillisecondsSinceEpoch(
+                    (upcomingStep['transit_details']['departure_time']['value'] as num).toInt() * 1000);
+              }
+              LatLng? upAlightLoc;
+              final upArr = upcomingStep['transit_details']?['arrival_stop']?['location'] ??
+                  upcomingStep['end_location'];
+              if (upArr is Map && upArr['lat'] is num && upArr['lng'] is num) {
+                upAlightLoc = LatLng((upArr['lat'] as num).toDouble(), (upArr['lng'] as num).toDouble());
+              }
+              setTargetTransitStop(
+                LatLng((upStart['lat'] as num).toDouble(), (upStart['lng'] as num).toDouble()),
+                upDepTime,
+                alightingLocation: upAlightLoc,
+              );
+            }
+          }
 
           final String arrStop =
               (oldStep['transit_details']?['arrival_stop']?['name'] ?? '')
@@ -5174,6 +5248,13 @@ class NavigationController extends GetxController {
   }
 
   void _triggerCheatDetection(String reason) {
+    if (_activeTripId != null) {
+      _endTripLog(
+        status: 'cheat_detected',
+        cheatReason: reason,
+        finalDistanceMeters: homeController.activeRouteRawDistanceMeters.value,
+      );
+    }
     stopNavigation();
     speedController.cheatStatus.value = CheatModeStatus.exceededSpeedCheating;
     Get.snackbar('navigationInterrupted'.tr, "${"anomalyDetected".tr} : $reason",
@@ -5472,6 +5553,9 @@ class NavigationController extends GetxController {
     }
     isCameraLocked.value = true;
     isOnBus.value = false;
+    clearTargetTransitStop();
+    _lastTransitStepChangeTime = null;
+    _transitHighSpeedHits.clear();
     transitScheduleStatus.value = TransitScheduleStatus.none;
     _transitMonitor = null;
     speedController.cheatStatus.value = CheatModeStatus.none;
@@ -5778,7 +5862,7 @@ class TransitLeg {
 }
 
 // MODIFIÉ: Logique de surveillance des transports en commun
-enum TransitIssue { none, offRoute }
+enum TransitIssue { none, offRoute, parallelWalk }
 
 enum TransitScheduleStatus { none, onTime, early, delayed }
 
@@ -5790,7 +5874,7 @@ class TransitMonitor {
 
   TransitMonitor({required this.onWarning, this.onBackOnRoute});
 
-  // ✅ Vérification tracé + anti-exploit trottoir parallèle (sur le tracé à allure piéton prolongée)
+  // ✅ Vérification tracé + anti-exploit trottoir parallèle (sur le tracé à allure piéton soutenue > 180s)
   bool checkPosition(
       LatLng userPosition, List<LatLng> routePolyline, double currentSpeedKmh,
       {bool checkParallelWalk = true}) {
@@ -5803,14 +5887,14 @@ class TransitMonitor {
         false,
         50.0);
 
-    // 2. 🔥 ANTI-EXPLOIT TROTTOIR PARALLÈLE (uniquement lorsque sur un tronçon TRANSIT à vitesse de marche soutenue > 90s)
+    // 2. 🔥 ANTI-EXPLOIT TROTTOIR PARALLÈLE (uniquement lorsque sur un tronçon TRANSIT à vitesse de marche soutenue > 180s pour éviter les faux positifs dans les embouteillages bus)
     if (isOnRoute) {
-      if (checkParallelWalk && currentSpeedKmh >= 2.0 && currentSpeedKmh <= 7.5) {
+      if (checkParallelWalk && currentSpeedKmh >= 2.5 && currentSpeedKmh <= 7.0) {
         _parallelWalkStart ??= DateTime.now();
-        if (DateTime.now().difference(_parallelWalkStart!).inSeconds >= 90) {
-          if (_lastWarningSent != TransitIssue.offRoute) {
+        if (DateTime.now().difference(_parallelWalkStart!).inSeconds >= 180) {
+          if (_lastWarningSent != TransitIssue.parallelWalk) {
             onWarning("⚠️ ${'parallelWalkingTransitWarning'.tr}");
-            _lastWarningSent = TransitIssue.offRoute;
+            _lastWarningSent = TransitIssue.parallelWalk;
           }
           return false;
         }
@@ -5818,7 +5902,7 @@ class TransitMonitor {
         _parallelWalkStart = null;
       }
 
-      if (_lastWarningSent == TransitIssue.offRoute) {
+      if (_lastWarningSent != TransitIssue.none) {
         _lastWarningSent = TransitIssue.none;
         onBackOnRoute?.call();
       }
@@ -9085,10 +9169,23 @@ void onBackgroundServiceStart(ServiceInstance service) async {
           }
         }
 
-        // CORRECTION 4 : Triche spécifique aux Transports en commun (tolérance urbaine 55m / 90s, uniquement si GPS fiable <= 35m)
+        // CORRECTION 4 : Triche spécifique aux Transports en commun (tolérance urbaine 55m / 90s + vitesse absurde > 160 km/h, uniquement si GPS fiable <= 35m)
         if (modeStr == 'transit') {
           final bool reliableBgFix =
               !position.accuracy.isNaN && position.accuracy <= 35.0;
+          if (reliableBgFix && speedKmh > 160.0) {
+            final now = DateTime.now();
+            bgCarSpeedHits
+                .removeWhere((t) => now.difference(t).inSeconds > 30);
+            bgCarSpeedHits.add(now);
+            if (bgCarSpeedHits.length >= 3) {
+              bgCarSpeedHits.clear();
+              await triggerBgCheat('transit_speed_violation');
+              return;
+            }
+          } else {
+            bgCarSpeedHits.clear();
+          }
           if (reliableBgFix && minDistToRoute > 55.0) {
             if (bgTransitOffRouteSince == null) {
               bgTransitOffRouteSince = DateTime.now();
@@ -9164,7 +9261,7 @@ void onBackgroundServiceStart(ServiceInstance service) async {
             final pendingStoreId = prefs.getString('bg_active_store_id');
             final pendingPoiLat = prefs.getDouble('bg_active_poi_lat');
             final pendingPoiLng = prefs.getDouble('bg_active_poi_lng');
-            final pendingGain = prefs.getInt('bg_estimated_gain') ?? 0;
+            final pendingGain = prefs.getDouble('bg_estimated_gain') ?? 0.0;
             final pendingDist = prefs.getDouble('bg_estimated_distance') ?? 0.0;
             final pendingDur = bgElapsedSec.toDouble();
             await prefs.setString(
@@ -16363,9 +16460,33 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         _destinationController.text = destination;
         _selectedTravelType = selectedMode;
         _activeStoreTrip = null;
+        _activeChallenge = null;
       });
       navigationController.onStoreDestinationReached = null;
+      navigationController.activeChallenge = null;
+      navigationController.activeStoreId = null;
       homeController.isNavigatingToStore.value = false;
+
+      final travelMode = selectedMode == TravelType.walk
+          ? TravelMode.walking
+          : selectedMode == TravelType.bike
+              ? TravelMode.bicycling
+              : TravelMode.transit;
+
+      // Utiliser en priorité les coordonnées lat/lng déjà enregistrées dans le favori
+      final double? savedLat = (route['lat'] as num?)?.toDouble();
+      final double? savedLng = (route['lng'] as num?)?.toDouble();
+      if (savedLat != null &&
+          savedLng != null &&
+          savedLat != 0 &&
+          savedLng != 0) {
+        homeController.setDestination(destination, LatLng(savedLat, savedLng),
+            mode: travelMode);
+        if (autoStart) {
+          _startNavWhenRouteReady();
+        }
+        return;
+      }
 
       final place = await PhotonService().geocode(destination);
       if (place != null) {
@@ -16373,13 +16494,6 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         final lon = double.tryParse(place['lon']?.toString() ?? '0');
         if (lat != null && lon != null && lat != 0 && lon != 0) {
           final LatLng coords = LatLng(lat, lon);
-
-          final travelMode = selectedMode == TravelType.walk
-              ? TravelMode.walking
-              : selectedMode == TravelType.bike
-                  ? TravelMode.bicycling
-                  : TravelMode.transit;
-
           homeController.setDestination(destination, coords, mode: travelMode);
 
           if (autoStart) {
@@ -16388,7 +16502,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
           return;
         }
       }
-      _calculateAndSetDestination();
+      await _calculateAndSetDestination();
+      if (autoStart) {
+        _startNavWhenRouteReady();
+      }
     } catch (e) {
       if (mounted)
         ScaffoldMessenger.of(context).showSnackBar(
@@ -16450,6 +16567,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.ecoStores.length != widget.ecoStores.length &&
         widget.ecoStores.isNotEmpty) {
+      if (_dailySuggestedStores.isEmpty) {
+        _generateDailyStoreSuggestions();
+      }
       setState(() {});
     }
     // Gestion des mises à jour venant du parent (ex: changement d'onglet vers Home avec un trajet)
@@ -16465,6 +16585,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
   @override
   void dispose() {
+    navigationController.onNormalDestinationReached = null;
     _emailResendTimer?.cancel();
     for (final worker in _workers) {
       worker.dispose();
@@ -16569,28 +16690,35 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     // Callback récompense magasin : afficher popup avec bouton Valider ticket
     navigationController.setOnStoreDestinationReachedCallback(() async {
-      // Capturer immédiatement les métriques du trajet avant tout clearDestination()
+      // Capturer immédiatement les métriques réelles du trajet avant tout clearDestination()
       final double finalPoints = homeController.activeRouteEstimatedGain.value;
       final double capturedDistMeters =
           homeController.activeRouteRawDistanceMeters.value;
-      final double capturedDurSeconds =
-          homeController.activeRouteRawDurationSeconds.value;
+      final double capturedDurSeconds = navigationController._startTime != null
+          ? DateTime.now()
+              .difference(navigationController._startTime!)
+              .inSeconds
+              .toDouble()
+          : homeController.activeRouteRawDurationSeconds.value;
       final String capturedTravelMode =
           homeController.currentTravelMode.value.toString();
       final String? capturedTripId = navigationController.lastCompletedTripId;
       final store = tripData.store;
       final completedAt = DateTime.now();
 
-      setState(() {
-        _activeStoreTrip = null;
-        _destinationController.clear();
-      });
+      if (mounted) {
+        setState(() {
+          _activeStoreTrip = null;
+          _destinationController.clear();
+        });
+      }
 
       // 🛡️ Vérification géographique de sécurité : l'utilisateur est-il réellement proche du magasin ?
       // Si la position est à plus de 150m des coordonnées du magasin, ce n'est PAS ce magasin !
       double distToStore = 9999.0;
       try {
-        final pos = await Geolocator.getCurrentPosition();
+        final pos = await Geolocator.getCurrentPosition()
+            .timeout(const Duration(seconds: 5));
         distToStore = Geolocator.distanceBetween(
           pos.latitude,
           pos.longitude,
@@ -16604,7 +16732,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       if (distToStore > 150.0) {
         debugPrint(
             "⚠️ Détection magasin ignorée (distance: ${distToStore.toStringAsFixed(0)}m > 150m)");
-        (widget.addLamePoints as dynamic)(
+        await (widget.addLamePoints as dynamic)(
           finalPoints,
           source: "Trajet terminé",
           tripId: capturedTripId,
@@ -16618,7 +16746,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
       }
 
       // Créditer les Lames du trajet magasin (avec storeId pour appliquer le multiplicateur sponsorisé côté serveur)
-      (widget.addLamePoints as dynamic)(
+      await (widget.addLamePoints as dynamic)(
         finalPoints,
         source: "Visite ${store.name}",
         tripId: capturedTripId,
@@ -17163,7 +17291,13 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     setState(() {
       _placePredictions = [];
       _destinationController.text = description;
+      _activeStoreTrip = null;
+      _activeChallenge = null;
     });
+    navigationController.onStoreDestinationReached = null;
+    navigationController.activeChallenge = null;
+    navigationController.activeStoreId = null;
+    homeController.isNavigatingToStore.value = false;
     FocusScope.of(context).unfocus();
 
     final destinationCoords = LatLng(lat, lng);
@@ -17771,6 +17905,19 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                             ? Colors.purple
                             : Colors.grey,
                         icon: Icons.bolt),
+                    if (_activeStoreTrip != null &&
+                        _activeStoreTrip!.lamePointMultiplier > 1.0)
+                      _buildDetailRowDialog(
+                          "Boost Magasin :",
+                          "x${_activeStoreTrip!.lamePointMultiplier.toStringAsFixed(2)}",
+                          valueColor: Colors.teal,
+                          icon: Icons.storefront),
+                    if (widget.userProfile.activeShopBoostMultiplier > 1.0)
+                      _buildDetailRowDialog(
+                          "Boost Boutique :",
+                          "x${widget.userProfile.activeShopBoostMultiplier.toStringAsFixed(2)}",
+                          valueColor: Colors.deepOrange,
+                          icon: Icons.flash_on),
                     const Divider(height: 30),
                     Container(
                       padding: const EdgeInsets.all(15),
@@ -18678,22 +18825,12 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         children: [
           GestureDetector(
             onTap: widget.onShowLameHistory,
-            child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-              stream: FirebaseFirestore.instance
-                  .collection('users')
-                  .doc(widget.userProfile.id)
-                  .snapshots(),
-              builder: (context, snap) {
-                final double liveLames = roundLames(
-                    (snap.data?.data()?['lame_points'] as num?)?.toDouble() ??
-                        widget.userProfile.lamePoints);
-                return _customChip(
-                  label: '${formatLames(liveLames)} L',
-                  backgroundColor: const Color(0xFF8FBC8F),
-                  textColor: Colors.black,
-                  icon: Icons.eco_rounded,
-                );
-              },
+            child: _customChip(
+              label:
+                  '${formatLames(roundLames(widget.userProfile.lamePoints))} L',
+              backgroundColor: const Color(0xFF8FBC8F),
+              textColor: Colors.black,
+              icon: Icons.eco_rounded,
             ),
           ),
           const SizedBox(width: 8),
@@ -20938,7 +21075,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     List<Map<String, dynamic>> currentFavorites =
         List.from(widget.userProfile.favoriteRoutes);
-    int index = currentFavorites.indexOf(oldRoute);
+    int index = currentFavorites.indexWhere((r) =>
+        (oldRoute['created_at'] != null &&
+            r['created_at'] == oldRoute['created_at']) ||
+        (r['name'] == oldRoute['name'] &&
+            r['destination'] == oldRoute['destination']));
     if (index != -1) {
       currentFavorites[index] = updatedRoute;
     }
@@ -21001,7 +21142,11 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     List<Map<String, dynamic>> currentFavorites =
         List.from(widget.userProfile.favoriteRoutes);
-    currentFavorites.remove(route);
+    currentFavorites.removeWhere((r) =>
+        (route['created_at'] != null &&
+            r['created_at'] == route['created_at']) ||
+        (r['name'] == route['name'] &&
+            r['destination'] == route['destination']));
 
     try {
       await FirebaseFirestore.instance
@@ -23174,7 +23319,11 @@ class _StoreCardState extends State<StoreCard> {
       final data = response.data as Map<String, dynamic>?;
       final double finalCb =
           (data?['cashbackAmount'] as num?)?.toDouble() ?? cashbackAmount;
-      final int finalLames = (data?['lameBonus'] as num?)?.toInt() ?? lameBonus;
+      final double finalLames =
+          (data?['lameBonus'] as num?)?.toDouble() ?? lameBonus.toDouble();
+      final String formattedLames = finalLames == finalLames.roundToDouble()
+          ? finalLames.toInt().toString()
+          : finalLames.toStringAsFixed(2);
 
       // Note : claimCashback sur Cloud Functions a déjà crédité de manière atomique
       // les Lames (lameBonus) et mis à jour le profil. On rafraîchit l'UI et nettoie la validation en attente.
@@ -23190,7 +23339,7 @@ class _StoreCardState extends State<StoreCard> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(
-              "✅ Cashback ${finalCb.toStringAsFixed(2)}€ enregistré !${finalLames > 0 ? ' +$finalLames Lames' : ''}"),
+              "✅ Cashback ${finalCb.toStringAsFixed(2)}€ enregistré !${finalLames > 0 ? ' +$formattedLames Lames' : ''}"),
           backgroundColor: Colors.green,
           duration: const Duration(seconds: 4),
         ));
@@ -23336,7 +23485,11 @@ class _CashbackHistorySheet extends StatelessWidget {
                         (d['cashback_amount'] as num?)?.toDouble() ?? 0.0;
                     final rate =
                         (d['cashback_rate_applied'] as num?)?.toDouble() ?? 0.0;
-                    final lames = d['lame_points_earned'] as int? ?? 0;
+                    final lames =
+                        (d['lame_points_earned'] as num?)?.toDouble() ?? 0.0;
+                    final String lamesLabel = lames == lames.roundToDouble()
+                        ? lames.toInt().toString()
+                        : lames.toStringAsFixed(2);
                     final tier = d['loyalty_tier_applied'] as String?;
                     return ListTile(
                       dense: true,
@@ -23355,7 +23508,7 @@ class _CashbackHistorySheet extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             if (lames > 0)
-                              Text("+$lames ${'lames'.tr}",
+                              Text("+$lamesLabel ${'lames'.tr}",
                                   style: const TextStyle(
                                       color: accentGold,
                                       fontWeight: FontWeight.w600,
@@ -26663,12 +26816,12 @@ class RewardOffer {
     final json = doc.data()!;
     return RewardOffer(
       id: doc.id,
-      title: json['title'] as String,
+      title: json['title']?.toString() ?? 'Offre',
       description: json['description'] as String? ?? '',
       imageUrl: json['image_url'] as String?,
       offerType: _parseOfferType(json['offer_type'] as String?),
       brandName: json['brand_name'] as String?,
-      ecoCost: json['eco_cost'] as int?,
+      ecoCost: (json['eco_cost'] as num?)?.toInt(),
       valueText: json['value_text'] as String?,
       createdAt: (json['created_at'] as Timestamp?)?.toDate() ?? DateTime.now(),
       expiryDate: (json['expiry_date'] as Timestamp?)?.toDate(),
@@ -26676,7 +26829,7 @@ class RewardOffer {
       detailsJson: (json['details_json'] as Map<String, dynamic>?) ?? {},
       actionButtonText: json['action_button_text'] as String?,
       detailPageUrl: json['detail_page_url'] as String?,
-      sortOrder: json['sort_order'] as int? ?? 0,
+      sortOrder: (json['sort_order'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -27880,13 +28033,17 @@ class _RewardScreenState extends State<RewardScreen>
     double progress = 0.0;
     String progressText = "";
     if (offer.detailsJson != null) {
-      final int current = offer.detailsJson!['current_amount_eco'] ?? 0;
-      final int target = offer.detailsJson!['target_amount_eco'] ?? 1;
+      final int current =
+          (offer.detailsJson!['current_amount_eco'] as num?)?.toInt() ?? 0;
+      final int target =
+          (offer.detailsJson!['target_amount_eco'] as num?)?.toInt() ?? 1;
       if (target > 0) progress = (current / target).clamp(0.0, 1.0);
       progressText = "${(progress * 100).toStringAsFixed(0)}% atteint";
     }
+    final int donorsCount =
+        (offer.detailsJson?['current_donors'] as num?)?.toInt() ?? 0;
     final String donorsText =
-        "${offer.detailsJson?['current_donors'] ?? 0} donateur${(offer.detailsJson?['current_donors'] ?? 0) > 1 ? 's' : ''}";
+        "$donorsCount donateur${donorsCount > 1 ? 's' : ''}";
 
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
@@ -28657,7 +28814,13 @@ class _AuctionScreenState extends State<AuctionScreen> {
             backgroundColor: Colors.orange));
       return;
     }
-    if (bidAmount > _currentUserLamePoints.floor()) {
+    final bool isSelfOutbid =
+        _contestDetails?['highest_bidder_user_id'] == currentUser.uid &&
+            currentHighestBid > 0;
+    final int requiredDelta =
+        isSelfOutbid ? (bidAmount - currentHighestBid) : bidAmount;
+
+    if (requiredDelta > _currentUserLamePoints.floor()) {
       if (mounted)
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('notEnoughLames'.tr),
@@ -28678,7 +28841,7 @@ class _AuctionScreenState extends State<AuctionScreen> {
       if (mounted) {
         setState(() {
           _currentUserLamePoints =
-              math.max(0.0, _currentUserLamePoints - bidAmount);
+              math.max(0.0, _currentUserLamePoints - requiredDelta);
         });
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('bidPlacedSuccess'.tr),
@@ -29148,6 +29311,21 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
       return;
     }
 
+    final rawEndDate = widget.offer.detailsJson?['end_date'];
+    if (rawEndDate != null) {
+      final parsedEnd = rawEndDate is Timestamp
+          ? rawEndDate.toDate()
+          : DateTime.tryParse(rawEndDate.toString());
+      if (parsedEnd != null && DateTime.now().isAfter(parsedEnd)) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text('auctionEnded'.tr),
+              backgroundColor: Colors.orange));
+        }
+        return;
+      }
+    }
+
     final int ticketCostLame =
         (widget.offer.detailsJson?['ticket_cost_eco'] as num?)?.toInt() ??
             (widget.offer.ecoCost as num?)?.toInt() ??
@@ -29193,8 +29371,6 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
       final int actualTotalCost =
           (data?['totalCost'] as num?)?.toInt() ?? totalCost;
 
-      userStatsProvider.addLame(-actualTotalCost.toDouble());
-
       if (mounted) {
         setState(() {
           _currentUserLamePoints =
@@ -29227,9 +29403,10 @@ class _RaffleTicketScreenState extends State<RaffleTicketScreen> {
         widget.offer.detailsJson?['product_name'] ?? widget.offer.title;
     final String? productImageUrl =
         widget.offer.detailsJson?['product_image_url'] ?? widget.offer.imageUrl;
-    final int ticketCostLame = widget.offer.detailsJson?['ticket_cost_eco'] ??
-        widget.offer.ecoCost ??
-        10;
+    final int ticketCostLame =
+        (widget.offer.detailsJson?['ticket_cost_eco'] as num?)?.toInt() ??
+            widget.offer.ecoCost ??
+            10;
     final int totalCost = _ticketCount * ticketCostLame;
     final userLamePoints = _currentUserLamePoints;
 

@@ -507,6 +507,22 @@ Règles absolues :
             const challengeId = (typeof data.challengeId === 'string' && data.challengeId.trim().length > 0) ? data.challengeId.trim() : null;
             const safeStoreName = rawStoreName.replace(/[^\p{L}\p{N}\s\-.'&]/gu, '').trim().substring(0, 50) || 'Commerce';
 
+            if (!challengeId && !storeId) {
+                throw new HttpsError('invalid-argument', 'Identifiant du magasin (storeId) requis pour le scan de ticket cashback.');
+            }
+
+            // Sécurité : Résoudre le vrai nom du magasin côté serveur depuis Firestore si storeId est fourni
+            let resolvedStoreName = rawStoreName;
+            if (storeId) {
+                const storeSnap = await admin.firestore().collection('stores').doc(storeId).get();
+                if (storeSnap.exists && storeSnap.data()?.name) {
+                    resolvedStoreName = String(storeSnap.data().name);
+                } else if (!challengeId) {
+                    throw new HttpsError('not-found', 'Magasin introuvable dans la base de données.');
+                }
+            }
+            const safeStoreName = resolvedStoreName.replace(/[^\p{L}\p{N}\s\-.'&]/gu, '').trim().substring(0, 50) || 'Commerce';
+
             if (!imageBase64) {
                 throw new HttpsError('invalid-argument', 'Image base64 manquante');
             }
@@ -564,15 +580,55 @@ Règles absolues :
                     const ocrDocRef = admin.firestore().collection('ocr_validations').doc(receiptToken);
 
                     if (challengeId) {
+                        // Vérification de la fraîcheur de la date du ticket pour les défis également
+                        const parsedChallengeDate = parseReceiptDate(analysis.date);
+                        if (!parsedChallengeDate) {
+                            throw new HttpsError('invalid-argument', 'Date du ticket introuvable ou illisible. Veuillez reprendre une photo montrant clairement la date.');
+                        }
+                        const todayParisStr = new Date().toLocaleDateString('fr-CA', { timeZone: 'Europe/Paris' });
+                        const [tYear, tMonth, tDay] = todayParisStr.split('-').map(Number);
+                        const todayParisMidnightMs = Date.UTC(tYear, tMonth - 1, tDay);
+                        const ageDays = Math.round((todayParisMidnightMs - parsedChallengeDate.utcMidnightMs) / (24 * 60 * 60 * 1000));
+                        if (ageDays < -1) {
+                            throw new HttpsError('invalid-argument', 'La date figurant sur le ticket est invalide (date future).');
+                        }
+                        if (ageDays > 2) {
+                            throw new HttpsError('failed-precondition', `Ce ticket date du ${analysis.date} et est trop ancien pour valider ce défi (limite : 48h).`);
+                        }
+
+                        // Empreinte déterministe anti-rejeu (empêche de re-photographier le même ticket physique)
+                        const cCleanDate = parsedChallengeDate.iso;
+                        const cCleanTime = (analysis.time || '').toString().replace(/[^0-9]/g, '');
+                        const cReceiptNum = (analysis.receiptNumber || '').toString().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+                        const cAmount = Number(analysis.amount || 0).toFixed(2);
+                        const cKey = cReceiptNum
+                            ? `num_${cReceiptNum}`
+                            : (cCleanTime ? `dt_${cCleanDate}_${cCleanTime}` : `d_${cCleanDate}`);
+                        const cReceiptHash = crypto.createHash('sha256')
+                            .update(`${storeId || safeStoreName.toLowerCase()}_${cAmount}_${cKey}`)
+                            .digest('hex');
+
                         // Flux défi avec preuve d'achat : valider et consommer la preuve côté serveur immédiatement
                         // pour éviter l'expiration du jeton (5 min) avant le clic sur "Récupérer la récompense".
                         const proofClaimRef = admin.firestore().collection('challenge_proof_claims').doc(`img_${imageHash}`);
+                        const proofHashClaimRef = admin.firestore().collection('challenge_proof_claims').doc(`rcpt_${cReceiptHash}`);
+                        const cashbackImgClaimRef = admin.firestore().collection('cashback_claims').doc(`img_${imageHash}`);
                         const userChallengeRef = admin.firestore().collection('user_challenges').doc(`${userId}_${challengeId}`);
 
                         await admin.firestore().runTransaction(async (transaction) => {
                             const proofClaimDoc = await transaction.get(proofClaimRef);
                             if (proofClaimDoc.exists) {
                                 throw new HttpsError('already-exists', 'Cette photo de ticket de caisse a déjà été utilisée pour un défi.');
+                            const [proofClaimDoc, proofHashClaimDoc, cashbackImgDoc] = await Promise.all([
+                                transaction.get(proofClaimRef),
+                                transaction.get(proofHashClaimRef),
+                                transaction.get(cashbackImgClaimRef)
+                            ]);
+                            if (proofClaimDoc.exists || proofHashClaimDoc.exists) {
+                                throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été utilisé pour un défi.');
+                            }
+                            if (cashbackImgDoc.exists) {
+                                throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été utilisé pour du cashback.');
                             }
 
                             transaction.set(ocrDocRef, {
@@ -594,6 +650,13 @@ Règles absolues :
                             });
 
                             transaction.set(proofClaimRef, {
+                                user_id: userId,
+                                challenge_id: challengeId,
+                                store_id: storeId,
+                                receipt_token: receiptToken,
+                                created_at: admin.firestore.FieldValue.serverTimestamp()
+                            });
+                            transaction.set(proofHashClaimRef, {
                                 user_id: userId,
                                 challenge_id: challengeId,
                                 store_id: storeId,
@@ -644,6 +707,7 @@ Règles absolues :
                     date: analysis.date,
                     storeNameFound: analysis.storeNameFound,
                     confidence: 0.95
+                    confidence: analysis.valid ? 0.95 : 0.0
                 };
 
             } catch (error) {
@@ -892,6 +956,7 @@ Règles absolues :
                             if (dbDurationSeconds > 0) {
                                 const speedKmh = (dbDistanceMeters / 1000) / (dbDurationSeconds / 3600);
                                 const maxPhysicalSpeed = travelMode === 'bicycling' ? 70.0 : (travelMode === 'transit' ? 140.0 : 35.0);
+                                const maxPhysicalSpeed = travelMode === 'bicycling' ? 70.0 : (travelMode === 'transit' ? 160.0 : 35.0);
 
                                 if (speedKmh > maxPhysicalSpeed) {
                                     console.warn(`⚠️ [ANTI-TRICHE SERVEUR] Vitesse physiquement impossible: ${speedKmh.toFixed(1)} km/h en ${travelMode} par ${userId}`);
@@ -1086,6 +1151,8 @@ Règles absolues :
                             // Cooldown de 10 minutes SEULEMENT pour les validations de trajet ou de visite
                             const sourceLower = source.toLowerCase();
                             const isTripSource = !isVerifiedChallenge && (sourceLower.startsWith('trajet') || sourceLower.startsWith('visite'));
+                            // Cooldown de 2 minutes pour tout trajet non-défi (empêche le contournement via source arbitraire)
+                            const isTripSource = !isVerifiedChallenge;
 
                             if (isTripSource) {
                                 const lastTripTime = statsData.last_trip_timestamp;
@@ -1366,12 +1433,27 @@ Règles absolues :
 
                     const itemDoc = await transaction.get(itemRef);
                     let itemData = null;
+                    let targetCatalogRef = itemRef;
                     if (itemDoc.exists) {
                         const iData = itemDoc.data();
                         actualCost = Math.round(iData.cost_lame || iData.cost || 0);
                         actualTitle = iData.name || actualTitle;
                         itemType = iData.type || itemType;
                         itemData = itemDoc.data();
+                        if (itemData.is_active === false) {
+                            throw new HttpsError('failed-precondition', 'Cet article n\'est plus disponible.');
+                        }
+                        if (itemData.stock !== undefined && itemData.stock !== null && itemData.stock <= 0) {
+                            throw new HttpsError('failed-precondition', 'Cet article est en rupture de stock.');
+                        }
+                        if (itemData.expiry_date) {
+                            const expMs = typeof itemData.expiry_date.toMillis === 'function'
+                                ? itemData.expiry_date.toMillis()
+                                : new Date(itemData.expiry_date).getTime();
+                            if (!isNaN(expMs) && expMs < Date.now()) {
+                                throw new HttpsError('failed-precondition', 'Cet article a expiré.');
+                            }
+                        }
                         actualCost = Math.round(itemData.cost_lame || itemData.cost || 0);
                         actualTitle = itemData.name || actualTitle;
                         itemType = itemData.type || itemType;
@@ -1384,11 +1466,28 @@ Règles absolues :
                             if (rData.is_active === false) {
                                 throw new HttpsError('failed-precondition', 'Cette récompense n\'est plus disponible.');
                             }
+                            if (rData.stock !== undefined && rData.stock !== null && rData.stock <= 0) {
+                                throw new HttpsError('failed-precondition', 'Cette récompense est épuisée (stock insuffisant).');
+                            }
+                            if (rData.expiry_date) {
+                                const expMs = typeof rData.expiry_date.toMillis === 'function'
+                                    ? rData.expiry_date.toMillis()
+                                    : new Date(rData.expiry_date).getTime();
+                                if (!isNaN(expMs) && expMs < Date.now()) {
+                                    throw new HttpsError('failed-precondition', 'Cette récompense a expiré.');
+                                }
+                            }
+                            const rOfferType = rData.offer_type || rData.type || '';
+                            if (['auction', 'raffle', 'contest', 'campaignDonation', 'campaign_donation', 'campaign'].includes(rOfferType)) {
+                                throw new HttpsError('failed-precondition', 'Ce type d\'offre ne peut pas être acheté directement en boutique.');
+                            }
+                            targetCatalogRef = rewardRef;
                             itemData = rData;
                             actualCost = Math.round(rData.eco_cost || rData.cost_lame || rData.cost || 0);
                             actualTitle = rData.title || actualTitle;
                             itemType = rData.type || itemType;
                             itemType = rData.offer_type || rData.type || itemType;
+                            itemType = rOfferType || itemType;
                         } else {
                             throw new HttpsError('not-found', 'Objet de boutique introuvable dans le catalogue.');
                         }
@@ -1409,11 +1508,23 @@ Règles absolues :
                     }
 
                     const currentBalance = userDoc.data().lame_points || 0;
+                    const userData = userDoc.data() || {};
+                    const currentBalance = userData.lame_points || 0;
                     if (currentBalance < actualCost) {
                         throw new HttpsError('failed-precondition', 'Solde de Lames insuffisant.');
                     }
 
                     const newBalance = currentBalance - actualCost;
+                    // Vérification anti-doublon pour les badges
+                    if (itemType === 'Badge' || (itemId && itemId.startsWith('badge_'))) {
+                        const badgeKey = itemData?.badge_id || itemId.replace('badge_', '') || 'eco_warrior';
+                        const existingBadges = Array.isArray(userData.unlocked_badges) ? userData.unlocked_badges : [];
+                        if (existingBadges.includes(badgeKey)) {
+                            throw new HttpsError('already-exists', 'Vous possédez déjà ce badge.');
+                        }
+                    }
+
+                    const newBalance = roundLames(currentBalance - actualCost);
 
                     // 3. Application de l'achat et de l'effet concret
                     const userUpdate = {
@@ -1426,6 +1537,7 @@ Règles absolues :
                     };
 
                     // Application des effets selon le type
+                    // Application des effets selon le type (en prolongeant les durées actives au lieu d'écraser)
                     if (itemType === 'Boost' || (itemId && itemId.startsWith('boost_'))) {
                         const explicitMult = Number(itemData?.multiplier);
                         const titleLower = actualTitle.toLowerCase();
@@ -1434,14 +1546,32 @@ Règles absolues :
                             : ((itemId.includes('2_0') || titleLower.includes('2.0') || titleLower.includes('x2')) ? 2.0 : 1.5);
                         userUpdate.active_boost_multiplier = multiplier;
                         userUpdate.active_boost_expires_at = admin.firestore.Timestamp.fromMillis(Date.now() + 24 * 3600 * 1000);
+                        const existingBoostExpMs = userData.active_boost_expires_at?.toMillis
+                            ? userData.active_boost_expires_at.toMillis()
+                            : 0;
+                        const boostBaseMs = Math.max(Date.now(), existingBoostExpMs);
+                        userUpdate.active_boost_multiplier = Math.max(multiplier, existingBoostExpMs > Date.now() ? (Number(userData.active_boost_multiplier) || 1.0) : 1.0);
+                        userUpdate.active_boost_expires_at = admin.firestore.Timestamp.fromMillis(boostBaseMs + 24 * 3600 * 1000);
                     } else if (itemType === 'Badge' || (itemId && itemId.startsWith('badge_'))) {
                         const badgeKey = itemData?.badge_id || itemId.replace('badge_', '') || 'eco_warrior';
                         userUpdate.unlocked_badges = admin.firestore.FieldValue.arrayUnion(badgeKey);
                         publicProfileUpdate.unlocked_badges = admin.firestore.FieldValue.arrayUnion(badgeKey);
                     } else if (itemType === 'VIP' || (itemId && itemId.startsWith('vip_'))) {
+                        const existingVipExpMs = userData.vip_expires_at?.toMillis
+                            ? userData.vip_expires_at.toMillis()
+                            : 0;
+                        const vipBaseMs = Math.max(Date.now(), existingVipExpMs);
                         userUpdate.is_vip = true;
                         userUpdate.vip_expires_at = admin.firestore.Timestamp.fromMillis(Date.now() + 7 * 24 * 3600 * 1000);
+                        userUpdate.vip_expires_at = admin.firestore.Timestamp.fromMillis(vipBaseMs + 7 * 24 * 3600 * 1000);
                         publicProfileUpdate.is_vip = true;
+                    }
+
+                    if (itemData.stock !== undefined && itemData.stock !== null && itemData.stock > 0) {
+                        transaction.update(targetCatalogRef, {
+                            stock: admin.firestore.FieldValue.increment(-1),
+                            updated_at: admin.firestore.FieldValue.serverTimestamp()
+                        });
                     }
 
                     transaction.update(userRef, userUpdate);
@@ -1961,6 +2091,7 @@ Règles absolues :
                         highest_bid: bidAmount,
                         current_highest_bid: bidAmount,
                         highest_bidder_user_id: userId,
+                        total_bids: admin.firestore.FieldValue.increment(1),
                         updated_at: admin.firestore.FieldValue.serverTimestamp()
                     }, { merge: true });
 
@@ -2306,6 +2437,8 @@ Règles absolues :
 
         // --- 0. Synchronisation de la décroissance des Ad Points (écriture serveur uniquement) ---
         exports.syncAdPointDecay = onCall(async (request) => {
+            await assertAppVersionValid(request);
+            verifyAppCheck(request);
             if (!request.auth) throw new HttpsError('unauthenticated', 'Non autorisé');
             const statsRef = admin.firestore().collection('user_stats').doc(request.auth.uid);
             return admin.firestore().runTransaction(async (transaction) => {
@@ -2523,6 +2656,8 @@ Règles absolues :
 
                 let cost = 0;
                 let isCampaign = false;
+                let serverOfferTitle = 'Offre / Don';
+                let serverIsInstantApproval = false;
 
                 const isSpecialDonation = offerId === 'plant_tree_action' || (typeof offerId === 'string' && offerId.startsWith('sdg_donation_'));
 
@@ -2533,6 +2668,7 @@ Règles absolues :
                         throw new HttpsError('not-found', 'Offre introuvable dans le catalogue.');
                     }
                     const rData = rewardDoc.data();
+                    serverOfferTitle = rData.title || offerTitle || 'Offre / Don';
 
                     if (rData.is_active === false) {
                         throw new HttpsError('failed-precondition', 'Cette offre n\'est plus disponible.');
@@ -2550,6 +2686,7 @@ Règles absolues :
                     }
 
                     const fetchedCost = rData.eco_cost ?? rData.cost_lame ?? rData.cost;
+                    const rType = rData.offer_type || rData.type || '';
                     const isDonationCampaign =
                         rData.offer_type === 'campaign_donation' ||
                         rData.offer_type === 'campaignDonation' ||
@@ -2557,20 +2694,33 @@ Règles absolues :
                         rData.type === 'campaign_donation' ||
                         rData.type === 'campaignDonation' ||
                         rData.type === 'campaign' ||
+                        rType === 'campaign_donation' ||
+                        rType === 'campaignDonation' ||
+                        rType === 'campaign' ||
                         (rData.details_json && typeof rData.details_json === 'object' &&
                             (rData.details_json.goal_amount_eco !== undefined || rData.details_json.target_amount_eco !== undefined));
+
+                    // Approbation instantanée décidée UNIQUEMENT par le serveur (jamais par le client)
+                    serverIsInstantApproval = isDonationCampaign || rType === 'promoCode' || rType === 'freeOffer';
 
                     if (isDonationCampaign) {
                         const userAmount = parseFloat(amount);
                         const minCost = (fetchedCost !== undefined && !isNaN(parseFloat(fetchedCost)) && parseFloat(fetchedCost) > 0)
                             ? parseFloat(fetchedCost)
+                        const userAmount = Math.round(Number(amount));
+                        const minCost = (fetchedCost !== undefined && !isNaN(Number(fetchedCost)) && Number(fetchedCost) > 0)
+                            ? Math.round(Number(fetchedCost))
                             : 10;
                         if (isNaN(userAmount) || userAmount < minCost) {
                             throw new HttpsError('invalid-argument', `Le montant minimum pour cette campagne est de ${minCost} Lames.`);
+                        if (!Number.isFinite(userAmount) || userAmount < minCost || userAmount > 100000) {
+                            throw new HttpsError('invalid-argument', `Le montant minimum pour cette campagne est de ${minCost} Lames (entier requis).`);
                         }
                         cost = userAmount;
                     } else if (fetchedCost !== undefined && fetchedCost !== null && !isNaN(parseFloat(fetchedCost))) {
                         cost = parseFloat(fetchedCost);
+                    } else if (fetchedCost !== undefined && fetchedCost !== null && !isNaN(Number(fetchedCost))) {
+                        cost = Math.round(Number(fetchedCost));
                         if (cost < 0) {
                             throw new HttpsError('invalid-argument', 'Coût de l\'offre invalide.');
                         }
@@ -2635,9 +2785,30 @@ Règles absolues :
                     const rawCost = parseFloat(amount);
                     if (isNaN(rawCost) || rawCost <= 0) {
                         throw new HttpsError('invalid-argument', 'Montant de don invalide.');
+                    const rawCost = Math.round(Number(amount));
+                    if (!Number.isFinite(rawCost) || rawCost <= 0) {
+                        throw new HttpsError('invalid-argument', 'Montant de don invalide (nombre entier positif requis).');
                     }
                     if (offerId === 'plant_tree_action' && rawCost < 1000) {
                         throw new HttpsError('invalid-argument', 'Planter un arbre nécessite au moins 1000 Lames.');
+                    if (offerId === 'plant_tree_action') {
+                        if (rawCost < 1000 || rawCost > 100000) {
+                            throw new HttpsError('invalid-argument', 'Planter un arbre nécessite entre 1000 et 100000 Lames.');
+                        }
+                        serverOfferTitle = 'Plantation d\'arbre';
+                        serverIsInstantApproval = true;
+                    } else if (typeof offerId === 'string' && offerId.startsWith('sdg_donation_')) {
+                        if (rawCost < 100 || rawCost > 5000) {
+                            throw new HttpsError('invalid-argument', 'Montant de don ODD invalide (minimum 100, maximum 5000 Lames).');
+                        }
+                        serverOfferTitle = (typeof offerTitle === 'string' && offerTitle.trim()) ? offerTitle.trim().substring(0, 80) : 'Don ODD';
+                        serverIsInstantApproval = true;
+                    } else {
+                        if (rawCost < 100 || rawCost > 5000) {
+                            throw new HttpsError('invalid-argument', 'Montant de don libre invalide (minimum 100, maximum 5000 Lames).');
+                        }
+                        serverOfferTitle = 'Don libre';
+                        serverIsInstantApproval = true;
                     }
                     if (!offerId && (rawCost < 100 || rawCost > 5000)) {
                         throw new HttpsError('invalid-argument', 'Montant de don libre invalide (minimum 100, maximum 5000 Lames).');
@@ -2671,10 +2842,12 @@ Règles absolues :
                 });
                 transaction.set(admin.firestore().collection('public_profiles').doc(userId), {
                     lame_points: currentLame - cost,
+                    lame_points: roundLames(currentLame - cost),
                     updated_at: admin.firestore.FieldValue.serverTimestamp()
                 }, { merge: true });
 
                 const safeOfferTitle = offerTitle || 'Offre / Don';
+                const safeOfferTitle = serverOfferTitle;
                 const contactEmail = (email && String(email).trim()) || context.auth.token.email || 'inconnu';
 
                 transaction.set(claimedRef, {
@@ -2685,6 +2858,7 @@ Règles absolues :
                     details: { claimed_for_lame: cost, offer_title: safeOfferTitle },
                     claimed_at: admin.firestore.FieldValue.serverTimestamp(),
                     status: isInstantApproval ? 'approved' : 'pending',
+                    status: serverIsInstantApproval ? 'approved' : 'pending',
                 });
 
                 const historyRef = userRef.collection('lame_history').doc();
@@ -2700,15 +2874,19 @@ Règles absolues :
                     safeHtmlTitle: esc(safeOfferTitle),
                     cost,
                     newBalance: currentLame - cost,
+                    newBalance: roundLames(currentLame - cost),
+                    isInstantApproval: serverIsInstantApproval,
                 };
 
                 return { success: true, newBalance: currentLame - cost };
+                return { success: true, newBalance: roundLames(currentLame - cost) };
             });
 
             // Notification email transactionnelle exécutée APRÈS commit de la transaction
             if (mailPayload) {
                 try {
                     const { userEmail, accountEmail, safeHtmlTitle, cost, newBalance } = mailPayload;
+                    const { userEmail, accountEmail, safeHtmlTitle, cost, newBalance, isInstantApproval: serverApproved } = mailPayload;
                     if (userEmail) {
                         await admin.firestore().collection('mail').add({
                             to: userEmail,
@@ -2732,6 +2910,7 @@ Règles absolues :
                            <p><strong>Offre :</strong> ${safeHtmlTitle} (ID: ${esc(offerId || 'donation')})</p>
                            <p><strong>Points Lames dépensés :</strong> ${cost}</p>
                            <p><strong>Statut :</strong> ${isInstantApproval ? 'Validé automatiquement' : 'En attente de validation manuelle'}</p>
+                           <p><strong>Statut :</strong> ${serverApproved ? 'Validé automatiquement' : 'En attente de validation manuelle'}</p>
                            <p><strong>Nouveau solde :</strong> ${newBalance}</p>
                            <p><strong>Date :</strong> ${new Date().toISOString()}</p>`
                         },
@@ -2816,6 +2995,7 @@ Règles absolues :
             await verifyEmailVerified(context);
 
             const { storeId, receiptToken, rawText } = data;
+            const { storeId, receiptToken } = data;
             const userId = context.auth.uid;
 
             if (!storeId) {
@@ -2865,9 +3045,38 @@ Règles absolues :
                         if (!rawAmount || isNaN(rawAmount) || rawAmount <= 0) {
                             throw new HttpsError('invalid-argument', 'Montant total invalide ou introuvable sur le ticket certifié.');
                         }
+                const isCapped = rawAmount > 100.0;
+                const amount = Math.min(rawAmount, 100.0); // Plafond anti-triche 100€
 
                         const isCapped = rawAmount > 100.0;
                         const amount = Math.min(rawAmount, 100.0); // Plafond anti-triche 100€
+                // Empreinte anti-rejeu déterministe et multi-clés (numéro de ticket + date/heure + imageHash + anti-croisement défis)
+                const parsedReceiptDate = parseReceiptDate(ocrData.extracted_date);
+                const cleanDate = parsedReceiptDate
+                    ? parsedReceiptDate.iso
+                    : (ocrData.extracted_date || '').toString().replace(/[^0-9]/g, '');
+                const cleanTime = (ocrData.extracted_time || '').toString().replace(/[^0-9]/g, '');
+                const receiptNumber = (ocrData.extracted_receipt_number || ocrData.receipt_number || '')
+                    .toString()
+                    .replace(/[^a-zA-Z0-9]/g, '')
+                    .toLowerCase();
+                const imageHash = (ocrData.image_hash || '').toString().trim();
+                const uniqueReceiptKey = receiptNumber
+                    ? `num_${receiptNumber}`
+                    : (cleanDate && cleanTime
+                        ? `dt_${cleanDate}_${cleanTime}`
+                        : (cleanDate
+                            ? `d_${cleanDate}`
+                            : (imageHash ? `img_${imageHash}` : `u_${userId}_nodate`)));
+                const receiptHash = crypto.createHash('sha256')
+                    .update(`${storeId}_${amount.toFixed(2)}_${uniqueReceiptKey}`)
+                    .digest('hex');
+                // Clé secondaire date+heure si un numéro de ticket existe (empêche le rejeu en masquant le numéro sur une 2e photo)
+                const secondaryDtHash = (receiptNumber && cleanDate && cleanTime)
+                    ? crypto.createHash('sha256')
+                        .update(`${storeId}_${amount.toFixed(2)}_dt_${cleanDate}_${cleanTime}`)
+                        .digest('hex')
+                    : null;
 
                         // Empreinte anti-rejeu déterministe et robuste (ne JAMAIS utiliser receiptToken aléatoire)
                         const parsedReceiptDate = parseReceiptDate(ocrData.extracted_date);
@@ -2890,6 +3099,12 @@ Règles absolues :
                         const receiptHash = crypto.createHash('sha256')
                             .update(`${storeId}_${amount.toFixed(2)}_${uniqueReceiptKey}`)
                             .digest('hex');
+                // TOUTES LES LECTURES DE LA TRANSACTION SONT EFFECTUÉES EN PREMIER
+                const claimRef = admin.firestore().collection('cashback_claims').doc(receiptHash);
+                const claimDoc = await transaction.get(claimRef);
+                if (claimDoc.exists) {
+                    throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été scanné et validé.');
+                }
 
                         // TOUTES LES LECTURES DE LA TRANSACTION SONT EFFECTUÉES EN PREMIER
                         const claimRef = admin.firestore().collection('cashback_claims').doc(receiptHash);
@@ -2897,6 +3112,15 @@ Règles absolues :
                         if (claimDoc.exists) {
                             throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été scanné et validé.');
                         }
+                const secondaryClaimRef = secondaryDtHash
+                    ? admin.firestore().collection('cashback_claims').doc(secondaryDtHash)
+                    : null;
+                if (secondaryClaimRef) {
+                    const secondaryClaimDoc = await transaction.get(secondaryClaimRef);
+                    if (secondaryClaimDoc.exists) {
+                        throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été scanné et validé.');
+                    }
+                }
 
                         const imageClaimRef = imageHash ? admin.firestore().collection('cashback_claims').doc(`img_${imageHash}`) : null;
                         if (imageClaimRef) {
@@ -2905,6 +3129,19 @@ Règles absolues :
                                 throw new HttpsError('already-exists', 'Cette photo de ticket de caisse a déjà été utilisée.');
                             }
                         }
+                const imageClaimRef = imageHash ? admin.firestore().collection('cashback_claims').doc(`img_${imageHash}`) : null;
+                if (imageClaimRef) {
+                    const imageClaimDoc = await transaction.get(imageClaimRef);
+                    if (imageClaimDoc.exists) {
+                        throw new HttpsError('already-exists', 'Cette photo de ticket de caisse a déjà été utilisée.');
+                    }
+                    const challengeProofImgDoc = await transaction.get(
+                        admin.firestore().collection('challenge_proof_claims').doc(`img_${imageHash}`)
+                    );
+                    if (challengeProofImgDoc.exists) {
+                        throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été utilisé pour un défi.');
+                    }
+                }
 
                         const userDoc = await transaction.get(userRef);
                         const statsDoc = await transaction.get(statsRef);
@@ -2943,6 +3180,8 @@ Règles absolues :
 
                         // Sécurité anti-fraude : Vérification de la correspondance entre le magasin scanné (OCR) et stores/{storeId}
                         if (ocrData.store_id && String(ocrData.store_id) !== String(storeId)) {
+                        // Sécurité anti-fraude : Vérification stricte de la correspondance entre le magasin scanné (OCR) et stores/{storeId}
+                        if (!ocrData.store_id || String(ocrData.store_id) !== String(storeId)) {
                             console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] store_id OCR (${ocrData.store_id}) != storeId réclamé (${storeId}) pour ${userId}`);
                             throw new HttpsError('permission-denied', 'Ce ticket de caisse ne correspond pas au magasin sélectionné.');
                         }
@@ -2954,6 +3193,9 @@ Règles absolues :
                             const matchesExpected = namesMatch(normTargetStore, normOcrStore) || namesMatch(normTargetStore, normOcrFound);
                             if (!matchesExpected) {
                                 console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] Magasin OCR ("${ocrData.store_name}" / "${ocrData.store_name_found}") != magasin "${storeData.name}" (${storeId}) pour ${userId}`);
+                        if (normTargetStore.length >= 2 && normOcrFound.length >= 2) {
+                            if (!namesMatch(normTargetStore, normOcrFound)) {
+                                console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] Magasin détecté par l'IA ("${ocrData.store_name_found}") != magasin "${storeData.name}" (${storeId}) pour ${userId}`);
                                 throw new HttpsError('permission-denied', 'Le magasin figurant sur le ticket ne correspond pas au magasin sélectionné.');
                             }
                         }
@@ -2962,6 +3204,9 @@ Règles absolues :
 
                         // 1. Calcul des taux (Le serveur récupère les vraies données)
                         let baseRate = (storeData.cashback_rate || 0.05) * 100.0;
+                        // 1. Calcul des taux (Le serveur récupère les vraies données avec plafonds de sécurité)
+                        const rawBaseRateFraction = Math.min(0.25, Math.max(0.0, Number(storeData.cashback_rate || 0.05)));
+                        let baseRate = rawBaseRateFraction * 100.0;
                         if (storeData.is_visibility_boost_enabled) baseRate += 1.0;
 
                         // Calcul Serveur de la Décroissance Temporelle (Decay) du Boost
@@ -2973,6 +3218,7 @@ Règles absolues :
                         }
 
                         // 2. Calcul de la fidélité depuis user_stats
+                        // 2. Calcul de la fidélité depuis user_stats (plafonné à 15% max)
                         let loyaltyDiscount = 0.0;
                         let loyaltyTierLabel = "";
                         const loyaltyProgress = statsData.loyalty_progress || {};
@@ -2983,11 +3229,15 @@ Règles absolues :
                             const reached = rule.type === 'visit' ? storeProgress.visits >= rule.threshold : storeProgress.spend >= rule.threshold;
                             if (reached && rule.rewardPercent > loyaltyDiscount) {
                                 loyaltyDiscount = rule.rewardPercent;
+                            const safeRewardPct = Math.min(15.0, Math.max(0.0, Number(rule.rewardPercent) || 0));
+                            if (reached && safeRewardPct > loyaltyDiscount) {
+                                loyaltyDiscount = safeRewardPct;
                                 loyaltyTierLabel = rule.type === 'visit' ? `Palier ${rule.threshold} visites` : `Palier ${rule.threshold}€`;
                             }
                         }
 
                         const totalRate = baseRate + boostAddon + loyaltyDiscount;
+                        const totalRate = Math.min(35.0, baseRate + boostAddon + loyaltyDiscount);
                         const cashbackAmount = amount * (totalRate / 100.0);
                         const commissionCentsToReport = Math.round(cashbackAmount * 100);
 
@@ -3012,6 +3262,7 @@ Règles absolues :
                         });
 
                         // Enregistrer la réclamation pour éviter le rejeu
+                        // Enregistrer la réclamation pour éviter le rejeu (clé primaire + clé secondaire date/heure)
                         transaction.set(claimRef, {
                             user_id: userId,
                             store_id: storeId,
@@ -3021,6 +3272,14 @@ Règles absolues :
                             receipt_token: receiptToken,
                             claimed_at: admin.firestore.FieldValue.serverTimestamp()
                         });
+                        if (secondaryClaimRef) {
+                            transaction.set(secondaryClaimRef, {
+                                user_id: userId,
+                                store_id: storeId,
+                                primary_receipt_hash: receiptHash,
+                                claimed_at: admin.firestore.FieldValue.serverTimestamp()
+                            });
+                        }
                         if (imageClaimRef) {
                             transaction.set(imageClaimRef, {
                                 user_id: userId,
@@ -3303,8 +3562,11 @@ Règles absolues :
 
                 if (isContestOrAuction) {
                     newOfferData.status = data.status || 'open';
+                    const resolvedSubType = details_json?.type || (offer_type === 'auction' ? 'auction' : (offer_type === 'raffle' ? 'raffle' : undefined));
                     newOfferData.details_json = Object.assign({}, newOfferData.details_json || {}, {
                         contest_id_ref: details_json?.contest_id_ref || newOfferRef.id
+                        contest_id_ref: details_json?.contest_id_ref || newOfferRef.id,
+                        ...(resolvedSubType ? { type: resolvedSubType } : {})
                     });
                     if (data.end_date || details_json?.end_date) {
                         newOfferData.end_date = data.end_date || details_json.end_date;
@@ -3836,13 +4098,18 @@ Règles absolues :
             try {
                 // 1. Clôture des enchères (rewards et contests de type 'auction')
                 const openAuctions = await admin.firestore().collection('rewards')
+                // Requête unique pour toutes les offres ouvertes (enchères + loteries)
+                const openRewards = await admin.firestore().collection('rewards')
                     .where('status', '==', 'open')
                     .get();
 
                 for (const doc of openAuctions.docs) {
+                for (const doc of openRewards.docs) {
                     const data = doc.data();
                     const isAuction = data.offer_type === 'auction' || data.type === 'auction' || data.details_json?.type === 'auction';
                     if (!isAuction) continue;
+                    const isRaffle = !isAuction && (data.offer_type === 'raffle' || data.type === 'raffle' || data.details_json?.type === 'raffle');
+                    if (!isAuction && !isRaffle) continue;
 
                     const rawEndDate = data.end_date || data.details_json?.end_date;
                     let isExpired = false;
@@ -3852,6 +4119,7 @@ Règles absolues :
                             isExpired = true;
                         }
                     }
+                    if (!isExpired) continue;
 
                     if (isExpired) {
                         const contestStateRef = admin.firestore().collection('contest_state').doc(doc.id);
@@ -3859,6 +4127,8 @@ Règles absolues :
                         const stateData = stateDoc.exists ? stateDoc.data() : {};
                         const winnerId = stateData.highest_bidder_user_id || data.highest_bidder_user_id;
                         const winningBid = stateData.highest_bid || data.current_highest_bid || 0;
+                    // Résolution canonique de l'ID de concours (aligné avec AuctionScreen / placeBid)
+                    const contestId = data.details_json?.contest_id_ref || doc.id;
 
                         await doc.ref.update({
                             status: 'completed',
@@ -3871,13 +4141,56 @@ Règles absolues :
                         const contestSnap = await contestDocRef.get();
                         if (contestSnap.exists) {
                             await contestDocRef.update({
+                    if (isAuction) {
+                        const contestStateRef = admin.firestore().collection('contest_state').doc(contestId);
+                        const contestDocRef = admin.firestore().collection('contests').doc(contestId);
+
+                        const txResult = await admin.firestore().runTransaction(async (transaction) => {
+                            const freshDoc = await transaction.get(doc.ref);
+                            if (!freshDoc.exists || freshDoc.data()?.status !== 'open') {
+                                return { alreadyClosed: true };
+                            }
+                            const [stateDoc, contestSnap] = await Promise.all([
+                                transaction.get(contestStateRef),
+                                transaction.get(contestDocRef)
+                            ]);
+                            const stateData = stateDoc.exists ? stateDoc.data() : {};
+                            const winnerId = stateData.highest_bidder_user_id || data.highest_bidder_user_id || null;
+                            const winningBid = stateData.highest_bid || data.current_highest_bid || 0;
+
+                            transaction.update(doc.ref, {
                                 status: 'completed',
                                 is_active: false,
                                 winner_user_id: winnerId || null,
+                                winner_user_id: winnerId,
                                 winning_bid: winningBid,
                                 closed_at: admin.firestore.FieldValue.serverTimestamp()
                             });
                         }
+                            if (contestSnap.exists) {
+                                transaction.update(contestDocRef, {
+                                    status: 'completed',
+                                    is_active: false,
+                                    winner_user_id: winnerId,
+                                    winning_bid: winningBid,
+                                    closed_at: admin.firestore.FieldValue.serverTimestamp()
+                                });
+                            }
+                            if (winnerId) {
+                                const claimRef = admin.firestore().collection('user_claimed_offers').doc();
+                                transaction.set(claimRef, {
+                                    user_id: winnerId,
+                                    reward_id: doc.id,
+                                    details: { offer_title: data.title || data.product_name || 'Enchère WalkMoney', winning_bid: winningBid },
+                                    claimed_at: admin.firestore.FieldValue.serverTimestamp(),
+                                    status: 'approved'
+                                });
+                            }
+                            return { alreadyClosed: false, winnerId, winningBid };
+                        });
+
+                        if (txResult.alreadyClosed) continue;
+                        const { winnerId, winningBid } = txResult;
 
                         if (winnerId) {
                             await admin.firestore().collection('user_claimed_offers').add({
@@ -3950,8 +4263,11 @@ Règles absolues :
                     }
 
                     if (isExpired) {
+                        console.log(`✅ Enchère ${doc.id} (contestId: ${contestId}) clôturée avec succès. Gagnant : ${winnerId}`);
+                    } else if (isRaffle) {
                         const entriesSnap = await admin.firestore().collection('contest_entries')
                             .where('contest_id', '==', doc.id)
+                            .where('contest_id', '==', contestId)
                             .get();
 
                         let winnerId = null;
@@ -3986,12 +4302,42 @@ Règles absolues :
                         const raffleContestSnap = await raffleContestRef.get();
                         if (raffleContestSnap.exists) {
                             await raffleContestRef.update({
+                        const raffleContestRef = admin.firestore().collection('contests').doc(contestId);
+                        const txResult = await admin.firestore().runTransaction(async (transaction) => {
+                            const freshDoc = await transaction.get(doc.ref);
+                            if (!freshDoc.exists || freshDoc.data()?.status !== 'open') {
+                                return { alreadyClosed: true };
+                            }
+                            const raffleContestSnap = await transaction.get(raffleContestRef);
+                            transaction.update(doc.ref, {
                                 status: 'completed',
                                 is_active: false,
                                 winner_user_id: winnerId || null,
                                 closed_at: admin.firestore.FieldValue.serverTimestamp()
                             });
                         }
+                            if (raffleContestSnap.exists) {
+                                transaction.update(raffleContestRef, {
+                                    status: 'completed',
+                                    is_active: false,
+                                    winner_user_id: winnerId || null,
+                                    closed_at: admin.firestore.FieldValue.serverTimestamp()
+                                });
+                            }
+                            if (winnerId) {
+                                const claimRef = admin.firestore().collection('user_claimed_offers').doc();
+                                transaction.set(claimRef, {
+                                    user_id: winnerId,
+                                    reward_id: doc.id,
+                                    details: { offer_title: data.title || 'Loterie WalkMoney' },
+                                    claimed_at: admin.firestore.FieldValue.serverTimestamp(),
+                                    status: 'approved'
+                                });
+                            }
+                            return { alreadyClosed: false };
+                        });
+
+                        if (txResult.alreadyClosed) continue;
 
                         if (winnerId) {
                             await admin.firestore().collection('user_claimed_offers').add({
@@ -4040,6 +4386,7 @@ Règles absolues :
                             );
                         }
                         console.log(`✅ Loterie ${doc.id} tirée au sort. Gagnant : ${winnerId}`);
+                        console.log(`✅ Loterie ${doc.id} (contestId: ${contestId}) tirée au sort. Gagnant : ${winnerId}`);
                     }
                 }
             } catch (e) {
@@ -4591,6 +4938,11 @@ Règles absolues :
                 const claimRef = event.data.after.ref;
                 const userRef = db.collection('users').doc(userId);
                 const publicProfileRef = db.collection('public_profiles').doc(userId);
+                const rewardId = afterData.reward_id;
+                const rewardRef = (rewardId && rewardId !== 'donation') ? db.collection('rewards').doc(rewardId) : null;
+                const freeClaimRef = (rewardId && rewardId !== 'donation')
+                    ? userRef.collection('claimed_free_offers').doc(rewardId)
+                    : null;
                 const offerTitle = afterData.details?.offer_title || afterData.offer_title || 'Offre refusée';
 
                 await db.runTransaction(async (transaction) => {
@@ -4600,8 +4952,11 @@ Règles absolues :
                     const userDoc = await transaction.get(userRef);
                     if (!userDoc.exists) return;
 
+                    const rewardDoc = rewardRef ? await transaction.get(rewardRef) : null;
+
                     const currentLamePoints = Number(userDoc.data()?.lame_points || 0);
                     const newLamePoints = currentLamePoints + cost;
+                    const newLamePoints = roundLames(currentLamePoints + cost);
 
                     transaction.update(userRef, {
                         lame_points: admin.firestore.FieldValue.increment(cost),
@@ -4611,6 +4966,15 @@ Règles absolues :
                         lame_points: newLamePoints,
                         updated_at: admin.firestore.FieldValue.serverTimestamp(),
                     }, { merge: true });
+                    if (rewardDoc && rewardDoc.exists && typeof rewardDoc.data()?.stock === 'number') {
+                        transaction.update(rewardRef, {
+                            stock: admin.firestore.FieldValue.increment(1),
+                            updated_at: admin.firestore.FieldValue.serverTimestamp(),
+                        });
+                    }
+                    if (freeClaimRef) {
+                        transaction.delete(freeClaimRef);
+                    }
                     transaction.set(userRef.collection('lame_history').doc(), {
                         amount: cost,
                         source: `Remboursement : ${offerTitle}`,

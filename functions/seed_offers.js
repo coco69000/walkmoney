@@ -85,6 +85,7 @@ const shopItems = [
 // 🎁 CATALOGUE DES OFFRES DE RÉCOMPENSES (rewards)
 const rewardOffers = [
     {
+        id: "reward_biocoop_5",
         title: "Bon de réduction 5€ Biocoop",
         description: "Valable dès 25€ d'achat dans tous les magasins Biocoop participants.",
         brand_name: "Biocoop",
@@ -98,10 +99,12 @@ const rewardOffers = [
         }
     },
     {
+        id: "reward_decathlon_10",
         title: "Carte Cadeau 10€ Decathlon",
         description: "E-carte cadeau valable sur tout le site decathlon.fr ou en magasin.",
         brand_name: "Decathlon",
         offer_type: "freeOffer",
+        offer_type: "promoCode",
         eco_cost: 3000,
         is_active: true,
         sort_order: 2,
@@ -111,6 +114,7 @@ const rewardOffers = [
         }
     },
     {
+        id: "reward_reforest_action",
         title: "Don 5€ - Plantation de 2 arbres",
         description: "Financez directement la plantation de 2 arbres en forêt française avec Reforest'Action.",
         brand_name: "Reforest'Action",
@@ -121,9 +125,14 @@ const rewardOffers = [
         details_json: {
             partner: "Reforest'Action",
             impact: "2 arbres plantés"
+            impact: "2 arbres plantés",
+            target_amount_eco: 50000,
+            current_amount_eco: 0,
+            current_donors: 0
         }
     },
     {
+        id: "reward_nature_decouvertes_15",
         title: "15% de réduction Nature & Découvertes",
         description: "Remise immédiate en caisse sur vos achats hors promotions.",
         brand_name: "Nature & Découvertes",
@@ -136,53 +145,67 @@ const rewardOffers = [
         }
     },
     {
+        id: "CONTEST_RAFFLE_VTT",
         title: "Tirage au sort : VTT Électrique",
         description: "Achetez des tickets de tombola et tentez de remporter ce VTT Électrique !",
         brand_name: "Grand Tirage WalkMoney",
         offer_type: "contest",
+        status: "open",
         eco_cost: 500,
         is_active: true,
         sort_order: 5,
+        end_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
         details_json: {
             type: "raffle",
+            contest_id_ref: "CONTEST_RAFFLE_VTT",
             product_name: "VTT Électrique Performance",
             product_image_url: "https://i.imgur.com/gO0A3vT.png",
             ticket_cost_eco: 500,
             total_tickets_sold: 120,
+            total_tickets_sold: 0,
             end_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
         }
     },
     {
+        id: "CONTEST_RAFFLE_PS5",
         title: "Tirage au sort : Console PS5 Slim",
         description: "Tirage au sort exclusif pour gagner une console PS5 Slim 1To !",
         brand_name: "Grand Tirage WalkMoney",
         offer_type: "contest",
+        status: "open",
         eco_cost: 200,
         is_active: true,
         sort_order: 6,
+        end_date: new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString(),
         details_json: {
             type: "raffle",
+            contest_id_ref: "CONTEST_RAFFLE_PS5",
             product_name: "Console PS5 Slim 1To",
             product_image_url: "https://i.imgur.com/gO0A3vT.png",
             ticket_cost_eco: 200,
             total_tickets_sold: 450,
+            total_tickets_sold: 0,
             end_date: new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString()
         }
     },
     {
+        id: "CONTEST_AUCTION_AW9",
         title: "Enchère : Apple Watch Series 9",
         description: "Misez vos Lames et remportez la montre connectée Apple Watch Series 9 !",
         brand_name: "Enchères Exclusives",
         offer_type: "contest",
+        status: "open",
         eco_cost: 100,
         is_active: true,
         sort_order: 7,
+        end_date: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
         details_json: {
             type: "auction",
             product_name: "Apple Watch Series 9",
             product_image_url: "https://i.imgur.com/gO0A3vT.png",
             min_bid: 100,
             current_highest_bid: 1250,
+            current_highest_bid: 0,
             end_date: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
             contest_id_ref: "CONTEST_AUCTION_AW9"
         }
@@ -200,9 +223,13 @@ async function seedDatabase() {
             const docRef = db.collection('shop_items').doc();
             const docRef = item.id
                 ? db.collection('shop_items').doc(item.id)
+            const { id, ...itemPayload } = item;
+            const docRef = id
+                ? db.collection('shop_items').doc(id)
                 : db.collection('shop_items').doc();
             await docRef.set({
                 ...item,
+                ...itemPayload,
                 created_at: admin.firestore.FieldValue.serverTimestamp(),
                 updated_at: admin.firestore.FieldValue.serverTimestamp()
             });
@@ -211,14 +238,21 @@ async function seedDatabase() {
         }
 
         // 2. Injection dans `rewards`
+        // 2. Injection dans `rewards` (idempotente avec IDs déterministes)
         console.log("\n🎁 Injection dans la collection 'rewards'...");
         for (const offer of rewardOffers) {
             const docRef = db.collection('rewards').doc();
+            const { id, ...offerPayload } = offer;
+            const docRef = id
+                ? db.collection('rewards').doc(id)
+                : db.collection('rewards').doc();
             await docRef.set({
                 ...offer,
+                ...offerPayload,
                 created_at: admin.firestore.FieldValue.serverTimestamp(),
                 updated_at: admin.firestore.FieldValue.serverTimestamp()
             });
+            }, { merge: true });
             console.log(`  ✅ Offre ajoutée : "${offer.title}" (ID: ${docRef.id})`);
         }
 
@@ -232,6 +266,8 @@ async function seedDatabase() {
             description: "Misez vos Lames et remportez la montre connectée Apple Watch Series 9 !",
             min_bid: 100,
             current_highest_bid: 1250,
+            current_highest_bid: 0,
+            status: "open",
             is_active: true,
             end_date: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
             created_at: admin.firestore.FieldValue.serverTimestamp()
@@ -240,8 +276,11 @@ async function seedDatabase() {
         await db.collection('contest_state').doc(auctionContestId).set({
             current_highest_bid: 1250,
             highest_bid: 1250,
+            current_highest_bid: 0,
+            highest_bid: 0,
             highest_bidder_user_id: null,
             total_bids: 5,
+            total_bids: 0,
             updated_at: admin.firestore.FieldValue.serverTimestamp()
         }, { merge: true });
 
