@@ -222,7 +222,9 @@ class AuthController extends GetxController {
         );
         if (userCred.user != null) {
           try {
-            await Purchases.logIn(userCred.user!.uid);
+            if (await Purchases.isConfigured) {
+              await Purchases.logIn(userCred.user!.uid);
+            }
           } catch (e) {
             debugPrint("Erreur RevenueCat logIn : $e");
           }
@@ -294,7 +296,9 @@ class AuthController extends GetxController {
         } catch (_) {}
 
         try {
-          await Purchases.logIn(uid);
+          if (await Purchases.isConfigured) {
+            await Purchases.logIn(uid);
+          }
         } catch (e) {
           debugPrint("Erreur RevenueCat logIn : $e");
         }

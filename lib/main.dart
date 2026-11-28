@@ -9503,6 +9503,43 @@ Future<bool> _onIosBackground(ServiceInstance service) async {
   return true;
 }
 
+// Helper global RevenueCat : garantit que Purchases.configure() est appelé avant tout appel SDK
+Future<bool> ensureRevenueCatConfigured() async {
+  if (kIsWeb) return false;
+  try {
+    if (await Purchases.isConfigured) return true;
+    if (kDebugMode) {
+      await Purchases.setLogLevel(LogLevel.debug);
+    }
+
+    final String? rcKey = Platform.isAndroid
+        ? dotenv.env['REVENUECAT_ANDROID_KEY']
+        : dotenv.env['REVENUECAT_IOS_KEY'];
+
+    if (rcKey == null ||
+        rcKey.trim().isEmpty ||
+        rcKey.contains('VOTRE_CLE')) {
+      debugPrint(
+          "⚠️ RevenueCat non configuré : clé API (${Platform.isAndroid ? 'REVENUECAT_ANDROID_KEY' : 'REVENUECAT_IOS_KEY'}) absente du fichier .env");
+      return false;
+    }
+
+    final PurchasesConfiguration configuration =
+        PurchasesConfiguration(rcKey.trim());
+    final currentUser = FirebaseAuth.instance.currentUser;
+    if (currentUser != null) {
+      configuration.appUserID = currentUser.uid;
+    }
+
+    await Purchases.configure(configuration);
+    debugPrint("✅ RevenueCat configuré avec succès !");
+    return true;
+  } catch (e) {
+    debugPrint("❌ Erreur initialisation RevenueCat : $e");
+    return false;
+  }
+}
+
 void main() async {
   // 1. Initialisation des bindings (Obligatoire avant tout appel natif)
   WidgetsFlutterBinding.ensureInitialized();
@@ -9542,37 +9579,7 @@ void main() async {
   // =========================================================================
   // 🟢 INITIALISATION REVENUECAT :
   // =========================================================================
-  if (!kIsWeb) {
-    try {
-      if (kDebugMode) {
-        await Purchases.setLogLevel(LogLevel.debug);
-      }
-
-      final String? rcKey = Platform.isAndroid
-          ? dotenv.env['REVENUECAT_ANDROID_KEY']
-          : dotenv.env['REVENUECAT_IOS_KEY'];
-
-      if (rcKey != null &&
-          rcKey.trim().isNotEmpty &&
-          !rcKey.contains('VOTRE_CLE')) {
-        final PurchasesConfiguration configuration =
-            PurchasesConfiguration(rcKey.trim());
-
-        final currentUser = FirebaseAuth.instance.currentUser;
-        if (currentUser != null) {
-          configuration.appUserID = currentUser.uid;
-        }
-
-        await Purchases.configure(configuration);
-        debugPrint("✅ RevenueCat configuré avec succès !");
-      } else {
-        debugPrint(
-            "⚠️ RevenueCat non configuré : clé API absente du fichier .env");
-      }
-    } catch (e) {
-      debugPrint("❌ Erreur initialisation RevenueCat : $e");
-    }
-  }
+  await ensureRevenueCatConfigured();
   // =========================================================================
 
   // 4. Google Mobile Ads (AdMob) & formulaire RGPD UMP seront initialisés après runApp()
@@ -12424,7 +12431,9 @@ class _MainScreenControllerState extends State<MainScreenController>
                   onPressed: () async {
                     if (!kIsWeb) {
                       try {
-                        await Purchases.logOut();
+                        if (await Purchases.isConfigured) {
+                          await Purchases.logOut();
+                        }
                       } catch (_) {}
                     }
                     await _firebaseAuth.signOut();
@@ -24411,7 +24420,9 @@ class ProfileBottomSheet extends StatelessWidget {
                   Navigator.pop(context); // Ferme profil
                   if (!kIsWeb) {
                     try {
-                      await Purchases.logOut();
+                      if (await Purchases.isConfigured) {
+                        await Purchases.logOut();
+                      }
                     } catch (_) {}
                   }
                   await FirebaseAuth.instance.signOut();
@@ -25085,7 +25096,9 @@ class ProfileBottomSheet extends StatelessWidget {
         } catch (_) {}
         if (!kIsWeb) {
           try {
-            await Purchases.logOut();
+            if (await Purchases.isConfigured) {
+              await Purchases.logOut();
+            }
           } catch (_) {}
         }
         await FirebaseAuth.instance.signOut();
@@ -26210,6 +26223,7 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
   Future<void> _loadStorePrices() async {
     if (kIsWeb) return;
     try {
+      if (!await ensureRevenueCatConfigured()) return;
       final offerings = await Purchases.getOfferings();
       final current = offerings.current;
       if (current == null) return;
@@ -26245,6 +26259,23 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
   Future<void> _handlePurchase() async {
     setState(() => _isLoading = true);
     try {
+      // 0. S'assurer que RevenueCat est bien configuré avant d'appeler getOfferings()
+      final bool rcReady = await ensureRevenueCatConfigured();
+      if (!rcReady) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                "Service d'abonnement non configuré (clé ${Platform.isAndroid ? 'REVENUECAT_ANDROID_KEY' : 'REVENUECAT_IOS_KEY'} manquante dans .env).",
+              ),
+              backgroundColor: Colors.orange,
+              duration: const Duration(seconds: 5),
+            ),
+          );
+        }
+        return;
+      }
+
       // 1. Récupération des offres RevenueCat
       final offerings = await Purchases.getOfferings();
       final currentOffering = offerings.current;
@@ -26336,9 +26367,11 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
     try {
       bool restored = false;
       try {
-        final customerInfo = await Purchases.restorePurchases();
-        if (customerInfo.entitlements.active.isNotEmpty) {
-          restored = true;
+        if (await ensureRevenueCatConfigured()) {
+          final customerInfo = await Purchases.restorePurchases();
+          if (customerInfo.entitlements.active.isNotEmpty) {
+            restored = true;
+          }
         }
       } catch (e) {
         debugPrint("Restore purchases note: $e");

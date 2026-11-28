@@ -1,7 +1,7 @@
 /**
  * 🚀 SCRIPT D'INJECTION AUTOMATIQUE DE DONNÉES (Shop Items & Rewards)
  * Projet: walkmoney-1cdad
- * 
+ *
  * Exécution:
  *   cd functions
  *   node seed_offers.js
@@ -68,16 +68,12 @@ const shopItems = [
         description: "Profitez de tous les avantages VIP pendant 7 jours complets."
     },
     {
-        name: "Pack Rechargement 500 Lames",
-        cost_lame: 400,
-        type: "Reward",
         id: "title_eco_ambassador",
         name: "Titre de Profil Éco-Ambassadeur",
         cost_lame: 500,
         type: "Badge",
         badge_id: "eco_ambassador",
         icon: "stars",
-        description: "Bonus de 500 Lames crédité instantanément."
         description: "Affichez fièrement le titre honorifique Éco-Ambassadeur sur votre profil public."
     }
 ];
@@ -103,7 +99,6 @@ const rewardOffers = [
         title: "Carte Cadeau 10€ Decathlon",
         description: "E-carte cadeau valable sur tout le site decathlon.fr ou en magasin.",
         brand_name: "Decathlon",
-        offer_type: "freeOffer",
         offer_type: "promoCode",
         eco_cost: 3000,
         is_active: true,
@@ -124,7 +119,6 @@ const rewardOffers = [
         sort_order: 3,
         details_json: {
             partner: "Reforest'Action",
-            impact: "2 arbres plantés"
             impact: "2 arbres plantés",
             target_amount_eco: 50000,
             current_amount_eco: 0,
@@ -161,7 +155,6 @@ const rewardOffers = [
             product_name: "VTT Électrique Performance",
             product_image_url: "https://i.imgur.com/gO0A3vT.png",
             ticket_cost_eco: 500,
-            total_tickets_sold: 120,
             total_tickets_sold: 0,
             end_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
         }
@@ -183,7 +176,6 @@ const rewardOffers = [
             product_name: "Console PS5 Slim 1To",
             product_image_url: "https://i.imgur.com/gO0A3vT.png",
             ticket_cost_eco: 200,
-            total_tickets_sold: 450,
             total_tickets_sold: 0,
             end_date: new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString()
         }
@@ -204,7 +196,6 @@ const rewardOffers = [
             product_name: "Apple Watch Series 9",
             product_image_url: "https://i.imgur.com/gO0A3vT.png",
             min_bid: 100,
-            current_highest_bid: 1250,
             current_highest_bid: 0,
             end_date: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
             contest_id_ref: "CONTEST_AUCTION_AW9"
@@ -216,83 +207,70 @@ async function seedDatabase() {
     console.log("🌱 [START] Démarrage de l'injection des offres et articles...");
 
     try {
-        // 1. Injection dans `shop_items`
         // 1. Injection dans `shop_items` (idempotente avec IDs déterministes)
         console.log("\n🛒 Injection dans la collection 'shop_items'...");
         for (const item of shopItems) {
-            const docRef = db.collection('shop_items').doc();
-            const docRef = item.id
-                ? db.collection('shop_items').doc(item.id)
             const { id, ...itemPayload } = item;
             const docRef = id
                 ? db.collection('shop_items').doc(id)
                 : db.collection('shop_items').doc();
             await docRef.set({
-                ...item,
                 ...itemPayload,
                 created_at: admin.firestore.FieldValue.serverTimestamp(),
                 updated_at: admin.firestore.FieldValue.serverTimestamp()
-            });
-            }, { merge: true });
-            console.log(`  ✅ Article ajouté : "${item.name}" (ID: ${docRef.id})`);
-        }
+        }, { merge: true });
+        console.log(`  ✅ Article ajouté : "${item.name}" (ID: ${docRef.id})`);
+    }
 
-        // 2. Injection dans `rewards`
         // 2. Injection dans `rewards` (idempotente avec IDs déterministes)
         console.log("\n🎁 Injection dans la collection 'rewards'...");
-        for (const offer of rewardOffers) {
-            const docRef = db.collection('rewards').doc();
-            const { id, ...offerPayload } = offer;
-            const docRef = id
-                ? db.collection('rewards').doc(id)
-                : db.collection('rewards').doc();
-            await docRef.set({
-                ...offer,
-                ...offerPayload,
-                created_at: admin.firestore.FieldValue.serverTimestamp(),
-                updated_at: admin.firestore.FieldValue.serverTimestamp()
-            });
-            }, { merge: true });
-            console.log(`  ✅ Offre ajoutée : "${offer.title}" (ID: ${docRef.id})`);
-        }
-
-        // 3. Injection dans `contests` et `contest_state` pour les enchères
-        console.log("\n🏆 Injection des détails de l'enchère dans 'contests' & 'contest_state'...");
-        const auctionContestId = "CONTEST_AUCTION_AW9";
-        
-        await db.collection('contests').doc(auctionContestId).set({
-            product_name: "Apple Watch Series 9",
-            product_image_url: "https://i.imgur.com/gO0A3vT.png",
-            description: "Misez vos Lames et remportez la montre connectée Apple Watch Series 9 !",
-            min_bid: 100,
-            current_highest_bid: 1250,
-            current_highest_bid: 0,
-            status: "open",
-            is_active: true,
-            end_date: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-            created_at: admin.firestore.FieldValue.serverTimestamp()
-        }, { merge: true });
-
-        await db.collection('contest_state').doc(auctionContestId).set({
-            current_highest_bid: 1250,
-            highest_bid: 1250,
-            current_highest_bid: 0,
-            highest_bid: 0,
-            highest_bidder_user_id: null,
-            total_bids: 5,
-            total_bids: 0,
+    for (const offer of rewardOffers) {
+        const { id, ...offerPayload } = offer;
+        const docRef = id
+            ? db.collection('rewards').doc(id)
+            : db.collection('rewards').doc();
+        await docRef.set({
+            ...offerPayload,
+            created_at: admin.firestore.FieldValue.serverTimestamp(),
             updated_at: admin.firestore.FieldValue.serverTimestamp()
-        }, { merge: true });
+    }, { merge: true });
+    console.log(`  ✅ Offre ajoutée : "${offer.title}" (ID: ${docRef.id})`);
+}
 
-        console.log(`  ✅ Enchère initialisée dans 'contests' & 'contest_state' (ID: ${auctionContestId})`);
+// 3. Injection dans `contests` et `contest_state` pour les enchères
+console.log("\n🏆 Injection des détails de l'enchère dans 'contests' & 'contest_state'...");
+const auctionContestId = "CONTEST_AUCTION_AW9";
 
-        console.log("\n✨ [SUCCESS] Injection terminée avec succès ! Vos articles, offres et enchères sont en ligne.");
-        process.exit(0);
+
+await db.collection('contests').doc(auctionContestId).set({
+    product_name: "Apple Watch Series 9",
+    product_image_url: "https://i.imgur.com/gO0A3vT.png",
+    description: "Misez vos Lames et remportez la montre connectée Apple Watch Series 9 !",
+    min_bid: 100,
+    current_highest_bid: 0,
+    status: "open",
+    is_active: true,
+    end_date: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    created_at: admin.firestore.FieldValue.serverTimestamp()
+}, { merge: true });
+
+await db.collection('contest_state').doc(auctionContestId).set({
+    current_highest_bid: 0,
+    highest_bid: 0,
+    highest_bidder_user_id: null,
+    total_bids: 0,
+    updated_at: admin.firestore.FieldValue.serverTimestamp()
+}, { merge: true });
+
+console.log(`  ✅ Enchère initialisée dans 'contests' & 'contest_state' (ID: ${auctionContestId})`);
+
+console.log("\n✨ [SUCCESS] Injection terminée avec succès ! Vos articles, offres et enchères sont en ligne.");
+process.exit(0);
     } catch (error) {
-        console.error("\n❌ [ERROR] Échec lors de l'injection :", error.message);
-        console.error("💡 Assurez-vous d'être connecté via 'gcloud auth application-default login' ou d'avoir configuré GOOGLE_APPLICATION_CREDENTIALS.");
-        process.exit(1);
-    }
+    console.error("\n❌ [ERROR] Échec lors de l'injection :", error.message);
+    console.error("💡 Assurez-vous d'être connecté via 'gcloud auth application-default login' ou d'avoir configuré GOOGLE_APPLICATION_CREDENTIALS.");
+    process.exit(1);
+}
 }
 
 seedDatabase();
