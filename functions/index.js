@@ -505,7 +505,6 @@ exports.processReceiptOCR = onCall({ memory: '1GiB', timeoutSeconds: 120 }, asyn
     const rawStoreName = data.storeName || '';
     const storeId = (typeof data.storeId === 'string' && data.storeId.trim().length > 0) ? data.storeId.trim() : null;
     const challengeId = (typeof data.challengeId === 'string' && data.challengeId.trim().length > 0) ? data.challengeId.trim() : null;
-    const safeStoreName = rawStoreName.replace(/[^\p{L}\p{N}\s\-.'&]/gu, '').trim().substring(0, 50) || 'Commerce';
 
     if (!challengeId && !storeId) {
         throw new HttpsError('invalid-argument', 'Identifiant du magasin (storeId) requis pour le scan de ticket cashback.');
@@ -616,9 +615,6 @@ exports.processReceiptOCR = onCall({ memory: '1GiB', timeoutSeconds: 120 }, asyn
                 const userChallengeRef = admin.firestore().collection('user_challenges').doc(`${userId}_${challengeId}`);
 
                 await admin.firestore().runTransaction(async (transaction) => {
-                    const proofClaimDoc = await transaction.get(proofClaimRef);
-                    if (proofClaimDoc.exists) {
-                        throw new HttpsError('already-exists', 'Cette photo de ticket de caisse a déjà été utilisée pour un défi.');
                         const [proofClaimDoc, proofHashClaimDoc, cashbackImgDoc] = await Promise.all([
                             transaction.get(proofClaimRef),
                             transaction.get(proofHashClaimRef),
@@ -706,8 +702,7 @@ exports.processReceiptOCR = onCall({ memory: '1GiB', timeoutSeconds: 120 }, asyn
             amount: analysis.amount,
             date: analysis.date,
             storeNameFound: analysis.storeNameFound,
-            confidence: 0.95
-                    confidence: analysis.valid ? 0.95 : 0.0
+            confidence: analysis.valid ? 0.95 : 0.0
         };
 
     } catch (error) {
@@ -955,7 +950,6 @@ exports.validateTrip = onCall(async (request) => {
                 // Validation Physique Serveur
                 if (dbDurationSeconds > 0) {
                     const speedKmh = (dbDistanceMeters / 1000) / (dbDurationSeconds / 3600);
-                    const maxPhysicalSpeed = travelMode === 'bicycling' ? 70.0 : (travelMode === 'transit' ? 140.0 : 35.0);
                     const maxPhysicalSpeed = travelMode === 'bicycling' ? 70.0 : (travelMode === 'transit' ? 160.0 : 35.0);
 
                     if (speedKmh > maxPhysicalSpeed) {
@@ -1148,9 +1142,6 @@ exports.validateTrip = onCall(async (request) => {
                 });
             }
 
-            // Cooldown de 10 minutes SEULEMENT pour les validations de trajet ou de visite
-            const sourceLower = source.toLowerCase();
-            const isTripSource = !isVerifiedChallenge && (sourceLower.startsWith('trajet') || sourceLower.startsWith('visite'));
             // Cooldown de 2 minutes pour tout trajet non-défi (empêche le contournement via source arbitraire)
             const isTripSource = !isVerifiedChallenge;
 
@@ -1507,14 +1498,12 @@ exports.purchaseShopItem = onCall(async (request) => {
                 throw new HttpsError('not-found', 'Profil utilisateur introuvable.');
             }
 
-            const currentBalance = userDoc.data().lame_points || 0;
             const userData = userDoc.data() || {};
             const currentBalance = userData.lame_points || 0;
             if (currentBalance < actualCost) {
                 throw new HttpsError('failed-precondition', 'Solde de Lames insuffisant.');
             }
 
-            const newBalance = currentBalance - actualCost;
             // Vérification anti-doublon pour les badges
             if (itemType === 'Badge' || (itemId && itemId.startsWith('badge_'))) {
                 const badgeKey = itemData?.badge_id || itemId.replace('badge_', '') || 'eco_warrior';
@@ -1544,8 +1533,6 @@ exports.purchaseShopItem = onCall(async (request) => {
                 const multiplier = (!isNaN(explicitMult) && explicitMult >= 1.1 && explicitMult <= 3.0)
                     ? explicitMult
                     : ((itemId.includes('2_0') || titleLower.includes('2.0') || titleLower.includes('x2')) ? 2.0 : 1.5);
-                userUpdate.active_boost_multiplier = multiplier;
-                userUpdate.active_boost_expires_at = admin.firestore.Timestamp.fromMillis(Date.now() + 24 * 3600 * 1000);
                 const existingBoostExpMs = userData.active_boost_expires_at?.toMillis
                     ? userData.active_boost_expires_at.toMillis()
                     : 0;
@@ -1562,7 +1549,6 @@ exports.purchaseShopItem = onCall(async (request) => {
                     : 0;
                 const vipBaseMs = Math.max(Date.now(), existingVipExpMs);
                 userUpdate.is_vip = true;
-                userUpdate.vip_expires_at = admin.firestore.Timestamp.fromMillis(Date.now() + 7 * 24 * 3600 * 1000);
                 userUpdate.vip_expires_at = admin.firestore.Timestamp.fromMillis(vipBaseMs + 7 * 24 * 3600 * 1000);
                 publicProfileUpdate.is_vip = true;
             }
@@ -2704,21 +2690,14 @@ exports.processDonation = onCall(async (request) => {
             serverIsInstantApproval = isDonationCampaign || rType === 'promoCode' || rType === 'freeOffer';
 
             if (isDonationCampaign) {
-                const userAmount = parseFloat(amount);
-                const minCost = (fetchedCost !== undefined && !isNaN(parseFloat(fetchedCost)) && parseFloat(fetchedCost) > 0)
-                    ? parseFloat(fetchedCost)
                         const userAmount = Math.round(Number(amount));
                 const minCost = (fetchedCost !== undefined && !isNaN(Number(fetchedCost)) && Number(fetchedCost) > 0)
                     ? Math.round(Number(fetchedCost))
                     : 10;
-                if (isNaN(userAmount) || userAmount < minCost) {
-                    throw new HttpsError('invalid-argument', `Le montant minimum pour cette campagne est de ${minCost} Lames.`);
                     if (!Number.isFinite(userAmount) || userAmount < minCost || userAmount > 100000) {
                         throw new HttpsError('invalid-argument', `Le montant minimum pour cette campagne est de ${minCost} Lames (entier requis).`);
                     }
                     cost = userAmount;
-                } else if (fetchedCost !== undefined && fetchedCost !== null && !isNaN(parseFloat(fetchedCost))) {
-                    cost = parseFloat(fetchedCost);
                 } else if (fetchedCost !== undefined && fetchedCost !== null && !isNaN(Number(fetchedCost))) {
                     cost = Math.round(Number(fetchedCost));
                     if (cost < 0) {
@@ -2782,15 +2761,10 @@ exports.processDonation = onCall(async (request) => {
                     });
                 }
             } else {
-                const rawCost = parseFloat(amount);
-                if (isNaN(rawCost) || rawCost <= 0) {
-                    throw new HttpsError('invalid-argument', 'Montant de don invalide.');
                     const rawCost = Math.round(Number(amount));
                     if (!Number.isFinite(rawCost) || rawCost <= 0) {
                         throw new HttpsError('invalid-argument', 'Montant de don invalide (nombre entier positif requis).');
                     }
-                    if (offerId === 'plant_tree_action' && rawCost < 1000) {
-                        throw new HttpsError('invalid-argument', 'Planter un arbre nécessite au moins 1000 Lames.');
                         if (offerId === 'plant_tree_action') {
                             if (rawCost < 1000 || rawCost > 100000) {
                                 throw new HttpsError('invalid-argument', 'Planter un arbre nécessite entre 1000 et 100000 Lames.');
@@ -2809,9 +2783,6 @@ exports.processDonation = onCall(async (request) => {
                             }
                             serverOfferTitle = 'Don libre';
                             serverIsInstantApproval = true;
-                        }
-                        if (!offerId && (rawCost < 100 || rawCost > 5000)) {
-                            throw new HttpsError('invalid-argument', 'Montant de don libre invalide (minimum 100, maximum 5000 Lames).');
                         }
                         cost = rawCost;
 
@@ -2841,12 +2812,10 @@ exports.processDonation = onCall(async (request) => {
                         updated_at: admin.firestore.FieldValue.serverTimestamp()
                     });
                     transaction.set(admin.firestore().collection('public_profiles').doc(userId), {
-                        lame_points: currentLame - cost,
                         lame_points: roundLames(currentLame - cost),
                         updated_at: admin.firestore.FieldValue.serverTimestamp()
                     }, { merge: true });
 
-                    const safeOfferTitle = offerTitle || 'Offre / Don';
                     const safeOfferTitle = serverOfferTitle;
                     const contactEmail = (email && String(email).trim()) || context.auth.token.email || 'inconnu';
 
@@ -2857,7 +2826,6 @@ exports.processDonation = onCall(async (request) => {
                         is_anonymous: isAnonymous || false,
                         details: { claimed_for_lame: cost, offer_title: safeOfferTitle },
                         claimed_at: admin.firestore.FieldValue.serverTimestamp(),
-                        status: isInstantApproval ? 'approved' : 'pending',
                         status: serverIsInstantApproval ? 'approved' : 'pending',
                     });
 
@@ -2873,19 +2841,16 @@ exports.processDonation = onCall(async (request) => {
                         accountEmail: context.auth?.token?.email || null,
                         safeHtmlTitle: esc(safeOfferTitle),
                         cost,
-                        newBalance: currentLame - cost,
                         newBalance: roundLames(currentLame - cost),
                         isInstantApproval: serverIsInstantApproval,
                     };
 
-                    return { success: true, newBalance: currentLame - cost };
                     return { success: true, newBalance: roundLames(currentLame - cost) };
                 });
 
     // Notification email transactionnelle exécutée APRÈS commit de la transaction
     if (mailPayload) {
         try {
-            const { userEmail, accountEmail, safeHtmlTitle, cost, newBalance } = mailPayload;
             const { userEmail, accountEmail, safeHtmlTitle, cost, newBalance, isInstantApproval: serverApproved } = mailPayload;
             if (userEmail) {
                 await admin.firestore().collection('mail').add({
@@ -2909,7 +2874,6 @@ exports.processDonation = onCall(async (request) => {
                            <p><strong>Email compte :</strong> ${esc(accountEmail || 'Non communiqué')}</p>
                            <p><strong>Offre :</strong> ${safeHtmlTitle} (ID: ${esc(offerId || 'donation')})</p>
                            <p><strong>Points Lames dépensés :</strong> ${cost}</p>
-                           <p><strong>Statut :</strong> ${isInstantApproval ? 'Validé automatiquement' : 'En attente de validation manuelle'}</p>
                            <p><strong>Statut :</strong> ${serverApproved ? 'Validé automatiquement' : 'En attente de validation manuelle'}</p>
                            <p><strong>Nouveau solde :</strong> ${newBalance}</p>
                            <p><strong>Date :</strong> ${new Date().toISOString()}</p>`
@@ -2994,7 +2958,6 @@ exports.claimCashback = onCall(async (request) => {
     if (!context.auth) throw new HttpsError('unauthenticated', 'Non autorisé');
     await verifyEmailVerified(context);
 
-    const { storeId, receiptToken, rawText } = data;
     const { storeId, receiptToken } = data;
     const userId = context.auth.uid;
 
@@ -3042,12 +3005,6 @@ exports.claimCashback = onCall(async (request) => {
             throw new HttpsError('invalid-argument', 'Montant total invalide ou introuvable sur le ticket certifié par l\'IA.');
         }
 
-        if (!rawAmount || isNaN(rawAmount) || rawAmount <= 0) {
-            throw new HttpsError('invalid-argument', 'Montant total invalide ou introuvable sur le ticket certifié.');
-        }
-        const isCapped = rawAmount > 100.0;
-        const amount = Math.min(rawAmount, 100.0); // Plafond anti-triche 100€
-
         const isCapped = rawAmount > 100.0;
         const amount = Math.min(rawAmount, 100.0); // Plafond anti-triche 100€
         // Empreinte anti-rejeu déterministe et multi-clés (numéro de ticket + date/heure + imageHash + anti-croisement défis)
@@ -3078,27 +3035,6 @@ exports.claimCashback = onCall(async (request) => {
                 .digest('hex')
             : null;
 
-        // Empreinte anti-rejeu déterministe et robuste (ne JAMAIS utiliser receiptToken aléatoire)
-        const parsedReceiptDate = parseReceiptDate(ocrData.extracted_date);
-        const cleanDate = parsedReceiptDate
-            ? parsedReceiptDate.iso
-            : (ocrData.extracted_date || '').toString().replace(/[^0-9]/g, '');
-        const cleanTime = (ocrData.extracted_time || '').toString().replace(/[^0-9]/g, '');
-        const receiptNumber = (ocrData.extracted_receipt_number || ocrData.receipt_number || '')
-            .toString()
-            .replace(/[^a-zA-Z0-9]/g, '')
-            .toLowerCase();
-        const imageHash = (ocrData.image_hash || '').toString().trim();
-        const uniqueReceiptKey = receiptNumber
-            ? `num_${receiptNumber}`
-            : (cleanDate && cleanTime
-                ? `dt_${cleanDate}_${cleanTime}`
-                : (cleanDate
-                    ? `d_${cleanDate}`
-                    : (imageHash ? `img_${imageHash}` : `u_${userId}_nodate`)));
-        const receiptHash = crypto.createHash('sha256')
-            .update(`${storeId}_${amount.toFixed(2)}_${uniqueReceiptKey}`)
-            .digest('hex');
         // TOUTES LES LECTURES DE LA TRANSACTION SONT EFFECTUÉES EN PREMIER
         const claimRef = admin.firestore().collection('cashback_claims').doc(receiptHash);
         const claimDoc = await transaction.get(claimRef);
@@ -3106,12 +3042,6 @@ exports.claimCashback = onCall(async (request) => {
             throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été scanné et validé.');
         }
 
-        // TOUTES LES LECTURES DE LA TRANSACTION SONT EFFECTUÉES EN PREMIER
-        const claimRef = admin.firestore().collection('cashback_claims').doc(receiptHash);
-        const claimDoc = await transaction.get(claimRef);
-        if (claimDoc.exists) {
-            throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été scanné et validé.');
-        }
         const secondaryClaimRef = secondaryDtHash
             ? admin.firestore().collection('cashback_claims').doc(secondaryDtHash)
             : null;
@@ -3122,13 +3052,6 @@ exports.claimCashback = onCall(async (request) => {
             }
         }
 
-        const imageClaimRef = imageHash ? admin.firestore().collection('cashback_claims').doc(`img_${imageHash}`) : null;
-        if (imageClaimRef) {
-            const imageClaimDoc = await transaction.get(imageClaimRef);
-            if (imageClaimDoc.exists) {
-                throw new HttpsError('already-exists', 'Cette photo de ticket de caisse a déjà été utilisée.');
-            }
-        }
         const imageClaimRef = imageHash ? admin.firestore().collection('cashback_claims').doc(`img_${imageHash}`) : null;
         if (imageClaimRef) {
             const imageClaimDoc = await transaction.get(imageClaimRef);
@@ -3178,8 +3101,6 @@ exports.claimCashback = onCall(async (request) => {
             throw new HttpsError('permission-denied', 'Vous ne pouvez pas réclamer de cashback dans votre propre magasin.');
         }
 
-        // Sécurité anti-fraude : Vérification de la correspondance entre le magasin scanné (OCR) et stores/{storeId}
-        if (ocrData.store_id && String(ocrData.store_id) !== String(storeId)) {
             // Sécurité anti-fraude : Vérification stricte de la correspondance entre le magasin scanné (OCR) et stores/{storeId}
             if (!ocrData.store_id || String(ocrData.store_id) !== String(storeId)) {
                 console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] store_id OCR (${ocrData.store_id}) != storeId réclamé (${storeId}) pour ${userId}`);
@@ -3189,10 +3110,6 @@ exports.claimCashback = onCall(async (request) => {
             const normOcrStore = normalizeStoreName(ocrData.store_name);
             const normOcrFound = normalizeStoreName(ocrData.store_name_found);
             const namesMatch = (a, b) => a.length >= 2 && b.length >= 2 && (a === b || a.includes(b) || b.includes(a));
-            if (normTargetStore.length >= 2) {
-                const matchesExpected = namesMatch(normTargetStore, normOcrStore) || namesMatch(normTargetStore, normOcrFound);
-                if (!matchesExpected) {
-                    console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] Magasin OCR ("${ocrData.store_name}" / "${ocrData.store_name_found}") != magasin "${storeData.name}" (${storeId}) pour ${userId}`);
                     if (normTargetStore.length >= 2 && normOcrFound.length >= 2) {
                         if (!namesMatch(normTargetStore, normOcrFound)) {
                             console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] Magasin détecté par l'IA ("${ocrData.store_name_found}") != magasin "${storeData.name}" (${storeId}) pour ${userId}`);
@@ -3202,8 +3119,6 @@ exports.claimCashback = onCall(async (request) => {
 
                     let storeUpdates = {};
 
-                    // 1. Calcul des taux (Le serveur récupère les vraies données)
-                    let baseRate = (storeData.cashback_rate || 0.05) * 100.0;
                     // 1. Calcul des taux (Le serveur récupère les vraies données avec plafonds de sécurité)
                     const rawBaseRateFraction = Math.min(0.25, Math.max(0.0, Number(storeData.cashback_rate || 0.05)));
                     let baseRate = rawBaseRateFraction * 100.0;
@@ -3227,8 +3142,6 @@ exports.claimCashback = onCall(async (request) => {
                     const rules = storeData.loyalty_rules || [];
                     for (const rule of rules) {
                         const reached = rule.type === 'visit' ? storeProgress.visits >= rule.threshold : storeProgress.spend >= rule.threshold;
-                        if (reached && rule.rewardPercent > loyaltyDiscount) {
-                            loyaltyDiscount = rule.rewardPercent;
                             const safeRewardPct = Math.min(15.0, Math.max(0.0, Number(rule.rewardPercent) || 0));
                             if (reached && safeRewardPct > loyaltyDiscount) {
                                 loyaltyDiscount = safeRewardPct;
@@ -3236,7 +3149,6 @@ exports.claimCashback = onCall(async (request) => {
                             }
                         }
 
-                        const totalRate = baseRate + boostAddon + loyaltyDiscount;
                         const totalRate = Math.min(35.0, baseRate + boostAddon + loyaltyDiscount);
                         const cashbackAmount = amount * (totalRate / 100.0);
                         const commissionCentsToReport = Math.round(cashbackAmount * 100);
@@ -3564,7 +3476,6 @@ exports.createRewardOffer = onCall(async (request) => {
             newOfferData.status = data.status || 'open';
             const resolvedSubType = details_json?.type || (offer_type === 'auction' ? 'auction' : (offer_type === 'raffle' ? 'raffle' : undefined));
             newOfferData.details_json = Object.assign({}, newOfferData.details_json || {}, {
-                contest_id_ref: details_json?.contest_id_ref || newOfferRef.id
                         contest_id_ref: details_json?.contest_id_ref || newOfferRef.id,
                 ...(resolvedSubType ? { type: resolvedSubType } : {})
             });
@@ -4096,304 +4007,224 @@ exports.closeExpiredAuctionsAndRaffles = onSchedule('every 15 minutes', async (e
     console.log("🚀 [SCHEDULED] Vérification des enchères et loteries expirées...");
 
     try {
-        // 1. Clôture des enchères (rewards et contests de type 'auction')
-        const openAuctions = await admin.firestore().collection('rewards')
         // Requête unique pour toutes les offres ouvertes (enchères + loteries)
         const openRewards = await admin.firestore().collection('rewards')
             .where('status', '==', 'open')
             .get();
 
-        for (const doc of openAuctions.docs) {
-            for (const doc of openRewards.docs) {
-                const data = doc.data();
-                const isAuction = data.offer_type === 'auction' || data.type === 'auction' || data.details_json?.type === 'auction';
-                if (!isAuction) continue;
-                const isRaffle = !isAuction && (data.offer_type === 'raffle' || data.type === 'raffle' || data.details_json?.type === 'raffle');
-                if (!isAuction && !isRaffle) continue;
+        for (const doc of openRewards.docs) {
+            const data = doc.data();
+            const isAuction = data.offer_type === 'auction' || data.type === 'auction' || data.details_json?.type === 'auction';
+            const isRaffle = !isAuction && (data.offer_type === 'raffle' || data.type === 'raffle' || data.details_json?.type === 'raffle');
+            if (!isAuction && !isRaffle) continue;
 
-                const rawEndDate = data.end_date || data.details_json?.end_date;
-                let isExpired = false;
-                if (rawEndDate) {
-                    const endMillis = typeof rawEndDate.toMillis === 'function' ? rawEndDate.toMillis() : new Date(rawEndDate).getTime();
-                    if (!isNaN(endMillis) && endMillis <= Date.now()) {
-                        isExpired = true;
-                    }
+            const rawEndDate = data.end_date || data.details_json?.end_date;
+            let isExpired = false;
+            if (rawEndDate) {
+                const endMillis = typeof rawEndDate.toMillis === 'function' ? rawEndDate.toMillis() : new Date(rawEndDate).getTime();
+                if (!isNaN(endMillis) && endMillis <= Date.now()) {
+                    isExpired = true;
                 }
-                if (!isExpired) continue;
+            }
+            if (!isExpired) continue;
 
-                if (isExpired) {
-                    const contestStateRef = admin.firestore().collection('contest_state').doc(doc.id);
-                    const stateDoc = await contestStateRef.get();
+            // Résolution canonique de l'ID de concours (aligné avec AuctionScreen / placeBid)
+            const contestId = data.details_json?.contest_id_ref || doc.id;
+
+            if (isAuction) {
+                const contestStateRef = admin.firestore().collection('contest_state').doc(contestId);
+                const contestDocRef = admin.firestore().collection('contests').doc(contestId);
+
+                const txResult = await admin.firestore().runTransaction(async (transaction) => {
+                    const freshDoc = await transaction.get(doc.ref);
+                    if (!freshDoc.exists || freshDoc.data()?.status !== 'open') {
+                        return { alreadyClosed: true };
+                    }
+                    const [stateDoc, contestSnap] = await Promise.all([
+                        transaction.get(contestStateRef),
+                        transaction.get(contestDocRef)
+                    ]);
                     const stateData = stateDoc.exists ? stateDoc.data() : {};
-                    const winnerId = stateData.highest_bidder_user_id || data.highest_bidder_user_id;
+                    const winnerId = stateData.highest_bidder_user_id || data.highest_bidder_user_id || null;
                     const winningBid = stateData.highest_bid || data.current_highest_bid || 0;
-                    // Résolution canonique de l'ID de concours (aligné avec AuctionScreen / placeBid)
-                    const contestId = data.details_json?.contest_id_ref || doc.id;
 
-                    await doc.ref.update({
+                    transaction.update(doc.ref, {
                         status: 'completed',
                         is_active: false,
-                        winner_user_id: winnerId || null,
+                        winner_user_id: winnerId,
                         winning_bid: winningBid,
                         closed_at: admin.firestore.FieldValue.serverTimestamp()
                     });
-                    const contestDocRef = admin.firestore().collection('contests').doc(doc.id);
-                    const contestSnap = await contestDocRef.get();
                     if (contestSnap.exists) {
-                        await contestDocRef.update({
-                            if(isAuction) {
-                                const contestStateRef = admin.firestore().collection('contest_state').doc(contestId);
-                                const contestDocRef = admin.firestore().collection('contests').doc(contestId);
+                        transaction.update(contestDocRef, {
+                            status: 'completed',
+                            is_active: false,
+                            winner_user_id: winnerId,
+                            winning_bid: winningBid,
+                            closed_at: admin.firestore.FieldValue.serverTimestamp()
+                        });
+                    }
+                    if (winnerId) {
+                        const claimRef = admin.firestore().collection('user_claimed_offers').doc();
+                        transaction.set(claimRef, {
+                            user_id: winnerId,
+                            reward_id: doc.id,
+                            details: { offer_title: data.title || data.product_name || 'Enchère WalkMoney', winning_bid: winningBid },
+                            claimed_at: admin.firestore.FieldValue.serverTimestamp(),
+                            status: 'approved'
+                        });
+                    }
+                    return { alreadyClosed: false, winnerId, winningBid };
+                });
 
-                                const txResult = await admin.firestore().runTransaction(async (transaction) => {
-                                    const freshDoc = await transaction.get(doc.ref);
-                                    if (!freshDoc.exists || freshDoc.data()?.status !== 'open') {
-                                        return { alreadyClosed: true };
-                                    }
-                                    const [stateDoc, contestSnap] = await Promise.all([
-                                        transaction.get(contestStateRef),
-                                        transaction.get(contestDocRef)
-                                    ]);
-                                    const stateData = stateDoc.exists ? stateDoc.data() : {};
-                                    const winnerId = stateData.highest_bidder_user_id || data.highest_bidder_user_id || null;
-                                    const winningBid = stateData.highest_bid || data.current_highest_bid || 0;
+                if (txResult.alreadyClosed) continue;
+                const { winnerId, winningBid } = txResult;
 
-                                    transaction.update(doc.ref, {
-                                        status: 'completed',
-                                        is_active: false,
-                                        winner_user_id: winnerId || null,
-                                        winner_user_id: winnerId,
-                                        winning_bid: winningBid,
-                                        closed_at: admin.firestore.FieldValue.serverTimestamp()
-                                    });
-                                }
-                            if (contestSnap.exists) {
-                                    transaction.update(contestDocRef, {
-                                        status: 'completed',
-                                        is_active: false,
-                                        winner_user_id: winnerId,
-                                        winning_bid: winningBid,
-                                        closed_at: admin.firestore.FieldValue.serverTimestamp()
-                                    });
-                                }
-                                if (winnerId) {
-                                    const claimRef = admin.firestore().collection('user_claimed_offers').doc();
-                                    transaction.set(claimRef, {
-                                        user_id: winnerId,
-                                        reward_id: doc.id,
-                                        details: { offer_title: data.title || data.product_name || 'Enchère WalkMoney', winning_bid: winningBid },
-                                        claimed_at: admin.firestore.FieldValue.serverTimestamp(),
-                                        status: 'approved'
-                                    });
-                                }
-                                return { alreadyClosed: false, winnerId, winningBid };
-                            });
+                if (winnerId) {
+                    const winnerDoc = await admin.firestore().collection('users').doc(winnerId).get();
+                    const winnerEmail = winnerDoc.exists ? winnerDoc.data()?.email : null;
+                    const safeTitle = esc(data.title || data.product_name || 'Enchère');
+                    if (winnerEmail) {
+                        await admin.firestore().collection('mail').add({
+                            to: winnerEmail,
+                            message: {
+                                subject: '🏆 Félicitations, vous avez remporté l\'enchère WalkMoney !',
+                                html: `<p>Félicitations ! Vous avez remporté l'enchère pour <strong>${safeTitle}</strong> avec une mise de <strong>${winningBid} Lames</strong>.</p>`
+                            },
+                            created_at: admin.firestore.FieldValue.serverTimestamp()
+                        });
+                    }
 
-                        if (txResult.alreadyClosed) continue;
-                        const { winnerId, winningBid } = txResult;
+                    await admin.firestore().collection('mail').add({
+                        to: 'support.parrel@gmail.com',
+                        message: {
+                            subject: `🏆 [WalkMoney Concours] Enchère remportée : ${safeTitle}`,
+                            html: `<h2>Enchère clôturée avec succès</h2>
+                           <p><strong>Identifiant de l'offre :</strong> ${esc(doc.id)}</p>
+                           <p><strong>Produit / Titre :</strong> ${safeTitle}</p>
+                           <p><strong>Gagnant (UID) :</strong> ${esc(winnerId)}</p>
+                           <p><strong>Email Gagnant :</strong> ${esc(winnerEmail || 'Non communiqué')}</p>
+                           <p><strong>Mise finale gagnante :</strong> ${winningBid} Lames</p>
+                           <p><strong>Date de clôture :</strong> ${new Date().toISOString()}</p>`
+                        },
+                        created_at: admin.firestore.FieldValue.serverTimestamp()
+                    });
 
-                        if (winnerId) {
-                            await admin.firestore().collection('user_claimed_offers').add({
-                                user_id: winnerId,
-                                reward_id: doc.id,
-                                details: { offer_title: data.title || data.product_name || 'Enchère WalkMoney', winning_bid: winningBid },
-                                claimed_at: admin.firestore.FieldValue.serverTimestamp(),
-                                status: 'approved'
-                            });
+                    await sendNotification(
+                        winnerId,
+                        "🏆 Enchère remportée !",
+                        `Félicitations ! Vous avez remporté l'enchère pour : ${data.title || data.product_name || 'Enchère'} avec ${winningBid} Lames.`,
+                        { type: 'auction_won', reward_id: doc.id }
+                    );
+                }
+                console.log(`✅ Enchère ${doc.id} (contestId: ${contestId}) clôturée avec succès. Gagnant : ${winnerId}`);
+            } else if (isRaffle) {
+                const entriesSnap = await admin.firestore().collection('contest_entries')
+                    .where('contest_id', '==', contestId)
+                    .get();
 
-                            // Email de confirmation au gagnant
-                            const winnerDoc = await admin.firestore().collection('users').doc(winnerId).get();
-                            const winnerEmail = winnerDoc.exists ? winnerDoc.data()?.email : null;
-                            const safeTitle = esc(data.title || data.product_name || 'Enchère');
-                            if (winnerEmail) {
-                                await admin.firestore().collection('mail').add({
-                                    to: winnerEmail,
-                                    message: {
-                                        subject: '🏆 Félicitations, vous avez remporté l\'enchère WalkMoney !',
-                                        html: `<p>Félicitations ! Vous avez remporté l'enchère pour <strong>${safeTitle}</strong> avec une mise de <strong>${winningBid} Lames</strong>.</p>`
-                                    },
-                                    created_at: admin.firestore.FieldValue.serverTimestamp()
-                                });
-                            }
-
-                            // 📧 Notification administrateur à support.parrel@gmail.com
-                            await admin.firestore().collection('mail').add({
-                                to: 'support.parrel@gmail.com',
-                                message: {
-                                    subject: `🏆 [WalkMoney Concours] Enchère remportée : ${safeTitle}`,
-                                    html: `<h2>Enchère clôturée avec succès</h2>
-                                   <p><strong>Identifiant de l'offre :</strong> ${esc(doc.id)}</p>
-                                   <p><strong>Produit / Titre :</strong> ${safeTitle}</p>
-                                   <p><strong>Gagnant (UID) :</strong> ${esc(winnerId)}</p>
-                                   <p><strong>Email Gagnant :</strong> ${esc(winnerEmail || 'Non communiqué')}</p>
-                                   <p><strong>Mise finale gagnante :</strong> ${winningBid} Lames</p>
-                                   <p><strong>Date de clôture :</strong> ${new Date().toISOString()}</p>`
-                                },
-                                created_at: admin.firestore.FieldValue.serverTimestamp()
-                            });
-
-                            await sendNotification(
-                                winnerId,
-                                "🏆 Enchère remportée !",
-                                `Félicitations ! Vous avez remporté l'enchère pour : ${data.title || data.product_name || 'Enchère'} avec ${winningBid} Lames.`,
-                                { type: 'auction_won', reward_id: doc.id }
-                            );
+                let winnerId = null;
+                let totalTickets = 0;
+                if (!entriesSnap.empty) {
+                    for (const entryDoc of entriesSnap.docs) {
+                        const ed = entryDoc.data();
+                        const cnt = Math.max(1, Number(ed.submission_data?.ticket_count ?? ed.ticket_count ?? 1));
+                        totalTickets += cnt;
+                    }
+                    const winningTicket = crypto.randomInt(0, totalTickets);
+                    let acc = 0;
+                    for (const entryDoc of entriesSnap.docs) {
+                        const ed = entryDoc.data();
+                        const cnt = Math.max(1, Number(ed.submission_data?.ticket_count ?? ed.ticket_count ?? 1));
+                        acc += cnt;
+                        if (winningTicket < acc) {
+                            winnerId = ed.user_id;
+                            break;
                         }
-                        console.log(`✅ Enchère ${doc.id} clôturée avec succès. Gagnant : ${winnerId}`);
                     }
                 }
 
-                // 2. Tirage au sort des loteries (raffles)
-                const openRaffles = await admin.firestore().collection('rewards')
-                    .where('status', '==', 'open')
-                    .get();
-
-                for (const doc of openRaffles.docs) {
-                    const data = doc.data();
-                    const isRaffle = data.offer_type === 'raffle' || data.type === 'raffle' || data.details_json?.type === 'raffle';
-                    if (!isRaffle) continue;
-
-                    const rawEndDate = data.end_date || data.details_json?.end_date;
-                    let isExpired = false;
-                    if (rawEndDate) {
-                        const endMillis = typeof rawEndDate.toMillis === 'function' ? rawEndDate.toMillis() : new Date(rawEndDate).getTime();
-                        if (!isNaN(endMillis) && endMillis <= Date.now()) {
-                            isExpired = true;
-                        }
+                const raffleContestRef = admin.firestore().collection('contests').doc(contestId);
+                const txResult = await admin.firestore().runTransaction(async (transaction) => {
+                    const freshDoc = await transaction.get(doc.ref);
+                    if (!freshDoc.exists || freshDoc.data()?.status !== 'open') {
+                        return { alreadyClosed: true };
                     }
-
-                    if (isExpired) {
-                        console.log(`✅ Enchère ${doc.id} (contestId: ${contestId}) clôturée avec succès. Gagnant : ${winnerId}`);
-                    } else if (isRaffle) {
-                        const entriesSnap = await admin.firestore().collection('contest_entries')
-                            .where('contest_id', '==', doc.id)
-                            .where('contest_id', '==', contestId)
-                            .get();
-
-                        let winnerId = null;
-                        let totalTickets = 0;
-                        if (!entriesSnap.empty) {
-                            for (const entryDoc of entriesSnap.docs) {
-                                const ed = entryDoc.data();
-                                const cnt = Math.max(1, Number(ed.submission_data?.ticket_count ?? ed.ticket_count ?? 1));
-                                totalTickets += cnt;
-                            }
-                            const crypto = require('crypto');
-                            const winningTicket = crypto.randomInt(0, totalTickets);
-                            let acc = 0;
-                            for (const entryDoc of entriesSnap.docs) {
-                                const ed = entryDoc.data();
-                                const cnt = Math.max(1, Number(ed.submission_data?.ticket_count ?? ed.ticket_count ?? 1));
-                                acc += cnt;
-                                if (winningTicket < acc) {
-                                    winnerId = ed.user_id;
-                                    break;
-                                }
-                            }
-                        }
-
-                        await doc.ref.update({
+                    const raffleContestSnap = await transaction.get(raffleContestRef);
+                    transaction.update(doc.ref, {
+                        status: 'completed',
+                        is_active: false,
+                        winner_user_id: winnerId || null,
+                        closed_at: admin.firestore.FieldValue.serverTimestamp()
+                    });
+                    if (raffleContestSnap.exists) {
+                        transaction.update(raffleContestRef, {
                             status: 'completed',
                             is_active: false,
                             winner_user_id: winnerId || null,
                             closed_at: admin.firestore.FieldValue.serverTimestamp()
                         });
-                        const raffleContestRef = admin.firestore().collection('contests').doc(doc.id);
-                        const raffleContestSnap = await raffleContestRef.get();
-                        if (raffleContestSnap.exists) {
-                            await raffleContestRef.update({
-                                const raffleContestRef = admin.firestore().collection('contests').doc(contestId);
-                                const txResult = await admin.firestore().runTransaction(async (transaction) => {
-                                    const freshDoc = await transaction.get(doc.ref);
-                                    if (!freshDoc.exists || freshDoc.data()?.status !== 'open') {
-                                        return { alreadyClosed: true };
-                                    }
-                                    const raffleContestSnap = await transaction.get(raffleContestRef);
-                                    transaction.update(doc.ref, {
-                                        status: 'completed',
-                                        is_active: false,
-                                        winner_user_id: winnerId || null,
-                                        closed_at: admin.firestore.FieldValue.serverTimestamp()
-                                    });
-                                }
-                            if(raffleContestSnap.exists) {
-                                transaction.update(raffleContestRef, {
-                                    status: 'completed',
-                                    is_active: false,
-                                    winner_user_id: winnerId || null,
-                                    closed_at: admin.firestore.FieldValue.serverTimestamp()
-                                });
-                            }
-                            if (winnerId) {
-                                const claimRef = admin.firestore().collection('user_claimed_offers').doc();
-                                transaction.set(claimRef, {
-                                    user_id: winnerId,
-                                    reward_id: doc.id,
-                                    details: { offer_title: data.title || 'Loterie WalkMoney' },
-                                    claimed_at: admin.firestore.FieldValue.serverTimestamp(),
-                                    status: 'approved'
-                                });
-                            }
-                            return { alreadyClosed: false };
-                        });
-
-if (txResult.alreadyClosed) continue;
-
-if (winnerId) {
-    await admin.firestore().collection('user_claimed_offers').add({
-        user_id: winnerId,
-        reward_id: doc.id,
-        details: { offer_title: data.title || 'Loterie WalkMoney' },
-        claimed_at: admin.firestore.FieldValue.serverTimestamp(),
-        status: 'approved'
-    });
-
-    const winnerDoc = await admin.firestore().collection('users').doc(winnerId).get();
-    const winnerEmail = winnerDoc.exists ? winnerDoc.data()?.email : null;
-    const safeTitle = esc(data.title || 'Loterie WalkMoney');
-    if (winnerEmail) {
-        await admin.firestore().collection('mail').add({
-            to: winnerEmail,
-            message: {
-                subject: '🎉 Félicitations, vous avez gagné le tirage au sort WalkMoney !',
-                html: `<p>Félicitations ! Vous avez été tiré(e) au sort pour le lot : <strong>${safeTitle}</strong>.</p>`
-            },
-            created_at: admin.firestore.FieldValue.serverTimestamp()
-        });
-    }
-
-    // 📧 Notification administrateur à support.parrel@gmail.com
-    await admin.firestore().collection('mail').add({
-        to: 'support.parrel@gmail.com',
-        message: {
-            subject: `🎉 [WalkMoney Concours] Tirage au sort gagnant : ${safeTitle}`,
-            html: `<h2>Tirage au sort clôturé</h2>
-                                   <p><strong>Identifiant du concours :</strong> ${esc(doc.id)}</p>
-                                   <p><strong>Lot :</strong> ${safeTitle}</p>
-                                   <p><strong>Gagnant (UID) :</strong> ${esc(winnerId)}</p>
-                                   <p><strong>Email Gagnant :</strong> ${esc(winnerEmail || 'Non communiqué')}</p>
-                                   <p><strong>Nombre total de tickets en jeu :</strong> ${totalTickets}</p>
-                                   <p><strong>Date de tirage :</strong> ${new Date().toISOString()}</p>`
-        },
-        created_at: admin.firestore.FieldValue.serverTimestamp()
-    });
-
-    await sendNotification(
-        winnerId,
-        "🎉 Tirage au sort gagnant !",
-        `Félicitations ! Vous avez été tiré(e) au sort pour le lot : ${data.title || 'Loterie WalkMoney'} !`,
-        { type: 'raffle_won', reward_id: doc.id }
-    );
-}
-console.log(`✅ Loterie ${doc.id} tirée au sort. Gagnant : ${winnerId}`);
-console.log(`✅ Loterie ${doc.id} (contestId: ${contestId}) tirée au sort. Gagnant : ${winnerId}`);
                     }
+                    if (winnerId) {
+                        const claimRef = admin.firestore().collection('user_claimed_offers').doc();
+                        transaction.set(claimRef, {
+                            user_id: winnerId,
+                            reward_id: doc.id,
+                            details: { offer_title: data.title || 'Loterie WalkMoney' },
+                            claimed_at: admin.firestore.FieldValue.serverTimestamp(),
+                            status: 'approved'
+                        });
+                    }
+                    return { alreadyClosed: false };
+                });
+
+                if (txResult.alreadyClosed) continue;
+
+                if (winnerId) {
+                    const winnerDoc = await admin.firestore().collection('users').doc(winnerId).get();
+                    const winnerEmail = winnerDoc.exists ? winnerDoc.data()?.email : null;
+                    const safeTitle = esc(data.title || 'Loterie WalkMoney');
+                    if (winnerEmail) {
+                        await admin.firestore().collection('mail').add({
+                            to: winnerEmail,
+                            message: {
+                                subject: '🎉 Félicitations, vous avez gagné le tirage au sort WalkMoney !',
+                                html: `<p>Félicitations ! Vous avez été tiré(e) au sort pour le lot : <strong>${safeTitle}</strong>.</p>`
+                            },
+                            created_at: admin.firestore.FieldValue.serverTimestamp()
+                        });
+                    }
+
+                    await admin.firestore().collection('mail').add({
+                        to: 'support.parrel@gmail.com',
+                        message: {
+                            subject: `🎉 [WalkMoney Concours] Tirage au sort gagnant : ${safeTitle}`,
+                            html: `<h2>Tirage au sort clôturé</h2>
+                           <p><strong>Identifiant du concours :</strong> ${esc(doc.id)}</p>
+                           <p><strong>Lot :</strong> ${safeTitle}</p>
+                           <p><strong>Gagnant (UID) :</strong> ${esc(winnerId)}</p>
+                           <p><strong>Email Gagnant :</strong> ${esc(winnerEmail || 'Non communiqué')}</p>
+                           <p><strong>Nombre total de tickets en jeu :</strong> ${totalTickets}</p>
+                           <p><strong>Date de tirage :</strong> ${new Date().toISOString()}</p>`
+                        },
+                        created_at: admin.firestore.FieldValue.serverTimestamp()
+                    });
+
+                    await sendNotification(
+                        winnerId,
+                        "🎉 Tirage au sort gagnant !",
+                        `Félicitations ! Vous avez été tiré(e) au sort pour le lot : ${data.title || 'Loterie WalkMoney'} !`,
+                        { type: 'raffle_won', reward_id: doc.id }
+                    );
                 }
-            } catch (e) {
-    console.error("❌ Erreur closeExpiredAuctionsAndRaffles :", e);
-}
-return null;
-        });
+                console.log(`✅ Loterie ${doc.id} (contestId: ${contestId}) tirée au sort. Gagnant : ${winnerId}`);
+            }
+        }
+    } catch (e) {
+        console.error("❌ Erreur closeExpiredAuctionsAndRaffles :", e);
+    }
+    return null;
+});
 
 // ============================================================================
 // 👥 GESTION SÉCURISÉE DES AMIS (Item 61)
@@ -4955,7 +4786,6 @@ exports.onClaimedOfferRejected = onDocumentUpdated('user_claimed_offers/{claimId
             const rewardDoc = rewardRef ? await transaction.get(rewardRef) : null;
 
             const currentLamePoints = Number(userDoc.data()?.lame_points || 0);
-            const newLamePoints = currentLamePoints + cost;
             const newLamePoints = roundLames(currentLamePoints + cost);
 
             transaction.update(userRef, {
