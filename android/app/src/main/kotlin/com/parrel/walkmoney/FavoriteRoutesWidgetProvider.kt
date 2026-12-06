@@ -47,6 +47,7 @@ class FavoriteRoutesWidgetProvider : AppWidgetProvider() {
         private val NAME_IDS = intArrayOf(R.id.route_name_1, R.id.route_name_2, R.id.route_name_3)
         private val DEST_IDS = intArrayOf(R.id.route_dest_1, R.id.route_dest_2, R.id.route_dest_3)
         private val ICON_IDS = intArrayOf(R.id.route_icon_1, R.id.route_icon_2, R.id.route_icon_3)
+        private val TRANSPORT_BAR_IDS = intArrayOf(R.id.transport_bar_1, R.id.transport_bar_2, R.id.transport_bar_3)
 
         // IDs des boutons de transport par ligne (pour le clic direct)
         private val WALK_BTN_IDS = intArrayOf(R.id.transport_walk_1, R.id.transport_walk_2, R.id.transport_walk_3)
@@ -58,18 +59,20 @@ class FavoriteRoutesWidgetProvider : AppWidgetProvider() {
             val favoriteRoutes = getFavoriteRoutes(context)
             val count = minOf(favoriteRoutes.length(), 3)
 
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val openPendingIntent = PendingIntent.getActivity(
+                context, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            views.setOnClickPendingIntent(R.id.widget_header, openPendingIntent)
+
             if (count == 0) {
                 views.setViewVisibility(ROW_IDS[0], View.VISIBLE)
+                views.setViewVisibility(TRANSPORT_BAR_IDS[0], View.GONE)
                 views.setTextViewText(NAME_IDS[0], "Aucun trajet favori")
-                views.setTextViewText(DEST_IDS[0], "Ajoutez-en dans l'app")
-                
-                // Clic par défaut sur toute la ligne pour ouvrir l'app
-                val openIntent = Intent(context, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                }
-                views.setOnClickPendingIntent(ROW_IDS[0], PendingIntent.getActivity(
-                    context, 0, openIntent, PendingIntent.FLAG_IMMUTABLE
-                ))
+                views.setTextViewText(DEST_IDS[0], "Appuyez pour ajouter vos trajets dans l'app")
+                views.setOnClickPendingIntent(ROW_IDS[0], openPendingIntent)
 
                 views.setViewVisibility(ROW_IDS[1], View.GONE)
                 views.setViewVisibility(ROW_IDS[2], View.GONE)
@@ -80,8 +83,9 @@ class FavoriteRoutesWidgetProvider : AppWidgetProvider() {
                             val route = favoriteRoutes.getJSONObject(i)
                             val name = route.optString("name", "Trajet ${i+1}")
                             val address = route.optString("address", route.optString("destination", "Destination"))
-                            
+
                             views.setViewVisibility(ROW_IDS[i], View.VISIBLE)
+                            views.setViewVisibility(TRANSPORT_BAR_IDS[i], View.VISIBLE)
                             views.setTextViewText(NAME_IDS[i], name)
                             views.setTextViewText(DEST_IDS[i], address)
 

@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:firebase_auth/firebase_auth.dart' as fb_auth;
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
@@ -374,32 +373,41 @@ class AuthController extends GetxController {
     }
   }
 
-  Future<void> sendPasswordReset(String email) async {
+  Future<bool> sendPasswordReset(String email) async {
     final l10n = currentL10n;
     final trimmedEmail = email.trim();
     if (trimmedEmail.isEmpty) {
-      Get.snackbar(
-        l10n.emailRequired,
-        l10n.enterEmailForReset,
-        backgroundColor: Colors.orange,
-        colorText: Colors.white,
-      );
-      return;
+      if (Get.overlayContext != null) {
+        Get.snackbar(
+          l10n.emailRequired,
+          l10n.enterEmailForReset,
+          backgroundColor: Colors.orange,
+          colorText: Colors.white,
+        );
+      }
+      return false;
+    }
+
+    final emailRegex = RegExp(
+        r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$");
+    if (!emailRegex.hasMatch(trimmedEmail)) {
+      if (Get.overlayContext != null) {
+        Get.snackbar(
+          l10n.error,
+          l10n.invalidEmail,
+          backgroundColor: Colors.red,
+          colorText: Colors.white,
+        );
+      }
+      return false;
     }
 
     try {
+      final langCode = Get.locale?.languageCode ?? 'fr';
+      await fb_auth.FirebaseAuth.instance.setLanguageCode(langCode);
       await fb_auth.FirebaseAuth.instance
           .sendPasswordResetEmail(email: trimmedEmail);
-      Get.snackbar(
-        l10n.emailSent,
-        "${'resetEmailSentDetail'.tr} ($trimmedEmail)",
-        backgroundColor: Colors.green,
-        colorText: Colors.white,
-        duration: const Duration(seconds: 5),
-      );
-    } on fb_auth.FirebaseAuthException catch (e) {
-      if (e.code == 'user-not-found') {
-        // Protection anti-énumération de comptes
+      if (Get.overlayContext != null) {
         Get.snackbar(
           l10n.emailSent,
           "${'resetEmailSentDetail'.tr} ($trimmedEmail)",
@@ -407,7 +415,21 @@ class AuthController extends GetxController {
           colorText: Colors.white,
           duration: const Duration(seconds: 5),
         );
-        return;
+      }
+      return true;
+    } on fb_auth.FirebaseAuthException catch (e) {
+      if (e.code == 'user-not-found') {
+        // Protection anti-énumération de comptes
+        if (Get.overlayContext != null) {
+          Get.snackbar(
+            l10n.emailSent,
+            "${'resetEmailSentDetail'.tr} ($trimmedEmail)",
+            backgroundColor: Colors.green,
+            colorText: Colors.white,
+            duration: const Duration(seconds: 5),
+          );
+        }
+        return true;
       }
       String msg = l10n.authError;
       if (e.code == 'invalid-email') {
@@ -415,11 +437,17 @@ class AuthController extends GetxController {
       } else {
         msg = e.message ?? msg;
       }
-      Get.snackbar(l10n.error, msg,
-          backgroundColor: Colors.red, colorText: Colors.white);
+      if (Get.overlayContext != null) {
+        Get.snackbar(l10n.error, msg,
+            backgroundColor: Colors.red, colorText: Colors.white);
+      }
+      return false;
     } catch (e) {
-      Get.snackbar(l10n.error, '$e',
-          backgroundColor: Colors.red, colorText: Colors.white);
+      if (Get.overlayContext != null) {
+        Get.snackbar(l10n.error, '$e',
+            backgroundColor: Colors.red, colorText: Colors.white);
+      }
+      return false;
     }
   }
 }
@@ -788,61 +816,16 @@ class AuthScreen extends StatelessWidget {
                             alignment: Alignment.centerRight,
                             child: TextButton(
                               onPressed: () {
-                                final resetEmailController =
-                                    TextEditingController(
-                                  text: authController.emailController.text
-                                      .trim(),
-                                );
-
                                 showDialog(
                                   context: context,
-                                  builder: (ctx) => AlertDialog(
-                                    title: Text('forgotPassword'.tr),
-                                    content: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          'enterEmailForResetInstructions'.tr,
-                                          style: const TextStyle(fontSize: 14),
-                                        ),
-                                        const SizedBox(height: 12),
-                                        TextField(
-                                          controller: resetEmailController,
-                                          keyboardType:
-                                              TextInputType.emailAddress,
-                                          decoration: InputDecoration(
-                                            labelText: l10n.email,
-                                            border: const OutlineInputBorder(),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    actions: [
-                                      TextButton(
-                                        onPressed: () => Navigator.pop(ctx),
-                                        child: Text('cancel'.tr),
-                                      ),
-                                      ElevatedButton(
-                                        style: ElevatedButton.styleFrom(
-                                            backgroundColor: primaryGreen),
-                                        onPressed: () async {
-                                          final email =
-                                              resetEmailController.text.trim();
-                                          if (email.isEmpty) return;
-
-                                          Navigator.pop(ctx);
-                                          await authController
-                                              .sendPasswordReset(email);
-                                        },
-                                        child: Text('sendResetLink'.tr),
-                                      ),
-                                    ],
+                                  builder: (ctx) => _ForgotPasswordDialog(
+                                    initialEmail: authController
+                                        .emailController.text
+                                        .trim(),
+                                    onSendReset: (email) => authController
+                                        .sendPasswordReset(email),
                                   ),
-                                ).whenComplete(() {
-                                  resetEmailController.dispose();
-                                });
+                                );
                               },
                               child: Text(
                                 l10n.forgotPassword,
@@ -967,6 +950,122 @@ class AuthScreen extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _ForgotPasswordDialog extends StatefulWidget {
+  final String initialEmail;
+  final Future<bool> Function(String email) onSendReset;
+
+  const _ForgotPasswordDialog({
+    required this.initialEmail,
+    required this.onSendReset,
+  });
+
+  @override
+  State<_ForgotPasswordDialog> createState() => _ForgotPasswordDialogState();
+}
+
+class _ForgotPasswordDialogState extends State<_ForgotPasswordDialog> {
+  late final TextEditingController _emailController;
+  String? _errorText;
+  bool _isSending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _emailController = TextEditingController(text: widget.initialEmail);
+  }
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final l10n = context.tr;
+    final email = _emailController.text.trim();
+    if (email.isEmpty) {
+      setState(() => _errorText = l10n.enterEmailForReset);
+      return;
+    }
+    final emailRegex = RegExp(
+        r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$");
+    if (!emailRegex.hasMatch(email)) {
+      setState(() => _errorText = l10n.invalidEmail);
+      return;
+    }
+
+    setState(() {
+      _errorText = null;
+      _isSending = true;
+    });
+
+    final sent = await widget.onSendReset(email);
+    if (!mounted) return;
+    if (sent) {
+      Navigator.of(context).pop();
+    } else {
+      setState(() => _isSending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.tr;
+    return AlertDialog(
+      title: Text('forgotPassword'.tr),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'enterEmailForResetInstructions'.tr,
+            style: const TextStyle(fontSize: 14),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _emailController,
+            enabled: !_isSending,
+            keyboardType: TextInputType.emailAddress,
+            autofillHints: const [AutofillHints.email],
+            onChanged: (_) {
+              if (_errorText != null) setState(() => _errorText = null);
+            },
+            onSubmitted: (_) => _isSending ? null : _submit(),
+            decoration: InputDecoration(
+              labelText: l10n.email,
+              errorText: _errorText,
+              border: const OutlineInputBorder(),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSending ? null : () => Navigator.of(context).pop(),
+          child: Text('cancel'.tr),
+        ),
+        ElevatedButton(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: primaryGreen,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: _isSending ? null : _submit,
+          child: _isSending
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : Text('sendResetLink'.tr),
+        ),
+      ],
     );
   }
 }

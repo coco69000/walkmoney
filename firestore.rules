@@ -67,7 +67,6 @@ service cloud.firestore {
         && (!('lame_points' in request.resource.data) || request.resource.data.lame_points == 0)
         && (!('total_lame_earned' in request.resource.data) || request.resource.data.total_lame_earned == 0)
         && (!('is_vip' in request.resource.data) || request.resource.data.is_vip == false)
-        && (!('role' in request.resource.data) || request.resource.data.role == 'user');
         && (!('role' in request.resource.data) || request.resource.data.role == 'user')
         && !('active_boost_multiplier' in request.resource.data)
         && !('active_boost_expires_at' in request.resource.data)
@@ -111,10 +110,6 @@ service cloud.firestore {
       // Logs de trajet (Création/mise à jour par le client, suppression strictement interdite pour anti-triche)
       match /trip_logs/{tripId} {
         allow read, create: if isOwner(userId);
-        allow update: if isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          'validation_status',
-          'validated_at'
-        ]);
         allow update: if isOwner(userId)
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
             'validation_status',
@@ -155,7 +150,6 @@ service cloud.firestore {
         'last_trip_timestamp',
         'last_ad_point_timestamp',
         'last_ad_point_decay_time',
-        'last_ad_day'
         'last_ad_day',
         'loyalty_progress',
         'last_ocr_timestamp',
@@ -181,7 +175,6 @@ service cloud.firestore {
         'last_trip_timestamp',
         'last_ad_point_timestamp',
         'last_ad_point_decay_time',
-        'last_ad_day'
         'last_ad_day',
         'loyalty_progress',
         'last_ocr_timestamp',
@@ -232,29 +225,19 @@ service cloud.firestore {
     // ── COMMERCES & TRANSACTIONS ─────────────────────────────────────────────
     match /stores/{storeId} {
       allow read: if true;
-      allow create: if isAdmin() || (
-        isAuthenticated() && request.resource.data.owner_id == request.auth.uid
-        isAuthenticated()
-        && request.resource.data.owner_id == request.auth.uid
-        && (!('cashback_rate' in request.resource.data) || (request.resource.data.cashback_rate is number && request.resource.data.cashback_rate >= 0 && request.resource.data.cashback_rate <= 0.25))
-        && (!('lame_point_multiplier' in request.resource.data) || (request.resource.data.lame_point_multiplier is number && request.resource.data.lame_point_multiplier >= 1.0 && request.resource.data.lame_point_multiplier <= 1.0))
-        && (!('is_visibility_boost_enabled' in request.resource.data) || request.resource.data.is_visibility_boost_enabled == false)
-      );
-      allow update, delete: if isAdmin() || (
-      allow update: if isAdmin() || (
-        isAuthenticated()
-        && resource.data.owner_id == request.auth.uid
-        && (!('cashback_rate' in request.resource.data) || (request.resource.data.cashback_rate is number && request.resource.data.cashback_rate >= 0 && request.resource.data.cashback_rate <= 0.25))
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['lame_point_multiplier', 'is_visibility_boost_enabled'])
-      );
-      allow delete: if isAdmin() || (
-        isAuthenticated() && resource.data.owner_id == request.auth.uid
-      );
+      // Création, modification et suppression strictement réservées au backend (Cloud Functions Stripe / Admin)
+      // Empêche tout contournement de paiement ou d'activation d'options payantes côté client.
+      allow create, update, delete: if isAdmin();
 
       match /store_transactions/{transId} {
         allow read: if isAuthenticated();
         allow write: if false; // Écriture exclusivement gérée par claimCashback
       }
+    }
+
+    // Verrous anti-replay SetupIntent Stripe (accès exclusivement backend Admin SDK)
+    match /used_setup_intents/{intentId} {
+      allow read, write: if false;
     }
 
     // ── BOUTIQUE & RÉCOMPENSES ───────────────────────────────────────────────

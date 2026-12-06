@@ -81,17 +81,33 @@ const shopItems = [
 // 🎁 CATALOGUE DES OFFRES DE RÉCOMPENSES (rewards)
 const rewardOffers = [
     {
-        id: "reward_biocoop_5",
-        title: "Bon de réduction 5€ Biocoop",
-        description: "Valable dès 25€ d'achat dans tous les magasins Biocoop participants.",
-        brand_name: "Biocoop",
-        offer_type: "promoCode",
-        eco_cost: 1500,
+        id: "reward_amazon_10",
+        title: "Carte Cadeau Amazon 10€",
+        description: "E-carte cadeau Amazon de 10€ valable sur tout le site amazon.fr, envoyée par e-mail.",
+        brand_name: "Amazon",
+        offer_type: "giftCard",
+        eco_cost: 3000,
+        value_text: "Carte cadeau 10€",
         is_active: true,
         sort_order: 1,
         details_json: {
-            code: "BIOCOOP-ECO5",
-            terms: "Un seul code par passage en caisse. Expire sous 30 jours."
+            link: "https://www.amazon.fr",
+            terms: "Code envoyé par e-mail après validation. Valable sur amazon.fr."
+        }
+    },
+    {
+        id: "reward_amazon_20",
+        title: "Carte Cadeau Amazon 20€",
+        description: "E-carte cadeau Amazon de 20€ valable sur tout le site amazon.fr, envoyée par e-mail.",
+        brand_name: "Amazon",
+        offer_type: "giftCard",
+        eco_cost: 6000,
+        value_text: "Carte cadeau 20€",
+        is_active: true,
+        sort_order: 2,
+        details_json: {
+            link: "https://www.amazon.fr",
+            terms: "Code envoyé par e-mail après validation. Valable sur amazon.fr."
         }
     },
     {
@@ -99,30 +115,29 @@ const rewardOffers = [
         title: "Carte Cadeau 10€ Decathlon",
         description: "E-carte cadeau valable sur tout le site decathlon.fr ou en magasin.",
         brand_name: "Decathlon",
-        offer_type: "promoCode",
+        offer_type: "giftCard",
         eco_cost: 3000,
+        value_text: "Carte cadeau 10€",
         is_active: true,
-        sort_order: 2,
+        sort_order: 3,
         details_json: {
             code: "DECATH-10EUR-7892",
             link: "https://www.decathlon.fr"
         }
     },
     {
-        id: "reward_reforest_action",
-        title: "Don 5€ - Plantation de 2 arbres",
-        description: "Financez directement la plantation de 2 arbres en forêt française avec Reforest'Action.",
-        brand_name: "Reforest'Action",
-        offer_type: "campaignDonation",
-        eco_cost: 1000,
+        id: "reward_biocoop_5",
+        title: "Bon de réduction 5€ Biocoop",
+        description: "Valable dès 25€ d'achat dans tous les magasins Biocoop participants.",
+        brand_name: "Biocoop",
+        offer_type: "promoCode",
+        eco_cost: 1500,
+        value_text: "5€ de réduction",
         is_active: true,
-        sort_order: 3,
+        sort_order: 4,
         details_json: {
-            partner: "Reforest'Action",
-            impact: "2 arbres plantés",
-            target_amount_eco: 50000,
-            current_amount_eco: 0,
-            current_donors: 0
+            code: "BIOCOOP-ECO5",
+            terms: "Un seul code par passage en caisse. Expire sous 30 jours."
         }
     },
     {
@@ -132,10 +147,49 @@ const rewardOffers = [
         brand_name: "Nature & Découvertes",
         offer_type: "promoCode",
         eco_cost: 2000,
+        value_text: "-15% en magasin",
         is_active: true,
-        sort_order: 4,
+        sort_order: 5,
         details_json: {
             code: "NATURE-ECO15"
+        }
+    },
+    {
+        id: "reward_reforest_action",
+        title: "Plantation d'arbres - Reforest'Action",
+        description: "Soutenez la reforestation en France ! Donnez le montant de Lames que vous souhaitez pour contribuer à la plantation de nouveaux arbres.",
+        brand_name: "Reforest'Action",
+        offer_type: "campaignDonation",
+        eco_cost: 10,
+        value_text: "Montant libre",
+        image_url: "https://images.unsplash.com/photo-1542601906990-b4d3fb778b09?auto=format&fit=crop&w=900&q=80",
+        is_active: true,
+        sort_order: 6,
+        details_json: {
+            partner: "Reforest'Action",
+            impact: "Montant libre • Plantation d'arbres",
+            target_amount_eco: 50000,
+            current_amount_eco: 0,
+            current_donors: 0
+        }
+    },
+    {
+        id: "reward_solidarite_sociale",
+        title: "Solidarité Sociale - Aide & Repas",
+        description: "Soutenez les personnes en situation de précarité avec le Secours Populaire. Donnez le montant de Lames que vous souhaitez pour financer des repas et aides d'urgence.",
+        brand_name: "Secours Populaire",
+        offer_type: "campaignDonation",
+        eco_cost: 10,
+        value_text: "Montant libre",
+        image_url: "https://images.unsplash.com/photo-1593113598332-cd288d649433?auto=format&fit=crop&w=900&q=80",
+        is_active: true,
+        sort_order: 7,
+        details_json: {
+            partner: "Secours Populaire",
+            impact: "Montant libre • Solidarité sociale",
+            target_amount_eco: 50000,
+            current_amount_eco: 0,
+            current_donors: 0
         }
     },
     {
@@ -146,8 +200,8 @@ const rewardOffers = [
         offer_type: "contest",
         status: "open",
         eco_cost: 500,
-        is_active: true,
-        sort_order: 5,
+        is_active: false,
+        sort_order: 8,
         end_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
         details_json: {
             type: "raffle",
@@ -167,8 +221,8 @@ const rewardOffers = [
         offer_type: "contest",
         status: "open",
         eco_cost: 200,
-        is_active: true,
-        sort_order: 6,
+        is_active: false,
+        sort_order: 9,
         end_date: new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString(),
         details_json: {
             type: "raffle",
@@ -188,8 +242,8 @@ const rewardOffers = [
         offer_type: "contest",
         status: "open",
         eco_cost: 100,
-        is_active: true,
-        sort_order: 7,
+        is_active: false,
+        sort_order: 10,
         end_date: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
         details_json: {
             type: "auction",

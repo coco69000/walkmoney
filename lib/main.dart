@@ -2156,8 +2156,18 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   // --- GESTION ANTI-SPAM DES PERMISSIONS GPS ---
   Future<Position>? _pendingLocationFuture;
   DateTime? _lastPermissionErrorTime; // Cooldown anti-spam
+  Position? _cachedPosition;
+  DateTime? _cachedPositionTime;
 
   Future<Position> getMyCurrentLocation() {
+    // Réutiliser une position très récente (< 12s) pour éviter les appels GPS redondants
+    // qui déclenchent plusieurs popups Android "Précision de la localisation"
+    if (_cachedPosition != null &&
+        _cachedPositionTime != null &&
+        DateTime.now().difference(_cachedPositionTime!).inSeconds < 12) {
+      return Future.value(_cachedPosition!);
+    }
+
     // Si une requête GPS est déjà en cours, on retourne la même (évite le spam des fenêtres multiples)
     if (_pendingLocationFuture != null) return _pendingLocationFuture!;
 
@@ -2168,7 +2178,11 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
           'gpsPermissionRecentlyDenied'.tr);
     }
 
-    _pendingLocationFuture = _fetchLocationSafely().catchError((e) {
+    _pendingLocationFuture = _fetchLocationSafely().then((pos) {
+      _cachedPosition = pos;
+      _cachedPositionTime = DateTime.now();
+      return pos;
+    }).catchError((e) {
       _lastPermissionErrorTime =
           DateTime.now(); // Active le cooldown en cas d'erreur
       throw e; // Re-throw pour que l'appelant gère l'erreur
@@ -2295,7 +2309,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       if (origin != null) {
         start = origin;
       } else {
-        Position pos = await Geolocator.getCurrentPosition();
+        Position pos = await getMyCurrentLocation();
         start = LatLng(pos.latitude, pos.longitude);
       }
 
@@ -2588,6 +2602,12 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
   void startIdleTracking() async {
     await _idlePositionStream?.cancel();
+    // Attendre toute requête GPS en cours pour éviter un second popup Android de précision
+    if (_pendingLocationFuture != null) {
+      try {
+        await _pendingLocationFuture;
+      } catch (_) {}
+    }
     try {
       final bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) return;
@@ -2698,6 +2718,8 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
       // 2. Affinage avec la position GPS actuelle + démarrage du suivi idle
       await recenterMap();
+      // Laisser le temps à Google Play Services de finaliser l'activation de la précision
+      await Future.delayed(const Duration(milliseconds: 600));
       startIdleTracking();
       _hasInitializedLocation = true;
     } catch (e) {
@@ -11569,7 +11591,10 @@ class _MainScreenControllerState extends State<MainScreenController>
 
   Future<void> _fetchEcoStores() async {
     try {
-      final querySnapshot = await _firestore.collection('stores').get();
+      final querySnapshot = await _firestore
+          .collection('stores')
+          .where('subscription_status', isEqualTo: 'active')
+          .get();
       if (mounted) {
         setState(() {
           _ecoStores = querySnapshot.docs
@@ -11606,13 +11631,18 @@ class _MainScreenControllerState extends State<MainScreenController>
         final perm = await Geolocator.checkPermission();
         if (perm == LocationPermission.always ||
             perm == LocationPermission.whileInUse) {
-          final pos = await Geolocator.getLastKnownPosition() ??
-              await Geolocator.getCurrentPosition()
-                  .timeout(const Duration(seconds: 4));
-          lat = pos.latitude;
-          lon = pos.longitude;
-          cityNameForDisplay = 'currentLocationLabel'.tr;
-          gotGps = true;
+          Position? pos = await Geolocator.getLastKnownPosition();
+          if (pos == null && Get.isRegistered<HomeController>()) {
+            pos = await Get.find<HomeController>()
+                .getMyCurrentLocation()
+                .timeout(const Duration(seconds: 6));
+          }
+          if (pos != null) {
+            lat = pos.latitude;
+            lon = pos.longitude;
+            cityNameForDisplay = 'currentLocationLabel'.tr;
+            gotGps = true;
+          }
         }
       } catch (_) {}
       if (!gotGps && _userProfile?.homeAddressCoordinates != null) {
@@ -12425,20 +12455,6 @@ class _MainScreenControllerState extends State<MainScreenController>
                   tooltip: 'myProfile'.tr,
                   onPressed: _openProfile,
                 ),
-                IconButton(
-                  icon: const Icon(Icons.logout, color: textGrey),
-                  tooltip: 'logout'.tr,
-                  onPressed: () async {
-                    if (!kIsWeb) {
-                      try {
-                        if (await Purchases.isConfigured) {
-                          await Purchases.logOut();
-                        }
-                      } catch (_) {}
-                    }
-                    await _firebaseAuth.signOut();
-                  },
-                )
               ],
             ),
       body: IndexedStack(
@@ -16267,6 +16283,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
     // Écouter les intents du widget Android
     _setupWidgetIntentListener();
+
+    // Suggestion très rare et discrète d'ajouter le widget WalkMoney sur l'écran d'accueil
+    _maybeShowRareWidgetTip();
 
     // Câbler le callback pour les trajets normaux (sans magasin/défi/travail)
     navigationController
@@ -20345,6 +20364,115 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
         ]));
   }
 
+  Future<void> _maybeShowRareWidgetTip() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool('widget_tip_dismissed') == true) return;
+
+      final int opens = (prefs.getInt('widget_tip_app_opens') ?? 0) + 1;
+      await prefs.setInt('widget_tip_app_opens', opens);
+
+      // N'afficher qu'à partir de la 3e ouverture et au maximum 1 fois tous les 14 jours
+      if (opens < 3) return;
+      final int lastShownMs = prefs.getInt('widget_tip_last_shown') ?? 0;
+      final int nowMs = DateTime.now().millisecondsSinceEpoch;
+      const int fourteenDaysMs = 14 * 24 * 60 * 60 * 1000;
+      if (lastShownMs > 0 && (nowMs - lastShownMs) < fourteenDaysMs) return;
+
+      await Future.delayed(const Duration(seconds: 4));
+      if (!mounted) return;
+
+      await prefs.setInt('widget_tip_last_shown', nowMs);
+
+      showModalBottomSheet(
+        context: context,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+        ),
+        builder: (ctx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: primaryGreen.withOpacity(0.12),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(Icons.widgets_rounded,
+                          color: primaryGreen, size: 22),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        "Astuce : le widget WalkMoney",
+                        style: GoogleFonts.poppins(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.grey),
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  "Ajoutez le widget WalkMoney sur votre écran d'accueil pour lancer vos trajets favoris (Marche, Vélo, Bus) en un seul clic !",
+                  style: GoogleFonts.poppins(
+                      fontSize: 13, color: Colors.grey.shade700, height: 1.4),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  "Appui long sur votre écran d'accueil → Widgets → WalkMoney.",
+                  style: GoogleFonts.poppins(
+                      fontSize: 12,
+                      color: primaryGreen,
+                      fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    TextButton(
+                      onPressed: () async {
+                        await prefs.setBool('widget_tip_dismissed', true);
+                        if (ctx.mounted) Navigator.pop(ctx);
+                      },
+                      child: Text(
+                        "Ne plus afficher",
+                        style: GoogleFonts.poppins(
+                            fontSize: 12.5, color: Colors.grey.shade600),
+                      ),
+                    ),
+                    const Spacer(),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: primaryGreen,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12)),
+                      ),
+                      onPressed: () => Navigator.pop(ctx),
+                      child: Text("Compris",
+                          style: GoogleFonts.poppins(
+                              fontWeight: FontWeight.w600)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    } catch (_) {}
+  }
+
   Widget _buildFavoriteRoutesSection() {
     List<Map<String, dynamic>> favoriteRoutes =
         widget.userProfile.favoriteRoutes;
@@ -20389,6 +20517,22 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               'noFavoriteTripHint'.tr,
               style: TextStyle(color: Colors.grey[600], fontSize: 14),
               textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.widgets_outlined,
+                    size: 13, color: Colors.grey.shade500),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    "Astuce : retrouvez vos trajets favoris en 1 clic avec le widget WalkMoney.",
+                    style: TextStyle(color: Colors.grey[500], fontSize: 11.5),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ],
             ),
           ],
         ),
@@ -20445,6 +20589,22 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                 ),
               ),
             ),
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Row(
+              children: [
+                Icon(Icons.widgets_outlined,
+                    size: 13, color: Colors.grey.shade500),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    "Astuce : ajoutez le widget WalkMoney sur votre écran d'accueil pour un accès rapide.",
+                    style: TextStyle(color: Colors.grey[500], fontSize: 11.5),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -21326,8 +21486,15 @@ class _StoresScreenState extends State<StoresScreen> {
 
   Future<void> _initLocationAndData() async {
     try {
-      Position p = await Geolocator.getCurrentPosition(
-          desiredAccuracy: LocationAccuracy.medium);
+      Position? p = await Geolocator.getLastKnownPosition();
+      if (p == null) {
+        if (Get.isRegistered<HomeController>()) {
+          p = await Get.find<HomeController>().getMyCurrentLocation();
+        } else {
+          p = await Geolocator.getCurrentPosition(
+              desiredAccuracy: LocationAccuracy.medium);
+        }
+      }
       _userPosition = latlong.LatLng(p.latitude, p.longitude);
     } catch (e) {
       print("Erreur localisation StoresScreen: $e");
@@ -25198,11 +25365,13 @@ class ProfileBottomSheet extends StatelessWidget {
                 icon:
                     const Icon(Icons.workspace_premium, color: Colors.black87),
                 label: Text('vipMember'.tr,
-                    style: TextStyle(
+                    style: const TextStyle(
                         color: Colors.black87, fontWeight: FontWeight.bold)),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: accentGold,
-                  minimumSize: const Size(200, 45),
+                  minimumSize: const Size(200, 42),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(24)),
                 ),
               ),
             )
@@ -25214,120 +25383,244 @@ class ProfileBottomSheet extends StatelessWidget {
                 icon: const Icon(Icons.workspace_premium_outlined,
                     color: accentGold),
                 label: Text('getPremium'.tr,
-                    style: TextStyle(color: accentGold)),
+                    style: const TextStyle(
+                        color: accentGold, fontWeight: FontWeight.w600)),
                 style: OutlinedButton.styleFrom(
-                    side: const BorderSide(color: accentGold),
-                    backgroundColor: accentGold.withOpacity(0.1)),
+                  side: const BorderSide(color: accentGold),
+                  backgroundColor: accentGold.withOpacity(0.1),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(24)),
+                ),
               ),
             ),
 
-          const SizedBox(height: 15),
-          const Divider(),
-
-          // 📊 STATISTIQUES UTILISATEUR
-          Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Text('stats'.tr,
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+          // 🛒 BOUTON OUVRIR LA BOUTIQUE MIS EN AVANT EN HAUT DU PROFIL
+          const SizedBox(height: 16),
           SizedBox(
-            height: 110,
-            child: ListView(scrollDirection: Axis.horizontal, children: [
-              _buildStatCard(
-                  '📍',
-                  '${userProfile.totalDistanceKm.toStringAsFixed(1)}',
-                  'distance'.tr),
-              _buildStatCard('🚗', '${userProfile.totalTripsCount}', 'trips'.tr),
-              _buildStatCard(
-                  '🔥', '${userProfile.totalCaloriesBurned}', 'calories'.tr),
-              _buildStatCard('👥', '${userProfile.friendIds.length}', 'friends'.tr),
-            ]),
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              icon: const Icon(Icons.shopping_bag_rounded, size: 20),
+              label: Text(
+                'openStore'.tr,
+                style: GoogleFonts.poppins(
+                    fontSize: 15, fontWeight: FontWeight.w600),
+              ),
+              onPressed: onOpenShop,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: primaryGreen,
+                foregroundColor: Colors.white,
+                elevation: 2,
+                padding: const EdgeInsets.symmetric(vertical: 13),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+              ),
+            ),
           ),
 
-          // 🏅 BADGES D'ACCOMPLISSEMENT
-          const SizedBox(height: 15),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text('achievementBadges'.tr,
-                      style:
-                          TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                  Text('${userProfile.unlockedBadges.length}/10',
-                      style: const TextStyle(
-                          color: accentGold, fontWeight: FontWeight.bold)),
-                ]),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            child: Wrap(spacing: 8, runSpacing: 8, children: [
-              for (final achievement in Achievement.all)
-                _buildBadge(achievement,
-                    userProfile.unlockedBadges.contains(achievement.id)),
-            ]),
-          ),
+          const SizedBox(height: 18),
 
-          // 👥 GESTION DES AMIS
-          const SizedBox(height: 15),
-          Wrap(
-            alignment: WrapAlignment.spaceEvenly,
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              ElevatedButton.icon(
-                icon: const Icon(Icons.person_add, size: 18),
-                label: Text('add'.tr),
-                onPressed: () {
-                  Navigator.pop(context);
-                  _showAddFriendDialog(context);
-                },
-              ),
-              ElevatedButton.icon(
-                icon: const Icon(Icons.people, size: 18),
-                label: Text("${userProfile.friendIds.length} ${'friends'.tr}"),
-                onPressed: () => _showFriendsList(context, userProfile),
-              ),
-              if (userProfile.friendRequestsReceived.isNotEmpty)
-                ElevatedButton.icon(
-                  icon: const Icon(Icons.mail, size: 18),
-                  label: Text(
-                      '${userProfile.friendRequestsReceived.length} ${"friendRequests".tr}'),
-                  style:
-                      ElevatedButton.styleFrom(backgroundColor: Colors.orange),
-                  onPressed: () {
-                    Navigator.pop(context);
-                    _showFriendRequestsDialog(context, userProfile);
-                  },
+          // 👥 GESTION DES AMIS (Design moderne, sans fermer le profil)
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.grey.shade50,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: Colors.grey.shade200),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        icon: const Icon(Icons.person_add_alt_1_rounded, size: 18),
+                        label: Text(
+                          'addFriend'.tr,
+                          style: GoogleFonts.poppins(
+                              fontSize: 13, fontWeight: FontWeight.w600),
+                        ),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: primaryGreen.withOpacity(0.12),
+                          foregroundColor: primaryGreen,
+                          elevation: 0,
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12)),
+                        ),
+                        onPressed: () => _showAddFriendDialog(context),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.people_alt_rounded, size: 18),
+                        label: Text(
+                          "${userProfile.friendIds.length} ${'friends'.tr}",
+                          style: GoogleFonts.poppins(
+                              fontSize: 13, fontWeight: FontWeight.w600),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.black87,
+                          side: BorderSide(color: Colors.grey.shade300),
+                          backgroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12)),
+                        ),
+                        onPressed: () => _showFriendsList(context, userProfile),
+                      ),
+                    ),
+                  ],
                 ),
+                if (userProfile.friendRequestsReceived.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  ElevatedButton.icon(
+                    icon: const Icon(Icons.mark_email_unread_rounded, size: 18),
+                    label: Text(
+                      '${userProfile.friendRequestsReceived.length} ${"friendRequests".tr}',
+                      style: GoogleFonts.poppins(
+                          fontSize: 13, fontWeight: FontWeight.w600),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.orange.shade600,
+                      foregroundColor: Colors.white,
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                    onPressed: () =>
+                        _showFriendRequestsDialog(context, userProfile),
+                  ),
+                ],
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 18),
+
+          // 📊 STATISTIQUES UTILISATEUR (Grille 2x2 moderne)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              'stats'.tr,
+              style: GoogleFonts.poppins(
+                  fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+          ),
+          const SizedBox(height: 10),
+          GridView.count(
+            crossAxisCount: 2,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
+            childAspectRatio: 2.15,
+            children: [
+              _buildModernStatTile(
+                icon: Icons.route_rounded,
+                color: const Color(0xFF2E7D32),
+                value: '${userProfile.totalDistanceKm.toStringAsFixed(1)} km',
+                label: 'distance'.tr,
+              ),
+              _buildModernStatTile(
+                icon: Icons.directions_walk_rounded,
+                color: const Color(0xFF1565C0),
+                value: '${userProfile.totalTripsCount}',
+                label: 'trips'.tr,
+              ),
+              _buildModernStatTile(
+                icon: Icons.local_fire_department_rounded,
+                color: const Color(0xFFE65100),
+                value: '${userProfile.totalCaloriesBurned} kcal',
+                label: 'calories'.tr,
+              ),
+              _buildModernStatTile(
+                icon: Icons.calendar_today_rounded,
+                color: const Color(0xFF6A1B9A),
+                value: '${userProfile.consecutiveLogins} j',
+                label: 'loginDays'.tr,
+              ),
             ],
           ),
 
-          const Divider(),
+          const SizedBox(height: 18),
+
+          // 🏅 BADGES D'ACCOMPLISSEMENT (Compact et élégant)
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.grey.shade50,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: Colors.grey.shade200),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'achievementBadges'.tr,
+                      style: GoogleFonts.poppins(
+                          fontSize: 15, fontWeight: FontWeight.bold),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: accentGold.withOpacity(0.16),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Text(
+                        '${userProfile.unlockedBadges.length}/${Achievement.all.length}',
+                        style: GoogleFonts.poppins(
+                          fontSize: 12,
+                          color: const Color(0xFFE65100),
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: LinearProgressIndicator(
+                    value: Achievement.all.isEmpty
+                        ? 0
+                        : (userProfile.unlockedBadges.length /
+                                Achievement.all.length)
+                            .clamp(0.0, 1.0),
+                    minHeight: 6,
+                    backgroundColor: Colors.grey.shade200,
+                    valueColor: const AlwaysStoppedAnimation<Color>(accentGold),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  height: 76,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: Achievement.all.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 10),
+                    itemBuilder: (ctx, index) {
+                      final achievement = Achievement.all[index];
+                      final unlocked =
+                          userProfile.unlockedBadges.contains(achievement.id);
+                      return _buildCompactBadge(context, achievement, unlocked);
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 16),
 
           // 3. SYSTÈME DE NIVEAUX
           _buildLevelProgressSection(userProfile, context),
-
-          const Divider(),
-
-          // 4. STATISTIQUES UTILISATEUR
-          ListTile(
-              leading: const Icon(Icons.eco_rounded, color: accentGold),
-              title: Text('${userProfile.lamePoints} Lame Points')),
-          ListTile(
-              leading: const Icon(Icons.login_rounded, color: textGrey),
-              title:
-                  Text("${userProfile.consecutiveLogins} ${'loginDays'.tr}")),
-
-          const Divider(),
-
-          // 5. BOUTIQUE
-          const SizedBox(height: 10),
-          ElevatedButton.icon(
-              icon: const Icon(Icons.shopping_bag_outlined),
-              label: Text('openStore'.tr),
-              onPressed: onOpenShop,
-              style: ElevatedButton.styleFrom(
-                  minimumSize: const Size(double.infinity, 45))),
 
           const SizedBox(height: 20),
           // Les boutons Espace Pro, Domicile et Déconnexion ont été déplacés dans les paramètres !
@@ -25356,6 +25649,9 @@ class ProfileBottomSheet extends StatelessWidget {
                 Text('currentlyEnjoying'.tr,
                     style: TextStyle(fontWeight: FontWeight.bold)),
                 const SizedBox(height: 12),
+                _premiumBenefitRow(Icons.local_offer_rounded,
+                    "Offres boutique 2x moins chères (-50%)",
+                    "Cartes cadeaux, codes promo et bons à moitié prix"),
                 _premiumBenefitRow(Icons.add_road, 'deviationAllowed6km'.tr,
                     'insteadOf3KmStandard'.tr),
                 _premiumBenefitRow(Icons.bolt, 'plus15LamesPerTrip'.tr,
@@ -25388,6 +25684,120 @@ class ProfileBottomSheet extends StatelessWidget {
           ],
         );
       },
+    );
+  }
+
+  Widget _buildModernStatTile({
+    required IconData icon,
+    required Color color,
+    required String value,
+    required String label,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.grey.shade200),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.03),
+            blurRadius: 6,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: color.withOpacity(0.12),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Icon(icon, color: color, size: 20),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.poppins(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.black87,
+                  ),
+                ),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.poppins(
+                    fontSize: 11,
+                    color: Colors.grey.shade600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCompactBadge(
+      BuildContext context, Achievement achievement, bool unlocked) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: () {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              "${achievement.icon} ${achievement.title} — ${achievement.requirement}${unlocked ? ' (Débloqué ✓)' : ' (Verrouillé)'}",
+            ),
+            duration: const Duration(seconds: 2),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      },
+      child: Container(
+        width: 68,
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        decoration: BoxDecoration(
+          color: unlocked ? const Color(0xFFFFF8E1) : Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: unlocked ? const Color(0xFFFFB300) : Colors.grey.shade300,
+            width: unlocked ? 1.5 : 1,
+          ),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Opacity(
+              opacity: unlocked ? 1.0 : 0.35,
+              child: Text(achievement.icon, style: const TextStyle(fontSize: 22)),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              unlocked ? achievement.title : 'Verrouillé',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: GoogleFonts.poppins(
+                fontSize: 9.5,
+                fontWeight: unlocked ? FontWeight.w600 : FontWeight.w400,
+                color: unlocked ? Colors.black87 : Colors.grey.shade500,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -25513,16 +25923,15 @@ class ProfileBottomSheet extends StatelessWidget {
 
   Future<List<UserProfile>> _fetchFriendProfiles(List<String> friendIds) async {
     try {
-      final profiles = <UserProfile>[];
-      for (final friendId in friendIds) {
-        final doc =
-            await _firestore.collection('public_profiles').doc(friendId).get();
-        if (doc.exists) {
-          profiles.add(UserProfile.fromFirestore(
-              doc as DocumentSnapshot<Map<String, dynamic>>));
-        }
-      }
-      return profiles;
+      final docs = await Future.wait(
+        friendIds.map(
+            (id) => _firestore.collection('public_profiles').doc(id).get()),
+      );
+      return docs
+          .where((doc) => doc.exists)
+          .map((doc) => UserProfile.fromFirestore(
+              doc as DocumentSnapshot<Map<String, dynamic>>))
+          .toList();
     } catch (e) {
       debugPrint('Erreur chargement amis: $e');
       return [];
@@ -25726,123 +26135,413 @@ class ProfileBottomSheet extends StatelessWidget {
   }
 
   void _showAddFriendDialog(BuildContext parentContext) {
-    // <-- 1. On renomme ici
     final TextEditingController usernameController = TextEditingController();
     String? errorMessage;
-    bool isLoading = false;
+    String? successMessage;
+    bool isSearching = false;
+    bool isSendingRequest = false;
+    bool requestSent = false;
+    UserProfile? foundFriend;
 
     showDialog(
       context: parentContext,
       builder: (dialogCtx) => StatefulBuilder(
-        // <-- 2. Et ici
         builder: (statefulCtx, setState) {
-          // <-- 3. Et ici
-          return AlertDialog(
-            title: Text('addFriendTitle'.tr),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: usernameController,
-                  decoration: InputDecoration(
-                    hintText: 'enterUsername'.tr,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
+          final currentUid = FirebaseAuth.instance.currentUser?.uid;
+          final bool isSelf =
+              foundFriend != null && foundFriend!.id == currentUid;
+          final bool isAlreadyFriend = foundFriend != null &&
+              _currentProfile.friendIds.contains(foundFriend!.id);
+          final bool isAlreadySent = foundFriend != null &&
+              (_currentProfile.friendRequestsSent.contains(foundFriend!.id) ||
+                  requestSent);
+
+          Future<void> doSearch() async {
+            final rawInput = usernameController.text.trim();
+            if (rawInput.isEmpty) {
+              setState(() {
+                errorMessage = 'Entrez un pseudo';
+                successMessage = null;
+                foundFriend = null;
+              });
+              return;
+            }
+
+            setState(() {
+              isSearching = true;
+              errorMessage = null;
+              successMessage = null;
+              foundFriend = null;
+              requestSent = false;
+            });
+
+            try {
+              final lowerInput = rawInput.toLowerCase();
+              DocumentSnapshot<Map<String, dynamic>>? foundDoc;
+
+              // 1. Recherche rapide insensible à la casse via usernames/{pseudo}
+              final usernameSnap = await _firestore
+                  .collection('usernames')
+                  .doc(lowerInput)
+                  .get();
+              final resolvedUid = usernameSnap.data()?['uid'] as String?;
+              if (resolvedUid != null && resolvedUid.isNotEmpty) {
+                final pubDoc = await _firestore
+                    .collection('public_profiles')
+                    .doc(resolvedUid)
+                    .get();
+                if (pubDoc.exists) {
+                  foundDoc = pubDoc;
+                }
+              }
+
+              // 2. Fallback sur public_profiles
+              if (foundDoc == null) {
+                final query = await _firestore
+                    .collection('public_profiles')
+                    .where('username', isEqualTo: rawInput)
+                    .limit(1)
+                    .get();
+                if (query.docs.isNotEmpty) {
+                  foundDoc = query.docs.first;
+                }
+              }
+
+              if (!dialogCtx.mounted) return;
+              if (foundDoc == null) {
+                setState(() {
+                  errorMessage = 'Aucun utilisateur trouvé avec ce pseudo.';
+                  isSearching = false;
+                });
+                return;
+              }
+
+              setState(() {
+                foundFriend = UserProfile.fromFirestore(foundDoc!);
+                isSearching = false;
+              });
+            } catch (e) {
+              if (!dialogCtx.mounted) return;
+              setState(() {
+                errorMessage = cleanErrorMessage(e);
+                isSearching = false;
+              });
+            }
+          }
+
+          return Dialog(
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+            insetPadding:
+                const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: primaryGreen.withOpacity(0.12),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(Icons.person_add_alt_1_rounded,
+                            color: primaryGreen, size: 22),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'addFriendTitle'.tr,
+                              style: GoogleFonts.poppins(
+                                  fontSize: 17, fontWeight: FontWeight.bold),
+                            ),
+                            Text(
+                              "Recherchez un ami par son pseudo",
+                              style: GoogleFonts.poppins(
+                                  fontSize: 12, color: Colors.grey.shade600),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close, color: Colors.grey),
+                        onPressed: () => Navigator.pop(dialogCtx),
+                      ),
+                    ],
                   ),
-                ),
-                if (errorMessage != null) ...[
-                  const SizedBox(height: 8),
-                  Text(errorMessage!,
-                      style: const TextStyle(
-                          color: Colors.red, fontWeight: FontWeight.bold)),
-                ]
-              ],
-            ),
-            actions: [
-              TextButton(
-                  onPressed: () => Navigator.pop(dialogCtx),
-                  child: Text('cancel'.tr)),
-              ElevatedButton(
-                onPressed: isLoading
-                    ? null
-                    : () async {
-                        if (usernameController.text.trim().isEmpty) {
-                          setState(() => errorMessage = 'Entrez un username');
-                          return;
-                        }
-
-                        setState(() {
-                          isLoading = true;
-                          errorMessage = null;
-                        });
-
-                        try {
-                          final rawInput = usernameController.text.trim();
-                          final lowerInput = rawInput.toLowerCase();
-                          DocumentSnapshot<Map<String, dynamic>>? foundDoc;
-
-                          // 1. Recherche insensible à la casse via la collection usernames/{pseudo_minuscule}
-                          final usernameSnap = await _firestore
-                              .collection('usernames')
-                              .doc(lowerInput)
-                              .get();
-                          final resolvedUid =
-                              usernameSnap.data()?['uid'] as String?;
-                          if (resolvedUid != null && resolvedUid.isNotEmpty) {
-                            final pubDoc = await _firestore
-                                .collection('public_profiles')
-                                .doc(resolvedUid)
-                                .get();
-                            if (pubDoc.exists) {
-                              foundDoc = pubDoc;
-                            }
-                          }
-
-                          // 2. Fallback sur public_profiles si l'entrée usernames est absente
-                          if (foundDoc == null) {
-                            final query = await _firestore
-                                .collection('public_profiles')
-                                .where('username', isEqualTo: rawInput)
-                                .limit(1)
-                                .get();
-                            if (query.docs.isNotEmpty) {
-                              foundDoc = query.docs.first;
-                            }
-                          }
-
-                          if (foundDoc == null) {
-                            setState(() {
-                              errorMessage = 'Utilisateur introuvable';
-                              isLoading = false;
-                            });
-                            return;
-                          }
-
-                          final friend = UserProfile.fromFirestore(foundDoc);
-
-                          // --- CORRECTION DU CRASH ICI ---
-                          if (dialogCtx.mounted) {
-                            if (Get.isDialogOpen ?? false)
-                              Get.back(); // On ferme le popup de manière sécurisée
-                            _showPublicProfile(parentContext,
-                                friend); // On ouvre le profil avec le context parent !
-                          }
-                        } catch (e) {
-                          setState(() {
-                            errorMessage = 'Erreur: $e';
-                            isLoading = false;
-                          });
-                        }
-                      },
-                child: isLoading
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2))
-                    : Text('search'.tr),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: usernameController,
+                          textInputAction: TextInputAction.search,
+                          onSubmitted: (_) => doSearch(),
+                          decoration: InputDecoration(
+                            hintText: 'enterUsername'.tr,
+                            prefixIcon: const Icon(Icons.search_rounded),
+                            filled: true,
+                            fillColor: Colors.grey.shade100,
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 12),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        onPressed: isSearching ? null : doSearch,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: primaryGreen,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 14),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14)),
+                        ),
+                        child: isSearching
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                    color: Colors.white, strokeWidth: 2),
+                              )
+                            : const Icon(Icons.arrow_forward_rounded, size: 20),
+                      ),
+                    ],
+                  ),
+                  if (errorMessage != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: Colors.red.shade50,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.error_outline,
+                              color: Colors.red.shade700, size: 18),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              errorMessage!,
+                              style: GoogleFonts.poppins(
+                                  fontSize: 12, color: Colors.red.shade800),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  if (successMessage != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: Colors.green.shade50,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.check_circle,
+                              color: Colors.green.shade700, size: 18),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              successMessage!,
+                              style: GoogleFonts.poppins(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.green.shade800),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  if (foundFriend != null) ...[
+                    const SizedBox(height: 16),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.grey.shade50,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: Colors.grey.shade200),
+                      ),
+                      child: Column(
+                        children: [
+                          Row(
+                            children: [
+                              CircleAvatar(
+                                radius: 24,
+                                backgroundColor: primaryGreen,
+                                backgroundImage: (foundFriend!.photoUrl !=
+                                            null &&
+                                        foundFriend!.photoUrl!.isNotEmpty)
+                                    ? CachedNetworkImageProvider(
+                                        foundFriend!.photoUrl!)
+                                    : null,
+                                child: (foundFriend!.photoUrl == null ||
+                                        foundFriend!.photoUrl!.isEmpty)
+                                    ? Text(
+                                        foundFriend!.username.isNotEmpty
+                                            ? foundFriend!.username[0]
+                                                .toUpperCase()
+                                            : 'U',
+                                        style: const TextStyle(
+                                            color: Colors.white,
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 18),
+                                      )
+                                    : null,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      foundFriend!.username,
+                                      style: GoogleFonts.poppins(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.bold),
+                                    ),
+                                    Text(
+                                      "Niveau ${foundFriend!.currentLevel} • ${foundFriend!.totalDistanceKm.toStringAsFixed(1)} km",
+                                      style: GoogleFonts.poppins(
+                                          fontSize: 12,
+                                          color: Colors.grey.shade600),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          if (isSelf)
+                            Text(
+                              "C'est votre propre profil",
+                              style: GoogleFonts.poppins(
+                                  fontSize: 12, color: Colors.grey),
+                            )
+                          else if (isAlreadyFriend)
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                              decoration: BoxDecoration(
+                                color: Colors.green.shade50,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Center(
+                                child: Text(
+                                  "Déjà amis ✓",
+                                  style: GoogleFonts.poppins(
+                                      color: Colors.green.shade700,
+                                      fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            )
+                          else if (isAlreadySent)
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                              decoration: BoxDecoration(
+                                color: Colors.green.shade50,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Center(
+                                child: Text(
+                                  "Demande envoyée ✓",
+                                  style: GoogleFonts.poppins(
+                                      color: Colors.green.shade700,
+                                      fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            )
+                          else
+                            SizedBox(
+                              width: double.infinity,
+                              child: ElevatedButton.icon(
+                                icon: isSendingRequest
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                            color: Colors.white,
+                                            strokeWidth: 2),
+                                      )
+                                    : const Icon(Icons.person_add_rounded,
+                                        size: 18),
+                                label: Text(
+                                  isSendingRequest
+                                      ? "Envoi en cours..."
+                                      : 'addFriendBtn'.tr,
+                                  style: GoogleFonts.poppins(
+                                      fontWeight: FontWeight.w600),
+                                ),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: primaryGreen,
+                                  foregroundColor: Colors.white,
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 11),
+                                  shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(12)),
+                                ),
+                                onPressed: isSendingRequest
+                                    ? null
+                                    : () async {
+                                        setState(() {
+                                          isSendingRequest = true;
+                                          errorMessage = null;
+                                        });
+                                        try {
+                                          await FirebaseFunctions.instance
+                                              .httpsCallable(
+                                                  'sendFriendRequest')
+                                              .call(
+                                                  {'friendId': foundFriend!.id});
+                                          if (Get.isRegistered<
+                                              LeaderboardController>()) {
+                                            Get.find<LeaderboardController>()
+                                                .fetchFriendIds();
+                                          }
+                                          onProfileModified?.call();
+                                          if (!dialogCtx.mounted) return;
+                                          setState(() {
+                                            isSendingRequest = false;
+                                            requestSent = true;
+                                            successMessage =
+                                                "Demande envoyée à ${foundFriend!.username} !";
+                                          });
+                                        } catch (e) {
+                                          if (!dialogCtx.mounted) return;
+                                          setState(() {
+                                            isSendingRequest = false;
+                                            errorMessage = cleanErrorMessage(e);
+                                          });
+                                        }
+                                      },
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
               ),
-            ],
+            ),
           );
         },
       ),
@@ -26483,6 +27182,9 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
                 ),
                 child: Column(
                   children: [
+                    _benefitRow(Icons.local_offer_rounded,
+                        "Offres boutique 2x moins chères (-50%)",
+                        "Cartes cadeaux, codes promo et bons à moitié prix"),
                     _benefitRow(Icons.add_road, 'deviationAllowed6km'.tr,
                         'insteadOf3KmStandard'.tr),
                     _benefitRow(Icons.bolt, 'plus15LamesPerTrip'.tr,
@@ -26798,6 +27500,7 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
 
 enum OfferType {
   freeOffer,
+  giftCard,
   promoCode,
   transfer,
   contest,
@@ -26872,6 +27575,9 @@ class RewardOffer {
       case 'freeoffer':
       case 'free_offer':
         return OfferType.freeOffer;
+      case 'giftcard':
+      case 'gift_card':
+        return OfferType.giftCard;
       case 'promocode':
       case 'promo_code':
         return OfferType.promoCode;
@@ -26945,6 +27651,9 @@ class RewardOffer {
       case OfferType.freeOffer:
       case OfferType.promoCode:
         iconData = Icons.campaign;
+        break;
+      case OfferType.giftCard:
+        iconData = Icons.card_giftcard_rounded;
         break;
       case OfferType.transfer:
         iconData = Icons.paypal;
@@ -27517,6 +28226,8 @@ class _RewardScreenState extends State<RewardScreen>
 
     List<RewardOffer> freeOffers =
         _allOffers.where((o) => o.offerType == OfferType.freeOffer).toList();
+    List<RewardOffer> giftCards =
+        _allOffers.where((o) => o.offerType == OfferType.giftCard).toList();
     List<RewardOffer> promoCodes =
         _allOffers.where((o) => o.offerType == OfferType.promoCode).toList();
     List<RewardOffer> transfers =
@@ -27538,6 +28249,39 @@ class _RewardScreenState extends State<RewardScreen>
       body: ListView(
         padding: const EdgeInsets.symmetric(vertical: 16.0),
         children: [
+          if (widget.userProfile.isVip)
+            Container(
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [
+                    const Color(0xFFFFB300).withOpacity(0.18),
+                    const Color(0xFFFF8F00).withOpacity(0.10),
+                  ],
+                ),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFFFFB300).withOpacity(0.5)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.workspace_premium, color: Color(0xFFFF8F00), size: 22),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      "Avantage Premium actif : -50% sur les cartes cadeaux, codes promo et bons !",
+                      style: GoogleFonts.poppins(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: const Color(0xFF795548),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          _buildOfferSection("Cartes cadeaux", giftCards,
+              Icons.card_giftcard_rounded, Colors.teal.shade600),
           _buildOfferSection("Offres gratuites", freeOffers, Icons.redeem,
               Colors.red.shade400),
           _buildOfferSection("Codes promo", promoCodes, Icons.local_offer,
@@ -27546,6 +28290,7 @@ class _RewardScreenState extends State<RewardScreen>
               "Virements", transfers, Icons.paypal, Colors.blue.shade700),
           _buildOfferSection('vouchersAndPoints'.tr, vouchersAndPoints,
               Icons.storefront, Colors.purple.shade400),
+          _buildBoostsAndVipSection(),
           _buildContestSection(contests),
           _buildSolidaritySection(activeCampaigns),
         ],
@@ -27559,23 +28304,6 @@ class _RewardScreenState extends State<RewardScreen>
       title: Text('rewards'.tr,
           style: GoogleFonts.poppins(fontWeight: FontWeight.bold)),
       actions: [
-        // Accès direct à la boutique de Boosts & Pass VIP (shop_items)
-        IconButton(
-          icon: const Icon(Icons.bolt_rounded, color: Colors.amber),
-          tooltip: 'Boosts & Pass VIP',
-          onPressed: () {
-            Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => ShopScreen(
-                  userProfile: widget.userProfile,
-                  onPurchase: (int cost) {
-                    widget.onProfileModified?.call();
-                  },
-                ),
-              ),
-            );
-          },
-        ),
         // --- DÉBUT MODIFICATION : BOUTON CLOCHE ---
         IconButton(
           icon: const Icon(Icons.notifications_outlined, color: Colors.black87),
@@ -27804,66 +28532,337 @@ class _RewardScreenState extends State<RewardScreen>
     );
   }
 
+  Future<void> _buyShopItemInline(ShopItem item, double liveBalance) async {
+    if (liveBalance < item.costLame) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('notEnoughLames'.tr),
+          backgroundColor: Colors.red));
+      return;
+    }
+
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: Text('confirmPurchase'.tr),
+        content: Text(
+            'Voulez-vous acheter "${item.name}" pour ${item.costLame} Lame Points ?'),
+        actions: <Widget>[
+          TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text('cancel'.tr)),
+          ElevatedButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: Text('buy'.tr)),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      try {
+        final callable =
+            FirebaseFunctions.instance.httpsCallable('purchaseShopItem');
+        await callable.call({
+          'itemId': item.id,
+          'itemTitle': item.name,
+          'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
+        });
+
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text("${item.name} ${'purchasedExcl'.tr}"),
+              backgroundColor: Colors.green));
+        }
+        await widget.onPurchase?.call(item.costLame);
+        await widget.onProfileModified?.call();
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(cleanErrorMessage(e, fallback: 'errorStorePurchase'.tr)),
+              backgroundColor: Colors.red));
+        }
+      }
+    }
+  }
+
+  Widget _buildBoostsAndVipSection() {
+    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+      stream: firestore.collection('users').doc(widget.userProfile.id).snapshots(),
+      builder: (context, userSnap) {
+        final double liveLamePoints = roundLames(
+            (userSnap.data?.data()?['lame_points'] as num?)?.toDouble() ??
+                widget.userProfile.lamePoints);
+        return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          stream: firestore
+              .collection('shop_items')
+              .orderBy('cost_lame')
+              .snapshots(),
+          builder: (context, snapshot) {
+            if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
+              return const SizedBox.shrink();
+            }
+            final items = snapshot.data!.docs
+                .map((doc) => ShopItem.fromFirestore(doc))
+                .toList();
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildSectionTitle("Boosts, Badges & Pass VIP"),
+                ...items.map((item) {
+                  final canAfford = liveLamePoints >= item.costLame;
+                  final Color accent = item.type == 'VIP'
+                      ? Colors.amber.shade700
+                      : item.type == 'Boost'
+                          ? Colors.deepOrange.shade500
+                          : primaryGreen;
+                  return Card(
+                    margin: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 6.0),
+                    elevation: 2,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14.0)),
+                    child: InkWell(
+                      onTap: () => _buyShopItemInline(item, liveLamePoints),
+                      borderRadius: BorderRadius.circular(14.0),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 10),
+                        child: Row(
+                          children: [
+                            CircleAvatar(
+                              radius: 24,
+                              backgroundColor: accent.withOpacity(0.14),
+                              child: Icon(item.icon, size: 24, color: accent),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    item.name,
+                                    style: GoogleFonts.poppins(
+                                        fontSize: 14, fontWeight: FontWeight.w600),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  Text(
+                                    item.type,
+                                    style: GoogleFonts.poppins(
+                                        fontSize: 12, color: Colors.grey[600]),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 6),
+                              decoration: BoxDecoration(
+                                color: canAfford
+                                    ? primaryGreen.withOpacity(0.12)
+                                    : Colors.grey.shade200,
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: Text(
+                                "${item.costLame} L",
+                                style: GoogleFonts.poppins(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: canAfford
+                                      ? primaryGreen
+                                      : Colors.grey.shade600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }).toList(),
+                const SizedBox(height: 16),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget _buildStandardOfferCard(
       RewardOffer offer, IconData defaultIcon, Color defaultColor) {
+    final int rawCost = offer.ecoCost ?? 0;
+    final bool hasPremiumDiscount = widget.userProfile.isVip && rawCost > 0;
+    final int effectiveCost =
+        hasPremiumDiscount ? (rawCost / 2).ceil() : rawCost;
+
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 6.0),
       elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12.0)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14.0)),
       child: InkWell(
         onTap: () => _handleOfferClick(offer),
-        borderRadius: BorderRadius.circular(12.0),
-        child: ListTile(
-          leading: CircleAvatar(
-            radius: 25,
-            backgroundColor: defaultColor.withOpacity(0.15),
-            child: offer.getIconWidget(size: 26, color: defaultColor),
-          ),
-          title: Text(
-            offer.title,
-            style:
-                GoogleFonts.poppins(fontSize: 15, fontWeight: FontWeight.w600),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-          subtitle: Text(
-            offer.brandName ?? "Partenaire CleanPlanet",
-            style: GoogleFonts.poppins(fontSize: 13, color: Colors.grey[600]),
-          ),
-          trailing:
+        borderRadius: BorderRadius.circular(14.0),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 10.0),
+          child: Row(
+            children: [
+              CircleAvatar(
+                radius: 25,
+                backgroundColor: defaultColor.withOpacity(0.15),
+                child: offer.getIconWidget(size: 26, color: defaultColor),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      offer.title,
+                      style: GoogleFonts.poppins(
+                          fontSize: 15, fontWeight: FontWeight.w600),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      offer.brandName ?? "Partenaire WalkMoney",
+                      style: GoogleFonts.poppins(
+                          fontSize: 12.5, color: Colors.grey[600]),
+                    ),
+                    if (rawCost > 0) ...[
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          if (hasPremiumDiscount) ...[
+                            Text(
+                              "$rawCost L",
+                              style: GoogleFonts.poppins(
+                                fontSize: 11.5,
+                                color: Colors.grey,
+                                decoration: TextDecoration.lineThrough,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Text(
+                            "$effectiveCost L",
+                            style: GoogleFonts.poppins(
+                              fontSize: 13,
+                              fontWeight: FontWeight.bold,
+                              color: primaryGreen,
+                            ),
+                          ),
+                          if (hasPremiumDiscount) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFFB300).withOpacity(0.2),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                "-50% VIP",
+                                style: GoogleFonts.poppins(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                  color: const Color(0xFFE65100),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
               const Icon(Icons.arrow_forward_ios, size: 16, color: Colors.grey),
+            ],
+          ),
         ),
       ),
     );
   }
 
   Widget _buildContestSection(List<RewardOffer> contests) {
-    if (contests.isEmpty) {
-      return const SizedBox.shrink();
-    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _buildSectionTitle("Jeux concours"),
-        SizedBox(
-          height: 220,
-          child: ListView.builder(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16.0),
-            itemCount: contests.length,
-            itemBuilder: (context, index) {
-              return _buildContestCard(contests[index]);
-            },
+        Container(
+          margin: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 6.0),
+          padding: const EdgeInsets.all(20.0),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16.0),
+            border: Border.all(color: Colors.grey.shade200),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(0.04),
+                blurRadius: 8,
+                offset: const Offset(0, 3),
+              ),
+            ],
           ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16.0, 8.0, 16.0, 0.0),
-          child: Text(
-            "Règlement : Apple Inc. n'est ni sponsor, ni partenaire, et n'est aucunement associée ou impliquée dans l'organisation de ces jeux-concours, enchères ou tirages au sort.",
-            style: GoogleFonts.poppins(
-                fontSize: 10,
-                color: Colors.grey.shade600,
-                fontStyle: FontStyle.italic),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.amber.shade50,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Icon(Icons.emoji_events_rounded,
+                    color: Colors.amber.shade700, size: 32),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          "Arrive bientôt",
+                          style: GoogleFonts.poppins(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.black87,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: primaryGreen.withOpacity(0.12),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            "BIENTÔT",
+                            style: GoogleFonts.poppins(
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                              color: primaryGreen,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      "De nouveaux jeux concours et tirages au sort arrivent très prochainement !",
+                      style: GoogleFonts.poppins(
+                        fontSize: 12.5,
+                        color: Colors.grey.shade600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
         const SizedBox(height: 16),
@@ -28283,7 +29282,10 @@ class _OfferActionPageState extends State<OfferActionPage> {
     // 1. Validation du formulaire
     if (!_formKey.currentState!.validate()) return;
 
-    final double cost = widget.offer.ecoCost?.toDouble() ?? 0.0;
+    final double rawCost = widget.offer.ecoCost?.toDouble() ?? 0.0;
+    final bool hasPremiumDiscount = widget.userProfile.isVip && rawCost > 0;
+    final double cost =
+        hasPremiumDiscount ? (rawCost / 2).ceilToDouble() : rawCost;
 
     if (widget.userProfile.lamePoints < cost) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -28385,7 +29387,10 @@ class _OfferActionPageState extends State<OfferActionPage> {
 
   @override
   Widget build(BuildContext context) {
-    final double cost = widget.offer.ecoCost?.toDouble() ?? 0.0;
+    final double rawCost = widget.offer.ecoCost?.toDouble() ?? 0.0;
+    final bool hasPremiumDiscount = widget.userProfile.isVip && rawCost > 0;
+    final double cost =
+        hasPremiumDiscount ? (rawCost / 2).ceilToDouble() : rawCost;
     final bool canAfford = widget.userProfile.lamePoints >= cost;
 
     return Scaffold(
@@ -28444,6 +29449,52 @@ class _OfferActionPageState extends State<OfferActionPage> {
                     Text("${'byPartner'.tr} ${widget.offer.brandName ?? 'partner'.tr}",
                         style: GoogleFonts.poppins(
                             fontSize: 16, fontWeight: FontWeight.w500)),
+                    if (hasPremiumDiscount) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFFB300).withOpacity(0.14),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                              color: const Color(0xFFFFB300).withOpacity(0.5)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.workspace_premium,
+                                color: Color(0xFFFF8F00), size: 20),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: RichText(
+                                text: TextSpan(
+                                  style: GoogleFonts.poppins(
+                                      fontSize: 13, color: Colors.black87),
+                                  children: [
+                                    const TextSpan(
+                                        text: "Avantage Premium (-50%) : "),
+                                    TextSpan(
+                                      text: "${rawCost.toStringAsFixed(0)} L",
+                                      style: const TextStyle(
+                                        decoration: TextDecoration.lineThrough,
+                                        color: Colors.grey,
+                                      ),
+                                    ),
+                                    TextSpan(
+                                      text: "  ${cost.toStringAsFixed(0)} L",
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        color: Color(0xFF2E7D32),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 24),
 
                     // --- NOUVELLE SECTION EMAIL ---
@@ -29736,13 +30787,42 @@ class _CampaignDetailPageState extends State<CampaignDetailPage> {
             Text("$donors ${'donorsContributed'.tr}",
                 style: GoogleFonts.poppins(color: Colors.grey[600])),
             const SizedBox(height: 24),
+            Text(
+              "Choisissez librement le montant de votre don",
+              style: GoogleFonts.poppins(
+                  fontSize: 14, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [50, 100, 250, 500, 1000].map((preset) {
+                return ActionChip(
+                  label: Text("$preset L",
+                      style: GoogleFonts.poppins(
+                          fontWeight: FontWeight.w600,
+                          color: Theme.of(context).primaryColor)),
+                  backgroundColor:
+                      Theme.of(context).primaryColor.withOpacity(0.1),
+                  side: BorderSide(
+                      color: Theme.of(context).primaryColor.withOpacity(0.3)),
+                  onPressed: () {
+                    setState(() {
+                      donationController.text = preset.toString();
+                    });
+                  },
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 12),
             TextField(
               controller: donationController,
               keyboardType: TextInputType.number,
               decoration: InputDecoration(
                 labelText: 'donationAmountLabel'.tr,
+                hintText: "Montant libre en Lames (min. 10 L)",
                 border:
-                    OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                    OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                 prefixIcon:
                     Icon(Icons.eco, color: Theme.of(context).primaryColor),
               ),

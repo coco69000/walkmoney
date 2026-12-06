@@ -2703,6 +2703,20 @@ exports.processDonation = onCall(async (request) => {
                     if (cost < 0) {
                         throw new HttpsError('invalid-argument', 'Coût de l\'offre invalide.');
                     }
+                    // 🌟 Avantage Premium / VIP : offres boutique (cartes cadeaux, codes promo, bons...) 2x moins chères (-50%)
+                    if (cost > 0) {
+                        const uData = userDoc.data() || {};
+                        const vipExpiresMs = uData.vip_expires_at && typeof uData.vip_expires_at.toMillis === 'function'
+                            ? uData.vip_expires_at.toMillis()
+                            : 0;
+                        const isUserPremium = uData.is_vip === true ||
+                            uData.revenuecat_active === true ||
+                            (uData.current_level || 0) >= 30 ||
+                            vipExpiresMs > Date.now();
+                        if (isUserPremium) {
+                            cost = Math.max(1, Math.ceil(cost / 2));
+                        }
+                    }
                 } else {
                     throw new HttpsError('invalid-argument', 'Coût de l\'offre invalide.');
                 }
@@ -3881,10 +3895,17 @@ exports.sendFriendRequest = onCall(async (request) => {
     const friendRef = db.collection('users').doc(friendId);
     const currentUserRef = db.collection('users').doc(currentUserId);
 
+    let senderName = 'Un utilisateur';
     await db.runTransaction(async (t) => {
-        const friendDoc = await t.get(friendRef);
+        const [friendDoc, senderDoc] = await Promise.all([
+            t.get(friendRef),
+            t.get(currentUserRef)
+        ]);
         if (!friendDoc.exists) {
             throw new HttpsError('not-found', 'Utilisateur cible introuvable.');
+        }
+        if (senderDoc.exists) {
+            senderName = senderDoc.data()?.username || 'Un utilisateur';
         }
 
         const friendData = friendDoc.data() || {};
@@ -3908,16 +3929,13 @@ exports.sendFriendRequest = onCall(async (request) => {
         });
     });
 
-    try {
-        const senderDoc = await currentUserRef.get();
-        const senderName = senderDoc.exists ? (senderDoc.data()?.username || 'Un utilisateur') : 'Un utilisateur';
-        await sendNotification(
-            friendId,
-            "Nouvelle demande d'ami 👥",
-            `${senderName} souhaite devenir votre ami sur WalkMoney.`,
-            { type: 'friend_request', sender_id: currentUserId }
-        );
-    } catch (_) { }
+    // Envoi de la notification en tâche de fond sans bloquer la réponse client
+    sendNotification(
+        friendId,
+        "Nouvelle demande d'ami 👥",
+        `${senderName} souhaite devenir votre ami sur WalkMoney.`,
+        { type: 'friend_request', sender_id: currentUserId }
+    ).catch(() => { });
 
     return { success: true };
 });

@@ -3,86 +3,116 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:padding="8dp"
+    android:padding="12dp"
     android:background="@drawable/widget_background">
 
-    <TextView
-        android:id="@+id/widget_title"
+    <!-- En-tête moderne -->
+    <LinearLayout
+        android:id="@+id/widget_header"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="🚶 WalkMoney - Trajets favoris"
-        android:textSize="12sp"
-        android:textStyle="bold"
-        android:textColor="#FFFFFF"
-        android:paddingBottom="6dp" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingBottom="8dp">
 
-    <ImageView
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="#44FFFFFF"
-        android:layout_marginBottom="4dp" />
+        <ImageView
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:src="@drawable/ic_directions_walk"
+            android:layout_marginEnd="6dp" />
 
+        <TextView
+            android:id="@+id/widget_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="WalkMoney"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:textColor="#FFFFFF" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Trajets favoris"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:textColor="#FFD54F"
+            android:background="@drawable/widget_badge_bg"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="3dp"
+            android:paddingBottom="3dp" />
+    </LinearLayout>
+
+    <!-- Trajet 1 -->
     <LinearLayout
         android:id="@+id/route_row_1"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:background="@drawable/route_item_background"
-        android:layout_marginBottom="4dp"
-        android:padding="6dp">
-        
+        android:layout_marginBottom="6dp"
+        android:padding="8dp">
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:gravity="center_vertical">
+
             <ImageView
                 android:id="@+id/route_icon_1"
-                android:layout_width="16dp"
-                android:layout_height="16dp"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
                 android:src="@drawable/ic_directions_walk"
-                android:layout_marginEnd="6dp" />
+                android:layout_marginEnd="8dp" />
+
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:orientation="vertical">
+
                 <TextView
                     android:id="@+id/route_name_1"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="Aucun trajet favori"
                     android:textColor="#FFFFFF"
-                    android:textSize="11sp"
+                    android:textSize="12.5sp"
                     android:textStyle="bold"
                     android:maxLines="1"
-                    android:ellipsize="end"/>
+                    android:ellipsize="end" />
+
                 <TextView
                     android:id="@+id/route_dest_1"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Ajoutez des favoris dans l'app"
+                    android:text="Appuyez pour ajouter vos trajets dans l'app"
                     android:textColor="#CCFFFFFF"
-                    android:textSize="9sp"
+                    android:textSize="10sp"
                     android:maxLines="1"
-                    android:ellipsize="end"/>
+                    android:ellipsize="end" />
             </LinearLayout>
         </LinearLayout>
 
         <LinearLayout
+            android:id="@+id/transport_bar_1"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
-            android:layout_marginTop="4dp">
+            android:layout_marginTop="6dp">
+
             <LinearLayout
                 android:id="@+id/transport_walk_1"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:orientation="horizontal"
                 android:gravity="center"
-                android:background="#33FFFFFF"
-                android:layout_marginEnd="2dp">
+                android:background="@drawable/widget_pill_button"
+                android:layout_marginEnd="4dp">
                 <ImageView
                     android:layout_width="14dp"
                     android:layout_height="14dp"
@@ -92,17 +122,19 @@
                     android:layout_height="wrap_content"
                     android:text=" Marche"
                     android:textColor="#FFFFFF"
-                    android:textSize="9sp" />
+                    android:textStyle="bold"
+                    android:textSize="10sp" />
             </LinearLayout>
+
             <LinearLayout
                 android:id="@+id/transport_bike_1"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:orientation="horizontal"
                 android:gravity="center"
-                android:background="#33FFFFFF"
-                android:layout_marginEnd="2dp">
+                android:background="@drawable/widget_pill_button"
+                android:layout_marginEnd="4dp">
                 <ImageView
                     android:layout_width="14dp"
                     android:layout_height="14dp"
@@ -112,16 +144,18 @@
                     android:layout_height="wrap_content"
                     android:text=" Vélo"
                     android:textColor="#FFFFFF"
-                    android:textSize="9sp" />
+                    android:textStyle="bold"
+                    android:textSize="10sp" />
             </LinearLayout>
+
             <LinearLayout
                 android:id="@+id/transport_transit_1"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:orientation="horizontal"
                 android:gravity="center"
-                android:background="#33FFFFFF">
+                android:background="@drawable/widget_pill_button">
                 <ImageView
                     android:layout_width="14dp"
                     android:layout_height="14dp"
@@ -131,71 +165,81 @@
                     android:layout_height="wrap_content"
                     android:text=" Bus"
                     android:textColor="#FFFFFF"
-                    android:textSize="9sp" />
+                    android:textStyle="bold"
+                    android:textSize="10sp" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 
+    <!-- Trajet 2 -->
     <LinearLayout
         android:id="@+id/route_row_2"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:background="@drawable/route_item_background"
-        android:layout_marginBottom="4dp"
-        android:padding="6dp"
+        android:layout_marginBottom="6dp"
+        android:padding="8dp"
         android:visibility="gone">
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:gravity="center_vertical">
+
             <ImageView
                 android:id="@+id/route_icon_2"
-                android:layout_width="16dp"
-                android:layout_height="16dp"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
                 android:src="@drawable/ic_directions_walk"
-                android:layout_marginEnd="6dp" />
+                android:layout_marginEnd="8dp" />
+
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:orientation="vertical">
+
                 <TextView
                     android:id="@+id/route_name_2"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text=""
                     android:textColor="#FFFFFF"
-                    android:textSize="11sp"
+                    android:textSize="12.5sp"
                     android:textStyle="bold"
                     android:maxLines="1"
-                    android:ellipsize="end"/>
+                    android:ellipsize="end" />
+
                 <TextView
                     android:id="@+id/route_dest_2"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text=""
                     android:textColor="#CCFFFFFF"
-                    android:textSize="9sp"
+                    android:textSize="10sp"
                     android:maxLines="1"
-                    android:ellipsize="end"/>
+                    android:ellipsize="end" />
             </LinearLayout>
         </LinearLayout>
+
         <LinearLayout
+            android:id="@+id/transport_bar_2"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
-            android:layout_marginTop="4dp">
+            android:layout_marginTop="6dp">
+
             <LinearLayout
                 android:id="@+id/transport_walk_2"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:orientation="horizontal"
                 android:gravity="center"
-                android:background="#33FFFFFF"
-                android:layout_marginEnd="2dp">
+                android:background="@drawable/widget_pill_button"
+                android:layout_marginEnd="4dp">
                 <ImageView
                     android:layout_width="14dp"
                     android:layout_height="14dp"
@@ -205,17 +249,19 @@
                     android:layout_height="wrap_content"
                     android:text=" Marche"
                     android:textColor="#FFFFFF"
-                    android:textSize="9sp" />
+                    android:textStyle="bold"
+                    android:textSize="10sp" />
             </LinearLayout>
+
             <LinearLayout
                 android:id="@+id/transport_bike_2"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:orientation="horizontal"
                 android:gravity="center"
-                android:background="#33FFFFFF"
-                android:layout_marginEnd="2dp">
+                android:background="@drawable/widget_pill_button"
+                android:layout_marginEnd="4dp">
                 <ImageView
                     android:layout_width="14dp"
                     android:layout_height="14dp"
@@ -225,16 +271,18 @@
                     android:layout_height="wrap_content"
                     android:text=" Vélo"
                     android:textColor="#FFFFFF"
-                    android:textSize="9sp" />
+                    android:textStyle="bold"
+                    android:textSize="10sp" />
             </LinearLayout>
+
             <LinearLayout
                 android:id="@+id/transport_transit_2"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:orientation="horizontal"
                 android:gravity="center"
-                android:background="#33FFFFFF">
+                android:background="@drawable/widget_pill_button">
                 <ImageView
                     android:layout_width="14dp"
                     android:layout_height="14dp"
@@ -244,70 +292,80 @@
                     android:layout_height="wrap_content"
                     android:text=" Bus"
                     android:textColor="#FFFFFF"
-                    android:textSize="9sp" />
+                    android:textStyle="bold"
+                    android:textSize="10sp" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 
+    <!-- Trajet 3 -->
     <LinearLayout
         android:id="@+id/route_row_3"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:background="@drawable/route_item_background"
-        android:padding="6dp"
+        android:padding="8dp"
         android:visibility="gone">
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:gravity="center_vertical">
+
             <ImageView
                 android:id="@+id/route_icon_3"
-                android:layout_width="16dp"
-                android:layout_height="16dp"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
                 android:src="@drawable/ic_directions_walk"
-                android:layout_marginEnd="6dp" />
+                android:layout_marginEnd="8dp" />
+
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:orientation="vertical">
+
                 <TextView
                     android:id="@+id/route_name_3"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text=""
                     android:textColor="#FFFFFF"
-                    android:textSize="11sp"
+                    android:textSize="12.5sp"
                     android:textStyle="bold"
                     android:maxLines="1"
-                    android:ellipsize="end"/>
+                    android:ellipsize="end" />
+
                 <TextView
                     android:id="@+id/route_dest_3"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text=""
                     android:textColor="#CCFFFFFF"
-                    android:textSize="9sp"
+                    android:textSize="10sp"
                     android:maxLines="1"
-                    android:ellipsize="end"/>
+                    android:ellipsize="end" />
             </LinearLayout>
         </LinearLayout>
+
         <LinearLayout
+            android:id="@+id/transport_bar_3"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
-            android:layout_marginTop="4dp">
+            android:layout_marginTop="6dp">
+
             <LinearLayout
                 android:id="@+id/transport_walk_3"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:orientation="horizontal"
                 android:gravity="center"
-                android:background="#33FFFFFF"
-                android:layout_marginEnd="2dp">
+                android:background="@drawable/widget_pill_button"
+                android:layout_marginEnd="4dp">
                 <ImageView
                     android:layout_width="14dp"
                     android:layout_height="14dp"
@@ -317,17 +375,19 @@
                     android:layout_height="wrap_content"
                     android:text=" Marche"
                     android:textColor="#FFFFFF"
-                    android:textSize="9sp" />
+                    android:textStyle="bold"
+                    android:textSize="10sp" />
             </LinearLayout>
+
             <LinearLayout
                 android:id="@+id/transport_bike_3"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:orientation="horizontal"
                 android:gravity="center"
-                android:background="#33FFFFFF"
-                android:layout_marginEnd="2dp">
+                android:background="@drawable/widget_pill_button"
+                android:layout_marginEnd="4dp">
                 <ImageView
                     android:layout_width="14dp"
                     android:layout_height="14dp"
@@ -337,16 +397,18 @@
                     android:layout_height="wrap_content"
                     android:text=" Vélo"
                     android:textColor="#FFFFFF"
-                    android:textSize="9sp" />
+                    android:textStyle="bold"
+                    android:textSize="10sp" />
             </LinearLayout>
+
             <LinearLayout
                 android:id="@+id/transport_transit_3"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:orientation="horizontal"
                 android:gravity="center"
-                android:background="#33FFFFFF">
+                android:background="@drawable/widget_pill_button">
                 <ImageView
                     android:layout_width="14dp"
                     android:layout_height="14dp"
@@ -356,7 +418,8 @@
                     android:layout_height="wrap_content"
                     android:text=" Bus"
                     android:textColor="#FFFFFF"
-                    android:textSize="9sp" />
+                    android:textStyle="bold"
+                    android:textSize="10sp" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
