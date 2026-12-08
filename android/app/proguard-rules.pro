@@ -28,9 +28,12 @@
 -keep class com.revenuecat.purchases.** { *; }
 -dontwarn com.revenuecat.purchases.**
 
-# Firebase
+# Firebase & App Check / Play Integrity
 -dontwarn com.google.firebase.**
 -keep class com.google.firebase.** { *; }
+-keep class com.google.firebase.appcheck.** { *; }
+-keep class com.google.android.play.core.integrity.** { *; }
+-dontwarn com.google.android.play.core.integrity.**
 
 # Réseau & Serialisation
 -dontwarn okhttp3.**
