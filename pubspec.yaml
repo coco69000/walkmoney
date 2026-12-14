@@ -65,6 +65,7 @@ dependencies:
 
   path: any
   connectivity_plus: ^7.3.1
+  share_plus: ^13.3.1
 dev_dependencies:
   flutter_test:
     sdk: flutter

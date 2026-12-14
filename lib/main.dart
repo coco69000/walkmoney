@@ -45,6 +45,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:sensors_plus/sensors_plus.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -12422,7 +12423,72 @@ class _MainScreenControllerState extends State<MainScreenController>
       });
     }
 
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (bool didPop, dynamic result) async {
+        if (didPop) return;
+        if (_currentIndex != 0) {
+          if (mounted) setState(() => _currentIndex = 0);
+          return;
+        }
+        final prefs = await SharedPreferences.getInstance();
+        final confirmExit = prefs.getBool('confirm_exit_enabled') ?? true;
+        if (!confirmExit) {
+          SystemNavigator.pop();
+          return;
+        }
+        if (!context.mounted) return;
+        final shouldExit = await showDialog<bool>(
+          context: context,
+          builder: (dialogCtx) => AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            title: Row(
+              children: [
+                const Icon(Icons.exit_to_app_rounded, color: primaryGreen),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'confirmExitTitle'.tr,
+                    style: const TextStyle(
+                        fontWeight: FontWeight.bold, fontSize: 18),
+                  ),
+                ),
+              ],
+            ),
+            content: Text(
+              'confirmExitMessage'.tr,
+              style: const TextStyle(fontSize: 15),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogCtx).pop(false),
+                child: Text(
+                  'no'.tr,
+                  style: const TextStyle(
+                      color: Colors.grey, fontWeight: FontWeight.w600),
+                ),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: primaryGreen,
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () => Navigator.of(dialogCtx).pop(true),
+                child: Text('yes'.tr),
+              ),
+            ],
+          ),
+        );
+        if (shouldExit == true) {
+          SystemNavigator.pop();
+        }
+      },
+      child: Scaffold(
       extendBodyBehindAppBar: _currentIndex == 0,
       appBar: _currentIndex == 0
           ? PreferredSize(preferredSize: Size.zero, child: Container())
@@ -12538,6 +12604,7 @@ class _MainScreenControllerState extends State<MainScreenController>
               icon: const Icon(Icons.storefront_rounded), label: 'stores'.tr),
         ],
       ),
+    ),
     );
   }
 }
@@ -24371,8 +24438,11 @@ class ProfileBottomSheet extends StatelessWidget {
   }
 
   // --- NOUVEAU : MENU DES PARAMÈTRES (Engrenage) ---
-  void _showSettingsSheet(BuildContext context) {
+  Future<void> _showSettingsSheet(BuildContext context) async {
     final profile = _currentProfile;
+    final prefs = await SharedPreferences.getInstance();
+    bool confirmExitEnabled = prefs.getBool('confirm_exit_enabled') ?? true;
+    if (!context.mounted) return;
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -24381,7 +24451,8 @@ class ProfileBottomSheet extends StatelessWidget {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (ctx) => SafeArea(
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => SafeArea(
         child: Material(
           color: Colors.white,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
@@ -24564,6 +24635,40 @@ class ProfileBottomSheet extends StatelessWidget {
                   );
                 },
               ),
+              SwitchListTile(
+                secondary: const Icon(Icons.exit_to_app_rounded,
+                    color: primaryGreen),
+                title: Text('confirmExitSetting'.tr),
+                subtitle: Text('confirmExitSettingSubtitle'.tr,
+                    style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                value: confirmExitEnabled,
+                activeThumbColor: primaryGreen,
+                onChanged: (bool value) async {
+                  setSheetState(() => confirmExitEnabled = value);
+                  await prefs.setBool('confirm_exit_enabled', value);
+                },
+              ),
+              const Divider(),
+              ListTile(
+                leading: const Icon(Icons.star_rate_rounded, color: Colors.amber),
+                title: Text('rateApp'.tr),
+                subtitle: Text('rateAppSubtitle'.tr,
+                    style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  await _openAppStoreRating(context);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.share_rounded, color: primaryGreen),
+                title: Text('shareApp'.tr),
+                subtitle: Text('shareAppSubtitle'.tr,
+                    style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _showShareAppDialog(context);
+                },
+              ),
               const Divider(),
               ListTile(
                 leading: const Icon(Icons.delete_forever, color: Colors.red),
@@ -24601,9 +24706,123 @@ class ProfileBottomSheet extends StatelessWidget {
       ),
     ),
   ),
-),
+  ),
+  ),
 );
 }
+
+  Future<void> _openAppStoreRating(BuildContext context) async {
+    final String storeUrl = (!kIsWeb && Platform.isIOS)
+        ? (dotenv.env['IOS_APP_STORE_URL'] ??
+            'https://apps.apple.com/app/walkmoney/id0000000000')
+        : 'https://play.google.com/store/apps/details?id=com.parrel.walkmoney';
+    final Uri storeUri = Uri.parse(storeUrl);
+    if (!await launchUrl(storeUri, mode: LaunchMode.externalApplication)) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('cannotOpenWebPage'.tr),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  void _showShareAppDialog(BuildContext context) {
+    final TextEditingController messageController =
+        TextEditingController(text: 'shareAppMessage'.tr);
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Row(
+          children: [
+            const Icon(Icons.share_rounded, color: primaryGreen),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'shareAppDialogTitle'.tr,
+                style:
+                    const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+              ),
+            ),
+          ],
+        ),
+        content: TextField(
+          controller: messageController,
+          maxLines: 4,
+          decoration: InputDecoration(
+            hintText: 'shareAppCustomMessageHint'.tr,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: const BorderSide(color: primaryGreen, width: 2),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(),
+            child: Text('cancel'.tr,
+                style: const TextStyle(color: Colors.grey)),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: primaryGreen,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10)),
+            ),
+            icon: const Icon(Icons.send_rounded, size: 18),
+            label: Text('shareNow'.tr),
+            onPressed: () async {
+              final textToShare = messageController.text.trim().isNotEmpty
+                  ? messageController.text.trim()
+                  : 'shareAppMessage'.tr;
+              Navigator.of(dialogCtx).pop();
+              try {
+                final ShareResult result = await SharePlus.instance.share(
+                  ShareParams(
+                    text: textToShare,
+                    subject: 'shareAppSubject'.tr,
+                  ),
+                );
+                // Track sharing metrics in Firestore
+                final uid = FirebaseAuth.instance.currentUser?.uid;
+                if (uid != null &&
+                    result.status != ShareResultStatus.dismissed) {
+                  await FirebaseFirestore.instance
+                      .collection('users')
+                      .doc(uid)
+                      .set({
+                    'app_shares_count': FieldValue.increment(1),
+                    'last_app_share_at': FieldValue.serverTimestamp(),
+                    'last_app_share_channel':
+                        result.raw.isNotEmpty ? result.raw : 'native_share',
+                    'last_app_share_status': result.status.name,
+                  }, SetOptions(merge: true));
+                }
+                if (context.mounted &&
+                    result.status == ShareResultStatus.success) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text('shareSuccessToast'.tr),
+                      backgroundColor: primaryGreen,
+                    ),
+                  );
+                }
+              } catch (e) {
+                debugPrint('Erreur partage app: $e');
+              }
+            },
+          ),
+        ],
+      ),
+    ).then((_) => messageController.dispose());
+  }
 
   // --- 1. MODIFIER LE PSEUDO (LIMITE DE 1 FOIS PAR MOIS / 30 JOURS) ---
   void _handleChangeUsername(BuildContext context) async {
@@ -32616,14 +32835,15 @@ Future<void> maybeShowAppRatingDialog(BuildContext context) async {
         builder: (ctx, setDialogState) => AlertDialog(
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: const Row(
+          title: Row(
             children: [
-              Icon(Icons.star_rounded, color: Colors.amber, size: 30),
-              SizedBox(width: 8),
+              const Icon(Icons.star_rounded, color: Colors.amber, size: 30),
+              const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'Vous aimez WalkMoney ?',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                  'rateDialogTitle'.tr,
+                  style: const TextStyle(
+                      fontWeight: FontWeight.bold, fontSize: 18),
                 ),
               ),
             ],
@@ -32685,9 +32905,9 @@ Future<void> maybeShowAppRatingDialog(BuildContext context) async {
                 await prefs.setBool('app_rating_never_show', true);
                 if (dialogCtx.mounted) Navigator.pop(dialogCtx);
               },
-              child: const Text(
-                'Ne plus afficher',
-                style: TextStyle(color: Colors.grey),
+              child: Text(
+                'dontShowAgain'.tr,
+                style: const TextStyle(color: Colors.grey),
               ),
             ),
             ElevatedButton(
@@ -32704,7 +32924,7 @@ Future<void> maybeShowAppRatingDialog(BuildContext context) async {
                 await prefs.setInt('app_rating_later_until', snoozeUntil);
                 if (dialogCtx.mounted) Navigator.pop(dialogCtx);
               },
-              child: const Text('Plus tard'),
+              child: Text('later'.tr),
             ),
           ],
         ),
