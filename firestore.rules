@@ -51,7 +51,8 @@ service cloud.firestore {
         'current_level',
         'unlocked_badges',
         'total_distance_km',
-        'total_trips_count'
+        'total_trips_count',
+        'username'
       ]);
       // Suppression gérée exclusivement par la Cloud Function deleteUserAccount (empêche l'exploit delete+recreate)
       allow delete: if isAdmin();
@@ -67,18 +68,28 @@ service cloud.firestore {
         && (!('lame_points' in request.resource.data) || request.resource.data.lame_points == 0)
         && (!('total_lame_earned' in request.resource.data) || request.resource.data.total_lame_earned == 0)
         && (!('is_vip' in request.resource.data) || request.resource.data.is_vip == false)
+        && (!('revenuecat_active' in request.resource.data) || request.resource.data.revenuecat_active == false)
+        && !('stripe_subscription_status' in request.resource.data)
         && (!('role' in request.resource.data) || request.resource.data.role == 'user')
+        && (!('current_level' in request.resource.data) || request.resource.data.current_level == 1)
+        && (!('total_distance_km' in request.resource.data) || request.resource.data.total_distance_km == 0)
+        && (!('total_trips_count' in request.resource.data) || request.resource.data.total_trips_count == 0)
+        && (!('total_calories_burned' in request.resource.data) || request.resource.data.total_calories_burned == 0)
+        && (!('consecutive_logins' in request.resource.data) || request.resource.data.consecutive_logins == 0)
+        && (!('friend_ids' in request.resource.data) || request.resource.data.friend_ids.size() == 0)
         && !('active_boost_multiplier' in request.resource.data)
         && !('active_boost_expires_at' in request.resource.data)
         && !('vip_expires_at' in request.resource.data)
         && (!('unlocked_badges' in request.resource.data) || request.resource.data.unlocked_badges.size() == 0);
 
-      // Mise à jour : STRICTEMENT par le propriétaire (les relations d'amis sont gérées par Cloud Functions sécurisées)
+      // Mise à jour : STRICTEMENT par le propriétaire (les champs sensibles et relations d'amis sont gérés par Cloud Functions sécurisées)
       allow update: if isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'lame_points',
         'total_lame_earned',
         'is_vip',
         'vip_expires_at',
+        'revenuecat_active',
+        'stripe_subscription_status',
         'active_boost_multiplier',
         'active_boost_expires_at',
         'role',
@@ -89,15 +100,25 @@ service cloud.firestore {
         'total_trips_count',
         'total_calories_burned',
         'consecutive_logins',
+        'last_login_date',
         'ad_points',
         'store_boosts',
         'stripe_customer_id',
         'stripe_subscription_id',
-        'stripe_subscription_item_id'
+        'stripe_subscription_item_id',
+        'friend_ids',
+        'friend_requests_sent',
+        'friend_requests_received',
+        'home_address_string',
+        'home_address_coordinates',
+        'last_address_update_time',
+        'last_home_address_change',
+        'username',
+        'last_username_change'
       ]);
 
-      // Suppression du compte (RGPD Art. 17) par le propriétaire ou l'admin
-      allow delete: if isOwner(userId) || isAdmin();
+      // Suppression du compte (RGPD Art. 17) gérée exclusivement par la Cloud Function deleteUserAccount (empêche l'exploit delete+recreate)
+      allow delete: if isAdmin();
 
       // ── SOUS-COLLECTIONS UTILISATEUR ──────────────────────────────────────
 
@@ -124,6 +145,13 @@ service cloud.firestore {
       match /cashback_history/{cbId} {
         allow read: if isOwner(userId) || isAdmin();
         allow write: if false;
+      }
+
+      // Notifications in-app (Création serveur uniquement; le propriétaire peut lire et marquer comme lues)
+      match /notifications/{notifId} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow update: if isOwner(userId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+        allow create, delete: if false;
       }
     }
 
@@ -154,6 +182,7 @@ service cloud.firestore {
         'loyalty_progress',
         'last_ocr_timestamp',
         'last_bid_timestamp',
+        'last_store_boost_timestamp',
         'total_lames_spent'
       ]);
       allow update: if isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -179,6 +208,7 @@ service cloud.firestore {
         'loyalty_progress',
         'last_ocr_timestamp',
         'last_bid_timestamp',
+        'last_store_boost_timestamp',
         'total_lames_spent'
       ]);
       allow delete: if false;
@@ -210,6 +240,7 @@ service cloud.firestore {
       // Le client peut progresser, mais seul le serveur (processReceiptOCR / validateTrip) peut certifier la preuve ou valider la récompense
       allow update: if isAuthenticated() 
         && request.resource.data.user_id == request.auth.uid
+        && !(resource.data.get('reward_already_credited', false) == true && request.resource.data.get('reward_already_credited', false) != true)
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['reward_already_credited'])
             || request.resource.data.reward_already_credited == false)
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -218,6 +249,7 @@ service cloud.firestore {
             'verified_proof_count',
             'last_verified_receipt_token'
         ])
+        && !(resource.data.get('status', '') == 'rewardClaimed' && request.resource.data.get('status', '') != 'rewardClaimed')
         && (!('status' in request.resource.data) || request.resource.data.status != 'rewardClaimed' || (resource != null && resource.data.status == 'rewardClaimed'));
       allow delete: if isAdmin();
     }
@@ -230,7 +262,11 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin();
 
       match /store_transactions/{transId} {
-        allow read: if isAuthenticated();
+        allow read: if isAuthenticated() && (
+          resource.data.user_id == request.auth.uid ||
+          get(/databases/$(database)/documents/stores/$(storeId)).data.owner_id == request.auth.uid ||
+          isAdmin()
+        );
         allow write: if false; // Écriture exclusivement gérée par claimCashback
       }
     }
@@ -307,8 +343,7 @@ service cloud.firestore {
     // ── GESTION DE L'UNICITÉ DES PSEUDOS (Item 67) ───────────────────────────
     match /usernames/{username} {
       allow read: if true;
-      allow create: if isAuthenticated() && request.resource.data.uid == request.auth.uid;
-      allow update, delete: if false;
+      allow write: if false; // Réservation et libération gérées exclusivement par Cloud Functions (claimInitialUsername / updateUsername)
     }
 
     // ── EMAILS TRANSACTIONNELS (Item 59 : Accès serveur exclusif) ────────────

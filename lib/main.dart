@@ -2802,6 +2802,10 @@ class NavigationController extends GetxController {
   void onClose() {
     _bgArrivalSub?.cancel();
     _bgCheatSub?.cancel();
+    positionStream?.cancel();
+    _gpsWatchdogTimer?.cancel();
+    independentStayStream?.cancel();
+    independentStayTimer?.cancel();
     super.onClose();
   }
 
@@ -3333,10 +3337,8 @@ class NavigationController extends GetxController {
     } else {
       // 🍏 iOS : configuration optimisée pour éviter les trous
       final currentMode = homeController.currentTravelMode.value;
-      final bool isWalking = currentMode == TravelMode.walking ||
-          currentMode == Constants.modeWalking;
-      final bool isCycling = currentMode == TravelMode.bicycling ||
-          currentMode == Constants.modeCycling;
+      final bool isWalking = currentMode == TravelMode.walking;
+      final bool isCycling = currentMode == TravelMode.bicycling;
 
       settings = AppleSettings(
         accuracy: LocationAccuracy.bestForNavigation,
@@ -3426,12 +3428,9 @@ class NavigationController extends GetxController {
 
     // 🚀 2. DONNER LA VRAIE POSITION AU FILTRE AVEC LA VITESSE LISSÉE !
     final currentMode = homeController.currentTravelMode.value;
-    final bool isWalking = currentMode == TravelMode.walking ||
-        currentMode == Constants.modeWalking;
-    final bool isCycling = currentMode == TravelMode.bicycling ||
-        currentMode == Constants.modeCycling;
-    final bool isTransit = currentMode == TravelMode.transit ||
-        currentMode == Constants.modeTransit;
+    final bool isWalking = currentMode == TravelMode.walking;
+    final bool isCycling = currentMode == TravelMode.bicycling;
+    final bool isTransit = currentMode == TravelMode.transit;
     homeController.kinematicFilter.updateRealPosition(
       position,
       isWalkingMode: isWalking,
@@ -3930,12 +3929,9 @@ class NavigationController extends GetxController {
 
     // ═══ Démarrer l'accéléromètre ═══
     final currentNavMode = homeController.currentTravelMode.value;
-    final bool isWalkMode = currentNavMode == TravelMode.walking ||
-        currentNavMode == Constants.modeWalking;
-    final bool isBikeMode = currentNavMode == TravelMode.bicycling ||
-        currentNavMode == Constants.modeCycling;
-    final bool isTransitMode = currentNavMode == TravelMode.transit ||
-        currentNavMode == Constants.modeTransit;
+    final bool isWalkMode = currentNavMode == TravelMode.walking;
+    final bool isBikeMode = currentNavMode == TravelMode.bicycling;
+    final bool isTransitMode = currentNavMode == TravelMode.transit;
     homeController.kinematicFilter.accelDetector.setMode(
       isWalking: isWalkMode,
       isCycling: isBikeMode,
@@ -4060,8 +4056,11 @@ class NavigationController extends GetxController {
           // Variance < 0.2 sur 15 mesures = vitesse trop constante (voiture à faible vitesse)
           double avgSpeed = _recentWalkingSpeeds.reduce((a, b) => a + b) /
               _recentWalkingSpeeds.length;
-          if (variance < 0.2 && avgSpeed > 7.0) {
-            _handleSpeedViolation(avgSpeed, mode);
+          if (variance < 0.08 && avgSpeed > 7.0) {
+            _recentWalkingSpeeds.clear();
+            if (_handleSpeedViolation(avgSpeed, mode)) {
+              return true;
+            }
           }
         }
       }
@@ -4575,6 +4574,14 @@ class NavigationController extends GetxController {
       _lastOnRouteTime = DateTime.now();
       _cumulatedDeviationMeters = 0.0;
 
+      // Synchroniser la nouvelle polyline recalculée pour le suivi anti-triche en arrière-plan
+      try {
+        final newPolyJson = jsonEncode(homeController.polylineCoordinates
+            .map((p) => [p.latitude, p.longitude])
+            .toList());
+        SecureBgStorage.setString('bg_route_polyline', newPolyJson);
+      } catch (_) {}
+
       // Forcer la mise à jour des marqueurs diagnostiques
       homeController._updateDiagnosticMarkers();
 
@@ -4632,6 +4639,15 @@ class NavigationController extends GetxController {
             onPressed: () {
               homeController.currentTravelMode.value = newMode;
               speedController.setExpectedTravelMode(newMode);
+              final String bgModeStr = newMode == TravelMode.bicycling
+                  ? 'bicycling'
+                  : (newMode == TravelMode.transit ? 'transit' : 'walking');
+              SecureBgStorage.setString('bg_travel_mode', bgModeStr);
+              homeController.kinematicFilter.accelDetector.setMode(
+                isWalking: newMode == TravelMode.walking,
+                isCycling: newMode == TravelMode.bicycling,
+                isTransit: newMode == TravelMode.transit,
+              );
               _speedHistory.clear();
               _highSpeedBurstStartTime = null;
               _isSwitchingModeDialogTrace = false;
@@ -5641,10 +5657,11 @@ class NavigationController extends GetxController {
       _showNotification(
           '📍 ' + 'zoneReached'.tr, 'stayInZoneToValidate'.tr,
           id: 3);
-      startIndependentStayTimer(activeChallenge!);
+      final stayChallenge = activeChallenge!;
       stopNavigation(
           keepChallengeCallbacks:
-              true); // On garde le callback pour la fin du timer !
+              true); // On nettoie d'abord la route, puis on affiche la zone de maintien !
+      startIndependentStayTimer(stayChallenge);
     } else if (isStoreTrip) {
       // Trajet Magasin : on évite la double popup (Recap + Popup Magasin) en déclenchant
       // directement le flux d'arrivée magasin (qui affiche la récompense + l'option ticket).
@@ -6972,9 +6989,9 @@ class InstructionHeader extends GetView<NavigationController> {
       IconData modeIcon = Icons.directions_walk;
       Color bgColor = Colors.green[800]!;
 
-      if (mode == TravelMode.bicycling || mode == Constants.modeCycling) {
+      if (mode == TravelMode.bicycling) {
         modeIcon = Icons.directions_bike;
-      } else if (mode == TravelMode.transit || mode == Constants.modeTransit) {
+      } else if (mode == TravelMode.transit) {
         modeIcon = Icons.directions_bus;
         // Couleur basée sur l'état structuré (multilingue, indépendant de la langue)
         final status = controller.transitScheduleStatus.value;
@@ -7062,7 +7079,7 @@ class TransitStatusWidget extends GetView<NavigationController> {
       final mode = controller.homeController.currentTravelMode.value;
 
       // N'afficher ce widget que pour le transit
-      if (mode != TravelMode.transit && mode != Constants.modeTransit) {
+      if (mode != TravelMode.transit) {
         return Container();
       }
 
@@ -9402,6 +9419,10 @@ void onBackgroundServiceStart(ServiceInstance service) async {
   });
 
   service.on('start_navigation_tracking').listen((event) async {
+    final String? eventMode = event?['travel_mode']?.toString();
+    if (eventMode != null && eventMode.isNotEmpty) {
+      await SecureBgStorage.setString('bg_travel_mode', eventMode);
+    }
     startBackgroundTracking(true);
 
     // Ne réinitialiser les compteurs anti-triche QUE lors d'un NOUVEAU trajet (reset_counters == true),
@@ -9429,6 +9450,16 @@ void onBackgroundServiceStart(ServiceInstance service) async {
   });
 
   service.on('stop_navigation_tracking').listen((event) async {
+    // Réinitialiser aussi les variables anti-triche en mémoire pour éviter tout état résiduel entre trajets
+    bgRecentSpeeds.clear();
+    bgCarSpeedHits.clear();
+    bgTransitOffRouteSince = null;
+    bgCumulatedDeviationMeters = 0.0;
+    bgLastOnRoutePosition = null;
+    bgHighSpeedBurstStartTime = null;
+    _lastNavPosition = null;
+    _lastNavTime = null;
+
     final prefs = await SharedPreferences.getInstance();
     await SecureBgStorage.setBool('bg_is_navigating', false);
     await SecureBgStorage.remove('bg_cumulated_deviation');
@@ -9459,6 +9490,11 @@ void onBackgroundServiceStart(ServiceInstance service) async {
 
   // NOUVEAU : Écouter la demande d'arrêt complet du service pour économiser la batterie
   service.on('stop_service').listen((event) async {
+    bgTimer?.cancel();
+    bgPositionStream?.cancel();
+    iosKeepAliveStream?.cancel();
+    bgPositionStream = null;
+    iosKeepAliveStream = null;
     print('[BG] Arrêt complet du service en arrière-plan demandé.');
     service.stopSelf();
   });
@@ -11705,7 +11741,7 @@ class _MainScreenControllerState extends State<MainScreenController>
       if (DateTime.now().millisecondsSinceEpoch - ts > 6 * 3600 * 1000) {
         return; // Trop ancien (> 6h)
       }
-      final int gain = (data['gain'] as num?)?.toInt() ?? 0;
+      final double gain = (data['gain'] as num?)?.toDouble() ?? 0.0;
       final double dist = (data['distanceMeters'] as num?)?.toDouble() ?? 0.0;
       final double dur = (data['durationSeconds'] as num?)?.toDouble() ?? 0.0;
       final String mode = data['travelMode']?.toString() ?? 'walking';
@@ -11915,7 +11951,7 @@ class _MainScreenControllerState extends State<MainScreenController>
     try {
       await FirebaseFunctions.instance
           .httpsCallable('syncAdPointDecay')
-          .call()
+          .call({'clientBuildNumber': CURRENT_APP_BUILD_NUMBER})
           .timeout(const Duration(seconds: 8));
     } catch (e) {
       debugPrint("Erreur persistance décroissance ad points: $e");
@@ -12046,7 +12082,7 @@ class _MainScreenControllerState extends State<MainScreenController>
       if (tripId != null) {
         SharedPreferences.getInstance()
             .then((prefs) => prefs.remove('bg_pending_arrival_json'))
-            .catchError((_) {});
+            .catchError((_) => false);
       }
 
       // Mise à jour INSTANTANÉE du solde local (sans attendre le rechargement Firestore)
@@ -13289,6 +13325,10 @@ class _DefisScreenState extends State<DefisScreen> {
     );
 
     if (pickedLocation != null) {
+      if (!mounted) {
+        locationCtrl.dispose();
+        return;
+      }
       final newUsed = _locationChangesUsed + 1;
       setState(() {
         _customChallengeLocation = pickedLocation;
@@ -13509,6 +13549,7 @@ class _DefisScreenState extends State<DefisScreen> {
             'destination': destStr,
             'mode': 'transit',
             'alternatives': true,
+            'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
           });
           final data = Map<String, dynamic>.from(result.data as Map);
 
@@ -14609,8 +14650,7 @@ out center 20;
                                                 } on FirebaseFunctionsException catch (e) {
                                                   if (mounted) {
                                                     final bool alreadyClaimed =
-                                                        e.code == 'already-exists' ||
-                                                            e.code == 'failed-precondition';
+                                                        e.code == 'already-exists';
                                                     setState(() {
                                                       if (alreadyClaimed) {
                                                         _superChallengeClaimedInSession =
@@ -15109,8 +15149,9 @@ class _DefisCardState extends State<DefisCard> {
 
   Future<String> _uploadProofImage(File imageFile) async {
     try {
+      final ext = p.extension(imageFile.path);
       final fileName =
-          '${widget.currentUserId}_${widget.challenge.id}_${DateTime.now().millisecondsSinceEpoch}.${p.extension(imageFile.path)}';
+          '${widget.currentUserId}_${widget.challenge.id}_${DateTime.now().millisecondsSinceEpoch}${ext.isNotEmpty ? ext : '.jpg'}';
       final ref = _firebaseStorage
           .ref('challenge_proofs/${widget.currentUserId}/$fileName');
       UploadTask uploadTask = ref.putFile(imageFile);
@@ -20960,7 +21001,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     if (Platform.isAndroid) {
       const platform = MethodChannel('com.parrel.walkmoney/widget');
 
-      // Vérifier s'il y a des données d'intent au démarrage
+      // Écouter les clics widget lorsque l'application est déjà ouverte (warm start)
+      platform.setMethodCallHandler((call) async {
+        if (call.method == 'onWidgetClick' && call.arguments != null) {
+          _handleWidgetIntent(call.arguments);
+        }
+      });
+
+      // Vérifier s'il y a des données d'intent au démarrage (cold start)
       try {
         final result = await platform.invokeMethod('getWidgetData');
         if (result != null) {
@@ -22278,6 +22326,8 @@ class _StoreCardState extends State<StoreCard> {
           final bool effectivelySuperPremium =
               data?['effectivelySuperPremium'] == true;
 
+          if (!mounted) return;
+
           if (maxReached) {
             ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('maximumReachedKeepLevel'.tr)));
@@ -23559,7 +23609,9 @@ class _StoreCardState extends State<StoreCard> {
         if (receiptToken != null) 'receiptToken': receiptToken,
       });
 
-      final data = response.data as Map<String, dynamic>?;
+      final data = response.data != null
+          ? Map<String, dynamic>.from(response.data as Map)
+          : null;
       final double finalCb =
           (data?['cashbackAmount'] as num?)?.toDouble() ?? cashbackAmount;
       final double finalLames =
@@ -24940,7 +24992,10 @@ class ProfileBottomSheet extends StatelessWidget {
                           // 🔒 Appel de la Cloud Function sécurisée (qui écrit déjà last_username_change côté serveur)
                           final callable = FirebaseFunctions.instance
                               .httpsCallable('updateUsername');
-                          await callable.call({'newUsername': newPseudo});
+                          await callable.call({
+                            'newUsername': newPseudo,
+                            'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
+                          });
 
                           try {
                             await FirebaseAuth.instance.currentUser
@@ -26290,7 +26345,10 @@ class ProfileBottomSheet extends StatelessWidget {
                         try {
                           await FirebaseFunctions.instance
                               .httpsCallable('removeFriend')
-                              .call({'friendId': userProfile.id});
+                              .call({
+                            'friendId': userProfile.id,
+                            'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
+                          });
                           if (Get.isRegistered<LeaderboardController>()) {
                             await Get.find<LeaderboardController>().fetchFriendIds();
                           }
@@ -26332,7 +26390,10 @@ class ProfileBottomSheet extends StatelessWidget {
     try {
       await FirebaseFunctions.instance
           .httpsCallable('sendFriendRequest')
-          .call({'friendId': friendId});
+          .call({
+        'friendId': friendId,
+        'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
+      });
 
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -26729,8 +26790,11 @@ class ProfileBottomSheet extends StatelessWidget {
                                           await FirebaseFunctions.instance
                                               .httpsCallable(
                                                   'sendFriendRequest')
-                                              .call(
-                                                  {'friendId': foundFriend!.id});
+                                              .call({
+                                            'friendId': foundFriend!.id,
+                                            'clientBuildNumber':
+                                                CURRENT_APP_BUILD_NUMBER,
+                                          });
                                           if (Get.isRegistered<
                                               LeaderboardController>()) {
                                             Get.find<LeaderboardController>()
@@ -26807,7 +26871,11 @@ class ProfileBottomSheet extends StatelessWidget {
                                   try {
                                     await FirebaseFunctions.instance
                                         .httpsCallable('acceptFriendRequest')
-                                        .call({'friendId': reqId});
+                                        .call({
+                                      'friendId': reqId,
+                                      'clientBuildNumber':
+                                          CURRENT_APP_BUILD_NUMBER,
+                                    });
                                     if (Get.isRegistered<LeaderboardController>()) {
                                       await Get.find<LeaderboardController>().fetchFriendIds();
                                     }
@@ -26824,7 +26892,11 @@ class ProfileBottomSheet extends StatelessWidget {
                                   try {
                                     await FirebaseFunctions.instance
                                         .httpsCallable('rejectFriendRequest')
-                                        .call({'friendId': reqId});
+                                        .call({
+                                      'friendId': reqId,
+                                      'clientBuildNumber':
+                                          CURRENT_APP_BUILD_NUMBER,
+                                    });
                                     if (ctx.mounted) Navigator.pop(ctx);
                                   } catch (e) {
                                     debugPrint('Erreur rejectFriendRequest: $e');
@@ -29530,7 +29602,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
       ),
     );
 
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
 
     setState(() => _isClaiming = true);
     try {
@@ -29543,7 +29615,7 @@ class _OfferActionPageState extends State<OfferActionPage> {
           widget.offer.title, _emailController.text.trim(),
           isInstantApproval: isInstant);
 
-      if (success) {
+      if (success && mounted) {
         setState(() {
           _isOfferClaimed = true;
         });
@@ -30017,6 +30089,7 @@ class _AuctionScreenState extends State<AuctionScreen> {
                 bidderProfile.data()?['username'] as String?;
           }
 
+          if (!mounted) return;
           setState(() {
             _contestDetails = {
               ...data,
@@ -32877,12 +32950,16 @@ Future<void> maybeShowAppRatingDialog(BuildContext context) async {
                       if (dialogCtx.mounted) Navigator.pop(dialogCtx);
                       if (starValue >= 4) {
                         final String storeUrl = (!kIsWeb && Platform.isIOS)
-                            ? (dotenv.env['IOS_APP_STORE_URL'] ??
-                                'https://apps.apple.com/app/walkmoney/id0000000000')
+                            ? ((dotenv.isInitialized
+                                    ? dotenv.env['IOS_STORE_URL']
+                                    : null) ??
+                                'https://apps.apple.com/app/walkmoney')
                             : 'https://play.google.com/store/apps/details?id=com.parrel.walkmoney';
                         final Uri storeUri = Uri.parse(storeUrl);
-                        await launchUrl(storeUri,
-                            mode: LaunchMode.externalApplication);
+                        try {
+                          await launchUrl(storeUri,
+                              mode: LaunchMode.externalApplication);
+                        } catch (_) {}
                       } else if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(

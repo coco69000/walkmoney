@@ -21,7 +21,11 @@ class MainActivity: FlutterActivity() {
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "getWidgetData" -> {
-                    result.success(getIntentData())
+                    val data = getIntentData()
+                    if (data != null) {
+                        clearWidgetIntent()
+                    }
+                    result.success(data)
                 }
                 "updateWidget" -> {
                     // Force la mise à jour de tous les widgets actifs
@@ -47,6 +51,7 @@ class MainActivity: FlutterActivity() {
         // Envoi immédiat à Flutter si l'application est déjà en mémoire (warm start)
         val data = getIntentData()
         if (data != null) {
+            clearWidgetIntent()
             widgetChannel?.invokeMethod("onWidgetClick", data)
         }
     }
@@ -63,6 +68,16 @@ class MainActivity: FlutterActivity() {
         } else if (intent?.action == "SHOW_ROUTE_OPTIONS") {
             // Pour l'action SHOW_ROUTE_OPTIONS, on ouvre simplement l'app
             // L'utilisateur pourra voir ses trajets favoris et choisir le mode de transport
+        }
+    }
+
+    private fun clearWidgetIntent() {
+        val currentIntent = getIntent()
+        if (currentIntent?.action == "START_FAVORITE_ROUTE" || currentIntent?.action == "SHOW_ROUTE_OPTIONS") {
+            setIntent(Intent(currentIntent).apply {
+                action = null
+                replaceExtras(Bundle())
+            })
         }
     }
 

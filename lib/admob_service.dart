@@ -9,6 +9,7 @@ import 'package:google_mobile_ads/google_mobile_ads.dart';
 class AdMobService {
   static RewardedAd? _rewardedAd;
   static bool _isAdLoading = false;
+  static bool _isShowingAd = false;
   static bool _canRequestAds = false;
   static bool _sdkInitialized = false;
   static final List<VoidCallback> _pendingOnLoaded = [];
@@ -24,9 +25,11 @@ class AdMobService {
           ? 'ca-app-pub-3940256099942544/5224354917'
           : 'ca-app-pub-3940256099942544/1712485313';
     }
-    final envId = Platform.isAndroid
-        ? dotenv.env['ADMOB_REWARDED_ANDROID']
-        : dotenv.env['ADMOB_REWARDED_IOS'];
+    final envId = dotenv.isInitialized
+        ? (Platform.isAndroid
+            ? dotenv.env['ADMOB_REWARDED_ANDROID']
+            : dotenv.env['ADMOB_REWARDED_IOS'])
+        : null;
     if (envId != null && envId.trim().isNotEmpty) {
       return envId.trim();
     }
@@ -108,10 +111,20 @@ class AdMobService {
         params,
         () async {
           try {
-            await ConsentForm.loadAndShowConsentFormIfRequired((formError) {
+            await ConsentForm.loadAndShowConsentFormIfRequired((formError) async {
               if (formError != null) {
                 debugPrint('⚠️ AdMob UMP formError: ${formError.message}');
               }
+              // Si le formulaire a été validé après le timeout initial, initialiser le SDK ici
+              try {
+                _canRequestAds = await ConsentInformation.instance.canRequestAds();
+                if (_canRequestAds && !_sdkInitialized) {
+                  await MobileAds.instance.initialize();
+                  _sdkInitialized = true;
+                  debugPrint('✅ AdMob: SDK initialisé après validation différée UMP');
+                  loadRewardedAd();
+                }
+              } catch (_) {}
               if (!completer.isCompleted) completer.complete();
             });
           } catch (e) {
@@ -213,31 +226,36 @@ class AdMobService {
     VoidCallback? onAdFailedToShow,
     VoidCallback? onAdClosed,
   }) {
-    if (_rewardedAd == null) {
+    final ad = _rewardedAd;
+    if (ad == null || _isShowingAd) {
       debugPrint(
-          '⚠️ AdMob: Aucune pub disponible. Tentative de rechargement...');
-      loadRewardedAd();
+          '⚠️ AdMob: Aucune pub disponible ou déjà en cours d\'affichage. Tentative de rechargement...');
+      if (!_isShowingAd) loadRewardedAd();
       if (onAdFailedToShow != null) onAdFailedToShow();
       return;
     }
 
-    _rewardedAd!.fullScreenContentCallback = FullScreenContentCallback(
-      onAdDismissedFullScreenContent: (ad) {
-        ad.dispose();
-        _rewardedAd = null;
+    // Consommer immédiatement la référence pour éviter tout double-affichage concurrent
+    _rewardedAd = null;
+    _isShowingAd = true;
+
+    ad.fullScreenContentCallback = FullScreenContentCallback(
+      onAdDismissedFullScreenContent: (dismissedAd) {
+        _isShowingAd = false;
+        dismissedAd.dispose();
         loadRewardedAd(); // Recharger immédiatement pour la prochaine fois
         if (onAdClosed != null) onAdClosed();
       },
-      onAdFailedToShowFullScreenContent: (ad, error) {
+      onAdFailedToShowFullScreenContent: (failedAd, error) {
+        _isShowingAd = false;
         debugPrint('❌ AdMob: Échec affichage pub: $error');
-        ad.dispose();
-        _rewardedAd = null;
+        failedAd.dispose();
         loadRewardedAd();
         if (onAdFailedToShow != null) onAdFailedToShow();
       },
     );
 
-    _rewardedAd!.show(
+    ad.show(
       onUserEarnedReward: (adWithoutView, reward) {
         debugPrint(
             '🎉 AdMob: Récompense obtenue : ${reward.amount} ${reward.type}');
@@ -307,25 +325,28 @@ class AdMobService {
             closeLoaderSafely();
           });
         }
-        return Center(
-          child: Card(
-            color: Colors.white,
-            shape: const RoundedRectangleBorder(
-                borderRadius: BorderRadius.all(Radius.circular(16))),
-            child: Padding(
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 28.0, vertical: 20.0),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const CircularProgressIndicator(color: Color(0xFF2E7D32)),
-                  const SizedBox(height: 16),
-                  Text(
-                    'adLoading'.tr,
-                    style: const TextStyle(
-                        fontWeight: FontWeight.bold, fontSize: 14),
-                  ),
-                ],
+        return PopScope(
+          canPop: false,
+          child: Center(
+            child: Card(
+              color: Colors.white,
+              shape: const RoundedRectangleBorder(
+                  borderRadius: BorderRadius.all(Radius.circular(16))),
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 28.0, vertical: 20.0),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const CircularProgressIndicator(color: Color(0xFF2E7D32)),
+                    const SizedBox(height: 16),
+                    Text(
+                      'adLoading'.tr,
+                      style: const TextStyle(
+                          fontWeight: FontWeight.bold, fontSize: 14),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

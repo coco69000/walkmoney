@@ -116,6 +116,7 @@ class FavoriteRoutesWidgetProvider : AppWidgetProvider() {
             putExtra("lat", route.optDouble("lat", 0.0))
             putExtra("lng", route.optDouble("lng", 0.0))
             
+            putExtra("route_index", index)
             putExtra("route_name", route.optString("name"))
             putExtra("route_destination", route.optString("address", route.optString("destination")))
         }
@@ -134,9 +135,9 @@ class FavoriteRoutesWidgetProvider : AppWidgetProvider() {
         private fun getFavoriteRoutes(context: Context): JSONArray {
             return try {
                 val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-                // On cherche d'abord la clé Flutter, sinon les clés alternatives
-                val json = prefs.getString("flutter.favorite_trips_data", null)
-                        ?: prefs.getString("flutter.favorite_routes", null)
+                // On cherche d'abord la clé active Flutter (favorite_routes), puis la clé legacy en fallback
+                val json = prefs.getString("flutter.favorite_routes", null)
+                        ?: prefs.getString("flutter.favorite_trips_data", null)
                         ?: "[]"
                 JSONArray(json)
             } catch (e: Exception) {

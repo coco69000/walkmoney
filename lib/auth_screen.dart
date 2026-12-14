@@ -122,6 +122,7 @@ class AuthController extends GetxController {
   }
 
   Future<void> submitAuth(BuildContext context) async {
+    if (isLoadingAuth.value) return;
     final l10n = context.tr;
     final email = emailController.text.trim();
     final password = passwordController.text.trim();
@@ -285,7 +286,12 @@ class AuthController extends GetxController {
           // Nettoyer le compte Auth nouvellement créé si le pseudo vient d'être pris
           try {
             await user.delete();
-          } catch (_) {}
+          } catch (_) {
+            // Repli : déconnecter l'utilisateur pour éviter un compte fantôme non initialisé
+            try {
+              await fb_auth.FirebaseAuth.instance.signOut();
+            } catch (_) {}
+          }
           rethrow;
         }
 
@@ -354,6 +360,17 @@ class AuthController extends GetxController {
       } else {
         errorMessage = e.message ?? errorMessage;
       }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (Get.overlayContext != null) {
+          Get.snackbar(l10n.error, errorMessage,
+              backgroundColor: Colors.red, colorText: Colors.white);
+        }
+      });
+    } on FirebaseFunctionsException catch (e) {
+      final l10n = currentL10n;
+      final errorMessage = (e.message != null && e.message!.trim().isNotEmpty)
+          ? e.message!
+          : l10n.authError;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (Get.overlayContext != null) {
           Get.snackbar(l10n.error, errorMessage,
@@ -861,11 +878,15 @@ class AuthScreen extends StatelessWidget {
                                           style: const TextStyle(
                                               fontSize: 12, color: textDark)),
                                       GestureDetector(
-                                        onTap: () => launchUrl(
-                                          Uri.parse(
-                                              'https://walkmoney-1cdad.web.app/cgu'),
-                                          mode: LaunchMode.externalApplication,
-                                        ),
+                                        onTap: () async {
+                                          try {
+                                            await launchUrl(
+                                              Uri.parse(
+                                                  'https://walkmoney-1cdad.web.app/cgu'),
+                                              mode: LaunchMode.externalApplication,
+                                            );
+                                          } catch (_) {}
+                                        },
                                         child: Text(
                                           l10n.cguAndEula,
                                           style: const TextStyle(
@@ -880,11 +901,15 @@ class AuthScreen extends StatelessWidget {
                                           style: const TextStyle(
                                               fontSize: 12, color: textDark)),
                                       GestureDetector(
-                                        onTap: () => launchUrl(
-                                          Uri.parse(
-                                              'https://walkmoney-1cdad.web.app/privacy'),
-                                          mode: LaunchMode.externalApplication,
-                                        ),
+                                        onTap: () async {
+                                          try {
+                                            await launchUrl(
+                                              Uri.parse(
+                                                  'https://walkmoney-1cdad.web.app/privacy'),
+                                              mode: LaunchMode.externalApplication,
+                                            );
+                                          } catch (_) {}
+                                        },
                                         child: Text(
                                           l10n.privacyPolicy,
                                           style: const TextStyle(

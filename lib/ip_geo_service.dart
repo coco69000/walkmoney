@@ -49,22 +49,23 @@ class IpGeoService {
         } catch (_) {}
       }
 
-      // Requête HTTP principale avec fallback en cas de rate-limit 429
-      http.Response? response;
+      // Requête HTTP principale avec fallback en cas de rate-limit 429 ou réponse invalide
       try {
-        response = await http
+        final response = await http
             .get(Uri.parse('https://ipapi.co/json/'))
             .timeout(const Duration(seconds: 3));
+        if (response.statusCode == 200) {
+          final Map<String, dynamic> data =
+              json.decode(response.body) as Map<String, dynamic>;
+          if (data['error'] != true &&
+              (data['country_code'] != null || data['country_name'] != null)) {
+            _memoryCache = data;
+            await prefs.setString(_prefKeyData, json.encode(data));
+            await prefs.setInt(_prefKeyTime, now);
+            return data;
+          }
+        }
       } catch (_) {}
-
-      if (response != null && response.statusCode == 200) {
-        final Map<String, dynamic> data =
-            json.decode(response.body) as Map<String, dynamic>;
-        _memoryCache = data;
-        await prefs.setString(_prefKeyData, json.encode(data));
-        await prefs.setInt(_prefKeyTime, now);
-        return data;
-      }
 
       // Repli transparent en HTTPS uniquement sur ipwho.is si ipapi.co est limité ou indisponible
       try {
