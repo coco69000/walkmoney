@@ -640,60 +640,60 @@ exports.processReceiptOCR = onCall({ memory: '1GiB', timeoutSeconds: 120 }, asyn
                 const userChallengeRef = admin.firestore().collection('user_challenges').doc(`${userId}_${challengeId}`);
 
                 await admin.firestore().runTransaction(async (transaction) => {
-                        const [proofClaimDoc, proofHashClaimDoc, cashbackImgDoc] = await Promise.all([
-                            transaction.get(proofClaimRef),
-                            transaction.get(proofHashClaimRef),
-                            transaction.get(cashbackImgClaimRef)
-                        ]);
-                        if (proofClaimDoc.exists || proofHashClaimDoc.exists) {
-                            throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été utilisé pour un défi.');
-                        }
-                        if (cashbackImgDoc.exists) {
-                            throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été utilisé pour du cashback.');
-                        }
+                    const [proofClaimDoc, proofHashClaimDoc, cashbackImgDoc] = await Promise.all([
+                        transaction.get(proofClaimRef),
+                        transaction.get(proofHashClaimRef),
+                        transaction.get(cashbackImgClaimRef)
+                    ]);
+                    if (proofClaimDoc.exists || proofHashClaimDoc.exists) {
+                        throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été utilisé pour un défi.');
+                    }
+                    if (cashbackImgDoc.exists) {
+                        throw new HttpsError('already-exists', 'Ce ticket de caisse a déjà été utilisé pour du cashback.');
+                    }
 
-                        transaction.set(ocrDocRef, {
-                            user_id: userId,
-                            store_id: storeId,
-                            store_name: safeStoreName,
-                            extracted_text: analysis.extractedText,
-                            extracted_amount: analysis.amount,
-                            extracted_date: analysis.date,
-                            extracted_time: analysis.time || null,
-                            extracted_receipt_number: analysis.receiptNumber || null,
-                            image_hash: imageHash,
-                            store_name_found: analysis.storeNameFound,
-                            created_at: admin.firestore.FieldValue.serverTimestamp(),
-                            expires_at: expiresAt,
-                            used: true,
-                            used_for_challenge_id: challengeId,
-                            claimed_at: admin.firestore.FieldValue.serverTimestamp()
-                        });
-
-                        transaction.set(proofClaimRef, {
-                            user_id: userId,
-                            challenge_id: challengeId,
-                            store_id: storeId,
-                            receipt_token: receiptToken,
-                            created_at: admin.firestore.FieldValue.serverTimestamp()
-                        });
-                        transaction.set(proofHashClaimRef, {
-                            user_id: userId,
-                            challenge_id: challengeId,
-                            store_id: storeId,
-                            receipt_token: receiptToken,
-                            created_at: admin.firestore.FieldValue.serverTimestamp()
-                        });
-
-                        transaction.set(userChallengeRef, {
-                            user_id: userId,
-                            challenge_id: challengeId,
-                            proof_verified: true,
-                            proof_verified_at: admin.firestore.FieldValue.serverTimestamp(),
-                            verified_proof_count: admin.firestore.FieldValue.increment(1),
-                            last_verified_receipt_token: receiptToken
-                        }, { merge: true });
+                    transaction.set(ocrDocRef, {
+                        user_id: userId,
+                        store_id: storeId,
+                        store_name: safeStoreName,
+                        extracted_text: analysis.extractedText,
+                        extracted_amount: analysis.amount,
+                        extracted_date: analysis.date,
+                        extracted_time: analysis.time || null,
+                        extracted_receipt_number: analysis.receiptNumber || null,
+                        image_hash: imageHash,
+                        store_name_found: analysis.storeNameFound,
+                        created_at: admin.firestore.FieldValue.serverTimestamp(),
+                        expires_at: expiresAt,
+                        used: true,
+                        used_for_challenge_id: challengeId,
+                        claimed_at: admin.firestore.FieldValue.serverTimestamp()
                     });
+
+                    transaction.set(proofClaimRef, {
+                        user_id: userId,
+                        challenge_id: challengeId,
+                        store_id: storeId,
+                        receipt_token: receiptToken,
+                        created_at: admin.firestore.FieldValue.serverTimestamp()
+                    });
+                    transaction.set(proofHashClaimRef, {
+                        user_id: userId,
+                        challenge_id: challengeId,
+                        store_id: storeId,
+                        receipt_token: receiptToken,
+                        created_at: admin.firestore.FieldValue.serverTimestamp()
+                    });
+
+                    transaction.set(userChallengeRef, {
+                        user_id: userId,
+                        challenge_id: challengeId,
+                        proof_verified: true,
+                        proof_verified_at: admin.firestore.FieldValue.serverTimestamp(),
+                        verified_proof_count: admin.firestore.FieldValue.increment(1),
+                        last_verified_receipt_token: receiptToken
+                    }, { merge: true });
+                });
 
                 challengeProofVerified = true;
                 console.log(`🔑 Preuve défi validée côté serveur pour ${challengeId} (jeton: ${receiptToken})`);
@@ -2724,170 +2724,170 @@ exports.processDonation = onCall(async (request) => {
             serverIsInstantApproval = isDonationCampaign || rType === 'promoCode' || rType === 'freeOffer';
 
             if (isDonationCampaign) {
-                        const userAmount = Math.round(Number(amount));
+                const userAmount = Math.round(Number(amount));
                 const minCost = (fetchedCost !== undefined && !isNaN(Number(fetchedCost)) && Number(fetchedCost) > 0)
                     ? Math.round(Number(fetchedCost))
                     : 10;
-                    if (!Number.isFinite(userAmount) || userAmount < minCost || userAmount > 100000) {
-                        throw new HttpsError('invalid-argument', `Le montant minimum pour cette campagne est de ${minCost} Lames (entier requis).`);
-                    }
-                    cost = userAmount;
-                } else if (fetchedCost !== undefined && fetchedCost !== null && !isNaN(Number(fetchedCost))) {
-                    cost = Math.round(Number(fetchedCost));
-                    if (cost < 0) {
-                        throw new HttpsError('invalid-argument', 'Coût de l\'offre invalide.');
-                    }
-                    // 🌟 Avantage Premium / VIP : offres boutique (cartes cadeaux, codes promo, bons...) 2x moins chères (-50%)
-                    if (cost > 0) {
-                        const uData = userDoc.data() || {};
-                        if (isEffectiveVip(uData)) {
-                            cost = Math.max(1, Math.ceil(cost / 2));
-                        }
-                    }
-                } else {
+                if (!Number.isFinite(userAmount) || userAmount < minCost || userAmount > 100000) {
+                    throw new HttpsError('invalid-argument', `Le montant minimum pour cette campagne est de ${minCost} Lames (entier requis).`);
+                }
+                cost = userAmount;
+            } else if (fetchedCost !== undefined && fetchedCost !== null && !isNaN(Number(fetchedCost))) {
+                cost = Math.round(Number(fetchedCost));
+                if (cost < 0) {
                     throw new HttpsError('invalid-argument', 'Coût de l\'offre invalide.');
                 }
-
-                // Protection anti-spam / anti-réclamation infinie pour les offres gratuites (eco_cost == 0)
-                let freeClaimRef = null;
-                if (cost === 0 && !isDonationCampaign) {
-                    freeClaimRef = userRef.collection('claimed_free_offers').doc(offerId);
-                    const freeClaimDoc = await transaction.get(freeClaimRef);
-                    if (freeClaimDoc.exists) {
-                        throw new HttpsError('already-exists', 'Vous avez déjà réclamé cette offre gratuite.');
+                // 🌟 Avantage Premium / VIP : offres boutique (cartes cadeaux, codes promo, bons...) 2x moins chères (-50%)
+                if (cost > 0) {
+                    const uData = userDoc.data() || {};
+                    if (isEffectiveVip(uData)) {
+                        cost = Math.max(1, Math.ceil(cost / 2));
                     }
-                }
-
-                // Décrémenter le stock si applicable
-                if (rData.stock !== undefined && rData.stock !== null && rData.stock > 0) {
-                    transaction.update(rewardRef, {
-                        stock: admin.firestore.FieldValue.increment(-1),
-                        updated_at: admin.firestore.FieldValue.serverTimestamp()
-                    });
-                }
-
-                if (freeClaimRef) {
-                    transaction.set(freeClaimRef, {
-                        offer_id: offerId,
-                        claimed_at: admin.firestore.FieldValue.serverTimestamp()
-                    });
-                }
-
-                // Si c'est réellement une campagne solidaire, on met à jour les détails de la campagne
-                if (isDonationCampaign) {
-                    isCampaign = true;
-                    const currentDetails = Object.assign({}, rData.details_json || {});
-                    const currentAmt = Number(currentDetails.current_amount_eco || 0);
-                    const currentDonors = Number(currentDetails.current_donors || 0);
-
-                    currentDetails.current_amount_eco = currentAmt + cost;
-                    currentDetails.current_donors = currentDonors + 1;
-
-                    transaction.update(rewardRef, {
-                        details_json: currentDetails,
-                        updated_at: admin.firestore.FieldValue.serverTimestamp()
-                    });
-
-                    // Enregistrer le don dans la collection campaign_donations pour le classement
-                    const donationRef = admin.firestore().collection('campaign_donations').doc();
-                    const userData = userDoc.data();
-                    transaction.set(donationRef, {
-                        campaign_id: offerId,
-                        offer_id: offerId,
-                        user_id: isAnonymous ? 'anonymous' : userId,
-                        username: isAnonymous ? 'Anonyme' : (userData.username || 'Utilisateur'),
-                        amount_eco: cost,
-                        amount: cost,
-                        created_at: admin.firestore.FieldValue.serverTimestamp(),
-                    });
                 }
             } else {
-                    const rawCost = Math.round(Number(amount));
-                    if (!Number.isFinite(rawCost) || rawCost <= 0) {
-                        throw new HttpsError('invalid-argument', 'Montant de don invalide (nombre entier positif requis).');
-                    }
-                        if (offerId === 'plant_tree_action') {
-                            if (rawCost < 1000 || rawCost > 100000) {
-                                throw new HttpsError('invalid-argument', 'Planter un arbre nécessite entre 1000 et 100000 Lames.');
-                            }
-                            serverOfferTitle = 'Plantation d\'arbre';
-                            serverIsInstantApproval = true;
-                        } else if (typeof offerId === 'string' && offerId.startsWith('sdg_donation_')) {
-                            if (rawCost < 100 || rawCost > 5000) {
-                                throw new HttpsError('invalid-argument', 'Montant de don ODD invalide (minimum 100, maximum 5000 Lames).');
-                            }
-                            serverOfferTitle = (typeof offerTitle === 'string' && offerTitle.trim()) ? offerTitle.trim().substring(0, 80) : 'Don ODD';
-                            serverIsInstantApproval = true;
-                        } else {
-                            if (rawCost < 100 || rawCost > 5000) {
-                                throw new HttpsError('invalid-argument', 'Montant de don libre invalide (minimum 100, maximum 5000 Lames).');
-                            }
-                            serverOfferTitle = 'Don libre';
-                            serverIsInstantApproval = true;
-                        }
-                        cost = rawCost;
+                throw new HttpsError('invalid-argument', 'Coût de l\'offre invalide.');
+            }
 
-                        // Enregistrer les dons ODD (sdg_donation_*) dans campaign_donations pour le compteur ODD
-                        if (typeof offerId === 'string' && offerId.startsWith('sdg_donation_')) {
-                            const donationRef = admin.firestore().collection('campaign_donations').doc();
-                            const userData = userDoc.data();
-                            transaction.set(donationRef, {
-                                campaign_id: offerId,
-                                offer_id: offerId,
-                                user_id: isAnonymous ? 'anonymous' : userId,
-                                username: isAnonymous ? 'Anonyme' : (userData.username || 'Utilisateur'),
-                                amount_eco: cost,
-                                amount: cost,
-                                created_at: admin.firestore.FieldValue.serverTimestamp(),
-                            });
-                        }
-                    }
+            // Protection anti-spam / anti-réclamation infinie pour les offres gratuites (eco_cost == 0)
+            let freeClaimRef = null;
+            if (cost === 0 && !isDonationCampaign) {
+                freeClaimRef = userRef.collection('claimed_free_offers').doc(offerId);
+                const freeClaimDoc = await transaction.get(freeClaimRef);
+                if (freeClaimDoc.exists) {
+                    throw new HttpsError('already-exists', 'Vous avez déjà réclamé cette offre gratuite.');
+                }
+            }
 
-                    const currentLame = userDoc.data().lame_points || 0;
-                    if (currentLame < cost) {
-                        throw new HttpsError('failed-precondition', 'Fonds insuffisants.');
-                    }
-
-                    transaction.update(userRef, {
-                        lame_points: admin.firestore.FieldValue.increment(-cost),
-                        updated_at: admin.firestore.FieldValue.serverTimestamp()
-                    });
-                    transaction.set(admin.firestore().collection('public_profiles').doc(userId), {
-                        lame_points: roundLames(currentLame - cost),
-                        updated_at: admin.firestore.FieldValue.serverTimestamp()
-                    }, { merge: true });
-
-                    const safeOfferTitle = serverOfferTitle;
-                    const contactEmail = (email && String(email).trim()) || context.auth.token.email || 'inconnu';
-
-                    transaction.set(claimedRef, {
-                        user_id: userId,
-                        user_email_contact: contactEmail,
-                        reward_id: offerId || 'donation',
-                        is_anonymous: isAnonymous || false,
-                        details: { claimed_for_lame: cost, offer_title: safeOfferTitle },
-                        claimed_at: admin.firestore.FieldValue.serverTimestamp(),
-                        status: serverIsInstantApproval ? 'approved' : 'pending',
-                    });
-
-                    const historyRef = userRef.collection('lame_history').doc();
-                    transaction.set(historyRef, {
-                        amount: -cost,
-                        source: `Dépense : ${safeOfferTitle}`,
-                        timestamp: admin.firestore.FieldValue.serverTimestamp()
-                    });
-
-                    mailPayload = {
-                        userEmail: contactEmail !== 'inconnu' ? contactEmail : null,
-                        accountEmail: context.auth?.token?.email || null,
-                        safeHtmlTitle: esc(safeOfferTitle),
-                        cost,
-                        newBalance: roundLames(currentLame - cost),
-                        isInstantApproval: serverIsInstantApproval,
-                    };
-
-                    return { success: true, newBalance: roundLames(currentLame - cost) };
+            // Décrémenter le stock si applicable
+            if (rData.stock !== undefined && rData.stock !== null && rData.stock > 0) {
+                transaction.update(rewardRef, {
+                    stock: admin.firestore.FieldValue.increment(-1),
+                    updated_at: admin.firestore.FieldValue.serverTimestamp()
                 });
+            }
+
+            if (freeClaimRef) {
+                transaction.set(freeClaimRef, {
+                    offer_id: offerId,
+                    claimed_at: admin.firestore.FieldValue.serverTimestamp()
+                });
+            }
+
+            // Si c'est réellement une campagne solidaire, on met à jour les détails de la campagne
+            if (isDonationCampaign) {
+                isCampaign = true;
+                const currentDetails = Object.assign({}, rData.details_json || {});
+                const currentAmt = Number(currentDetails.current_amount_eco || 0);
+                const currentDonors = Number(currentDetails.current_donors || 0);
+
+                currentDetails.current_amount_eco = currentAmt + cost;
+                currentDetails.current_donors = currentDonors + 1;
+
+                transaction.update(rewardRef, {
+                    details_json: currentDetails,
+                    updated_at: admin.firestore.FieldValue.serverTimestamp()
+                });
+
+                // Enregistrer le don dans la collection campaign_donations pour le classement
+                const donationRef = admin.firestore().collection('campaign_donations').doc();
+                const userData = userDoc.data();
+                transaction.set(donationRef, {
+                    campaign_id: offerId,
+                    offer_id: offerId,
+                    user_id: isAnonymous ? 'anonymous' : userId,
+                    username: isAnonymous ? 'Anonyme' : (userData.username || 'Utilisateur'),
+                    amount_eco: cost,
+                    amount: cost,
+                    created_at: admin.firestore.FieldValue.serverTimestamp(),
+                });
+            }
+        } else {
+            const rawCost = Math.round(Number(amount));
+            if (!Number.isFinite(rawCost) || rawCost <= 0) {
+                throw new HttpsError('invalid-argument', 'Montant de don invalide (nombre entier positif requis).');
+            }
+            if (offerId === 'plant_tree_action') {
+                if (rawCost < 1000 || rawCost > 100000) {
+                    throw new HttpsError('invalid-argument', 'Planter un arbre nécessite entre 1000 et 100000 Lames.');
+                }
+                serverOfferTitle = 'Plantation d\'arbre';
+                serverIsInstantApproval = true;
+            } else if (typeof offerId === 'string' && offerId.startsWith('sdg_donation_')) {
+                if (rawCost < 100 || rawCost > 5000) {
+                    throw new HttpsError('invalid-argument', 'Montant de don ODD invalide (minimum 100, maximum 5000 Lames).');
+                }
+                serverOfferTitle = (typeof offerTitle === 'string' && offerTitle.trim()) ? offerTitle.trim().substring(0, 80) : 'Don ODD';
+                serverIsInstantApproval = true;
+            } else {
+                if (rawCost < 100 || rawCost > 5000) {
+                    throw new HttpsError('invalid-argument', 'Montant de don libre invalide (minimum 100, maximum 5000 Lames).');
+                }
+                serverOfferTitle = 'Don libre';
+                serverIsInstantApproval = true;
+            }
+            cost = rawCost;
+
+            // Enregistrer les dons ODD (sdg_donation_*) dans campaign_donations pour le compteur ODD
+            if (typeof offerId === 'string' && offerId.startsWith('sdg_donation_')) {
+                const donationRef = admin.firestore().collection('campaign_donations').doc();
+                const userData = userDoc.data();
+                transaction.set(donationRef, {
+                    campaign_id: offerId,
+                    offer_id: offerId,
+                    user_id: isAnonymous ? 'anonymous' : userId,
+                    username: isAnonymous ? 'Anonyme' : (userData.username || 'Utilisateur'),
+                    amount_eco: cost,
+                    amount: cost,
+                    created_at: admin.firestore.FieldValue.serverTimestamp(),
+                });
+            }
+        }
+
+        const currentLame = userDoc.data().lame_points || 0;
+        if (currentLame < cost) {
+            throw new HttpsError('failed-precondition', 'Fonds insuffisants.');
+        }
+
+        transaction.update(userRef, {
+            lame_points: admin.firestore.FieldValue.increment(-cost),
+            updated_at: admin.firestore.FieldValue.serverTimestamp()
+        });
+        transaction.set(admin.firestore().collection('public_profiles').doc(userId), {
+            lame_points: roundLames(currentLame - cost),
+            updated_at: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+
+        const safeOfferTitle = serverOfferTitle;
+        const contactEmail = (email && String(email).trim()) || context.auth.token.email || 'inconnu';
+
+        transaction.set(claimedRef, {
+            user_id: userId,
+            user_email_contact: contactEmail,
+            reward_id: offerId || 'donation',
+            is_anonymous: isAnonymous || false,
+            details: { claimed_for_lame: cost, offer_title: safeOfferTitle },
+            claimed_at: admin.firestore.FieldValue.serverTimestamp(),
+            status: serverIsInstantApproval ? 'approved' : 'pending',
+        });
+
+        const historyRef = userRef.collection('lame_history').doc();
+        transaction.set(historyRef, {
+            amount: -cost,
+            source: `Dépense : ${safeOfferTitle}`,
+            timestamp: admin.firestore.FieldValue.serverTimestamp()
+        });
+
+        mailPayload = {
+            userEmail: contactEmail !== 'inconnu' ? contactEmail : null,
+            accountEmail: context.auth?.token?.email || null,
+            safeHtmlTitle: esc(safeOfferTitle),
+            cost,
+            newBalance: roundLames(currentLame - cost),
+            isInstantApproval: serverIsInstantApproval,
+        };
+
+        return { success: true, newBalance: roundLames(currentLame - cost) };
+    });
 
     // Notification email transactionnelle exécutée APRÈS commit de la transaction
     if (mailPayload) {
@@ -3142,213 +3142,213 @@ exports.claimCashback = onCall(async (request) => {
             throw new HttpsError('permission-denied', 'Vous ne pouvez pas réclamer de cashback dans votre propre magasin.');
         }
 
-            // Sécurité anti-fraude : Vérification stricte de la correspondance entre le magasin scanné (OCR) et stores/{storeId}
-            if (!ocrData.store_id || String(ocrData.store_id) !== String(storeId)) {
-                console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] store_id OCR (${ocrData.store_id}) != storeId réclamé (${storeId}) pour ${userId}`);
-                throw new HttpsError('permission-denied', 'Ce ticket de caisse ne correspond pas au magasin sélectionné.');
+        // Sécurité anti-fraude : Vérification stricte de la correspondance entre le magasin scanné (OCR) et stores/{storeId}
+        if (!ocrData.store_id || String(ocrData.store_id) !== String(storeId)) {
+            console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] store_id OCR (${ocrData.store_id}) != storeId réclamé (${storeId}) pour ${userId}`);
+            throw new HttpsError('permission-denied', 'Ce ticket de caisse ne correspond pas au magasin sélectionné.');
+        }
+        const normTargetStore = normalizeStoreName(storeData.name);
+        const normOcrStore = normalizeStoreName(ocrData.store_name);
+        const normOcrFound = normalizeStoreName(ocrData.store_name_found);
+        const namesMatch = (a, b) => a.length >= 2 && b.length >= 2 && (a === b || a.includes(b) || b.includes(a));
+        if (normTargetStore.length >= 2 && normOcrFound.length >= 2) {
+            if (!namesMatch(normTargetStore, normOcrFound)) {
+                console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] Magasin détecté par l'IA ("${ocrData.store_name_found}") != magasin "${storeData.name}" (${storeId}) pour ${userId}`);
+                throw new HttpsError('permission-denied', 'Le magasin figurant sur le ticket ne correspond pas au magasin sélectionné.');
             }
-            const normTargetStore = normalizeStoreName(storeData.name);
-            const normOcrStore = normalizeStoreName(ocrData.store_name);
-            const normOcrFound = normalizeStoreName(ocrData.store_name_found);
-            const namesMatch = (a, b) => a.length >= 2 && b.length >= 2 && (a === b || a.includes(b) || b.includes(a));
-                    if (normTargetStore.length >= 2 && normOcrFound.length >= 2) {
-                        if (!namesMatch(normTargetStore, normOcrFound)) {
-                            console.warn(`⚠️ [ANTI-FRAUDE CASHBACK] Magasin détecté par l'IA ("${ocrData.store_name_found}") != magasin "${storeData.name}" (${storeId}) pour ${userId}`);
-                            throw new HttpsError('permission-denied', 'Le magasin figurant sur le ticket ne correspond pas au magasin sélectionné.');
-                        }
+        }
+
+        let storeUpdates = {};
+
+        // 1. Calcul des taux (Le serveur récupère les vraies données avec plafonds de sécurité)
+        const rawBaseRateFraction = Math.min(0.25, Math.max(0.0, Number(storeData.cashback_rate || 0.05)));
+        let baseRate = rawBaseRateFraction * 100.0;
+        if (storeData.is_visibility_boost_enabled) baseRate += 1.0;
+
+        // Calcul Serveur de la Décroissance Temporelle (Decay) du Boost
+        const storeBoosts = statsData.store_boosts || {};
+        const boostEntry = storeBoosts[storeId];
+        let boostAddon = 0.0;
+        if (boostEntry && boostEntry.amount && boostEntry.last_update) {
+            boostAddon = calculateDecayedBoost(boostEntry.amount, boostEntry.last_update, isEffectiveVip(userData));
+        }
+
+        // 2. Calcul de la fidélité depuis user_stats
+        // 2. Calcul de la fidélité depuis user_stats (plafonné à 15% max)
+        let loyaltyDiscount = 0.0;
+        let loyaltyTierLabel = "";
+        const loyaltyProgress = statsData.loyalty_progress || {};
+        const storeProgress = loyaltyProgress[storeId] || { visits: 0, spend: 0 };
+
+        const rules = storeData.loyalty_rules || [];
+        for (const rule of rules) {
+            const reached = rule.type === 'visit' ? storeProgress.visits >= rule.threshold : storeProgress.spend >= rule.threshold;
+            const safeRewardPct = Math.min(15.0, Math.max(0.0, Number(rule.rewardPercent) || 0));
+            if (reached && safeRewardPct > loyaltyDiscount) {
+                loyaltyDiscount = safeRewardPct;
+                loyaltyTierLabel = rule.type === 'visit' ? `Palier ${rule.threshold} visites` : `Palier ${rule.threshold}€`;
+            }
+        }
+
+        const totalRate = Math.min(35.0, baseRate + boostAddon + loyaltyDiscount);
+        const cashbackAmount = amount * (totalRate / 100.0);
+        const commissionCentsToReport = Math.round(cashbackAmount * 100);
+
+        // 3. Calcul du Bonus de Lames en fonction du Niveau (précision à 2 décimales)
+        const totalLameEarned = Number(userData.total_lame_earned) || 0;
+        const currentLevel = calculateLevelFromLame(totalLameEarned);
+        const levelMultiplier = 1.0 + (currentLevel * 0.01);
+        const lameBonus = roundLames((cashbackAmount * 10) * levelMultiplier);
+        const newTotalLameEarned = roundLames(totalLameEarned + lameBonus);
+        const newLameBalance = roundLames((Number(userData.lame_points) || 0) + lameBonus);
+
+        // --- 4. TOUTES LES ÉCRITURES SÉCURISÉES DE LA TRANSACTION ---
+
+        if (Object.keys(storeUpdates).length > 0) {
+            transaction.update(storeRef, storeUpdates);
+        }
+
+        // Marquer le jeton OCR comme consommé
+        transaction.update(ocrRef, {
+            used: true,
+            claimed_at: admin.firestore.FieldValue.serverTimestamp()
+        });
+
+        // Enregistrer la réclamation pour éviter le rejeu
+        // Enregistrer la réclamation pour éviter le rejeu (clé primaire + clé secondaire date/heure)
+        transaction.set(claimRef, {
+            user_id: userId,
+            store_id: storeId,
+            amount_spent: amount,
+            raw_amount: rawAmount,
+            is_capped: isCapped,
+            receipt_token: receiptToken,
+            claimed_at: admin.firestore.FieldValue.serverTimestamp()
+        });
+        if (secondaryClaimRef) {
+            transaction.set(secondaryClaimRef, {
+                user_id: userId,
+                store_id: storeId,
+                primary_receipt_hash: receiptHash,
+                claimed_at: admin.firestore.FieldValue.serverTimestamp()
+            });
+        }
+        if (imageClaimRef) {
+            transaction.set(imageClaimRef, {
+                user_id: userId,
+                store_id: storeId,
+                receipt_hash: receiptHash,
+                claimed_at: admin.firestore.FieldValue.serverTimestamp()
+            });
+        }
+
+        // Mise à jour du profil utilisateur (users)
+        const userUpdate = {
+            lame_points: newLameBalance,
+            total_lame_earned: newTotalLameEarned
+        };
+        const computedLevel = checkAndApplyVipStatus(newTotalLameEarned, userUpdate);
+        const effectiveVip = userUpdate.is_vip ?? (userData.is_vip || false);
+        const badgeEval = evaluateAllBadges({
+            totalDistanceKm: Number(userData.total_distance_km) || 0.0,
+            totalTrips: Number(userData.total_trips_count) || 0,
+            totalCalories: Number(userData.total_calories_burned) || 0,
+            friendCount: (userData.friend_ids || []).length,
+            currentLevel: computedLevel,
+            isVip: effectiveVip,
+            consecutiveLogins: Number(statsData.consecutive_logins ?? userData.consecutive_logins ?? 0),
+            existingBadges: userData.unlocked_badges || []
+        });
+        userUpdate.unlocked_badges = badgeEval.allBadges;
+        transaction.update(userRef, userUpdate);
+
+        // Synchronisation du profil public pour le classement
+        const publicProfileRef = admin.firestore().collection('public_profiles').doc(userId);
+        transaction.set(publicProfileRef, {
+            lame_points: newLameBalance,
+            total_lame_earned: newTotalLameEarned,
+            current_level: userUpdate.current_level || currentLevel,
+            is_vip: effectiveVip,
+            unlocked_badges: badgeEval.allBadges,
+            updated_at: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+
+        // Mise à jour de la progression de fidélité (user_stats) sans écraser les autres magasins
+        const newVisits = (storeProgress.visits || 0) + 1;
+        const newSpend = (storeProgress.spend || 0) + amount;
+        if (statsDoc.exists) {
+            transaction.update(statsRef, {
+                [`loyalty_progress.${storeId}`]: {
+                    visits: newVisits,
+                    spend: newSpend
+                },
+                updated_at: admin.firestore.FieldValue.serverTimestamp()
+            });
+        } else {
+            transaction.set(statsRef, {
+                loyalty_progress: {
+                    [storeId]: {
+                        visits: newVisits,
+                        spend: newSpend
                     }
+                },
+                updated_at: admin.firestore.FieldValue.serverTimestamp()
+            });
+        }
 
-                    let storeUpdates = {};
+        // Historique des Lames (ENRICHI)
+        if (lameBonus > 0) {
+            const historyRef = userRef.collection('lame_history').doc();
+            transaction.set(historyRef, {
+                amount: lameBonus,
+                source: `Cashback ${storeData.name || 'Magasin'}`,
+                timestamp: admin.firestore.FieldValue.serverTimestamp(),
+                type: 'cashback',
+                metadata: {
+                    store_id: storeId,
+                    store_name: storeData.name || 'Magasin',
+                    amount_spent_euro: amount,
+                    cashback_earned_euro: cashbackAmount,
+                    receipt_hash: receiptHash,
+                    loyalty_tier: loyaltyTierLabel || null
+                }
+            });
+        }
 
-                    // 1. Calcul des taux (Le serveur récupère les vraies données avec plafonds de sécurité)
-                    const rawBaseRateFraction = Math.min(0.25, Math.max(0.0, Number(storeData.cashback_rate || 0.05)));
-                    let baseRate = rawBaseRateFraction * 100.0;
-                    if (storeData.is_visibility_boost_enabled) baseRate += 1.0;
+        // Historique du Cashback
+        const cbHistoryRef = userRef.collection('cashback_history').doc();
+        transaction.set(cbHistoryRef, {
+            store_id: storeId,
+            store_name: storeData.name || 'Magasin',
+            amount_spent: amount,
+            cashback_amount: cashbackAmount,
+            cashback_rate_applied: totalRate,
+            lame_points_earned: lameBonus,
+            loyalty_tier_applied: loyaltyTierLabel || null,
+            receipt_text_raw: validText,
+            receipt_hash: receiptHash,
+            timestamp: admin.firestore.FieldValue.serverTimestamp()
+        });
 
-                    // Calcul Serveur de la Décroissance Temporelle (Decay) du Boost
-                    const storeBoosts = statsData.store_boosts || {};
-                    const boostEntry = storeBoosts[storeId];
-                    let boostAddon = 0.0;
-                    if (boostEntry && boostEntry.amount && boostEntry.last_update) {
-                        boostAddon = calculateDecayedBoost(boostEntry.amount, boostEntry.last_update, isEffectiveVip(userData));
-                    }
+        // Transaction Commerçant & Stats
+        const storeTxRef = storeRef.collection('store_transactions').doc();
+        transaction.set(storeTxRef, {
+            user_id: userId,
+            username: userData.username || 'Anonyme',
+            amount_spent: amount,
+            cashback_given: cashbackAmount,
+            rate_applied: totalRate,
+            loyalty_tier: loyaltyTierLabel || null,
+            timestamp: admin.firestore.FieldValue.serverTimestamp()
+        });
 
-                    // 2. Calcul de la fidélité depuis user_stats
-                    // 2. Calcul de la fidélité depuis user_stats (plafonné à 15% max)
-                    let loyaltyDiscount = 0.0;
-                    let loyaltyTierLabel = "";
-                    const loyaltyProgress = statsData.loyalty_progress || {};
-                    const storeProgress = loyaltyProgress[storeId] || { visits: 0, spend: 0 };
+        transaction.update(storeRef, {
+            totalAmountSpentByUser: admin.firestore.FieldValue.increment(amount),
+            totalCashbackGiven: admin.firestore.FieldValue.increment(cashbackAmount)
+        });
 
-                    const rules = storeData.loyalty_rules || [];
-                    for (const rule of rules) {
-                        const reached = rule.type === 'visit' ? storeProgress.visits >= rule.threshold : storeProgress.spend >= rule.threshold;
-                            const safeRewardPct = Math.min(15.0, Math.max(0.0, Number(rule.rewardPercent) || 0));
-                            if (reached && safeRewardPct > loyaltyDiscount) {
-                                loyaltyDiscount = safeRewardPct;
-                                loyaltyTierLabel = rule.type === 'visit' ? `Palier ${rule.threshold} visites` : `Palier ${rule.threshold}€`;
-                            }
-                        }
-
-                        const totalRate = Math.min(35.0, baseRate + boostAddon + loyaltyDiscount);
-                        const cashbackAmount = amount * (totalRate / 100.0);
-                        const commissionCentsToReport = Math.round(cashbackAmount * 100);
-
-                        // 3. Calcul du Bonus de Lames en fonction du Niveau (précision à 2 décimales)
-                        const totalLameEarned = Number(userData.total_lame_earned) || 0;
-                        const currentLevel = calculateLevelFromLame(totalLameEarned);
-                        const levelMultiplier = 1.0 + (currentLevel * 0.01);
-                        const lameBonus = roundLames((cashbackAmount * 10) * levelMultiplier);
-                        const newTotalLameEarned = roundLames(totalLameEarned + lameBonus);
-                        const newLameBalance = roundLames((Number(userData.lame_points) || 0) + lameBonus);
-
-                        // --- 4. TOUTES LES ÉCRITURES SÉCURISÉES DE LA TRANSACTION ---
-
-                        if (Object.keys(storeUpdates).length > 0) {
-                            transaction.update(storeRef, storeUpdates);
-                        }
-
-                        // Marquer le jeton OCR comme consommé
-                        transaction.update(ocrRef, {
-                            used: true,
-                            claimed_at: admin.firestore.FieldValue.serverTimestamp()
-                        });
-
-                        // Enregistrer la réclamation pour éviter le rejeu
-                        // Enregistrer la réclamation pour éviter le rejeu (clé primaire + clé secondaire date/heure)
-                        transaction.set(claimRef, {
-                            user_id: userId,
-                            store_id: storeId,
-                            amount_spent: amount,
-                            raw_amount: rawAmount,
-                            is_capped: isCapped,
-                            receipt_token: receiptToken,
-                            claimed_at: admin.firestore.FieldValue.serverTimestamp()
-                        });
-                        if (secondaryClaimRef) {
-                            transaction.set(secondaryClaimRef, {
-                                user_id: userId,
-                                store_id: storeId,
-                                primary_receipt_hash: receiptHash,
-                                claimed_at: admin.firestore.FieldValue.serverTimestamp()
-                            });
-                        }
-                        if (imageClaimRef) {
-                            transaction.set(imageClaimRef, {
-                                user_id: userId,
-                                store_id: storeId,
-                                receipt_hash: receiptHash,
-                                claimed_at: admin.firestore.FieldValue.serverTimestamp()
-                            });
-                        }
-
-                        // Mise à jour du profil utilisateur (users)
-                        const userUpdate = {
-                            lame_points: newLameBalance,
-                            total_lame_earned: newTotalLameEarned
-                        };
-                        const computedLevel = checkAndApplyVipStatus(newTotalLameEarned, userUpdate);
-                        const effectiveVip = userUpdate.is_vip ?? (userData.is_vip || false);
-                        const badgeEval = evaluateAllBadges({
-                            totalDistanceKm: Number(userData.total_distance_km) || 0.0,
-                            totalTrips: Number(userData.total_trips_count) || 0,
-                            totalCalories: Number(userData.total_calories_burned) || 0,
-                            friendCount: (userData.friend_ids || []).length,
-                            currentLevel: computedLevel,
-                            isVip: effectiveVip,
-                            consecutiveLogins: Number(statsData.consecutive_logins ?? userData.consecutive_logins ?? 0),
-                            existingBadges: userData.unlocked_badges || []
-                        });
-                        userUpdate.unlocked_badges = badgeEval.allBadges;
-                        transaction.update(userRef, userUpdate);
-
-                        // Synchronisation du profil public pour le classement
-                        const publicProfileRef = admin.firestore().collection('public_profiles').doc(userId);
-                        transaction.set(publicProfileRef, {
-                            lame_points: newLameBalance,
-                            total_lame_earned: newTotalLameEarned,
-                            current_level: userUpdate.current_level || currentLevel,
-                            is_vip: effectiveVip,
-                            unlocked_badges: badgeEval.allBadges,
-                            updated_at: admin.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
-
-                        // Mise à jour de la progression de fidélité (user_stats) sans écraser les autres magasins
-                        const newVisits = (storeProgress.visits || 0) + 1;
-                        const newSpend = (storeProgress.spend || 0) + amount;
-                        if (statsDoc.exists) {
-                            transaction.update(statsRef, {
-                                [`loyalty_progress.${storeId}`]: {
-                                    visits: newVisits,
-                                    spend: newSpend
-                                },
-                                updated_at: admin.firestore.FieldValue.serverTimestamp()
-                            });
-                        } else {
-                            transaction.set(statsRef, {
-                                loyalty_progress: {
-                                    [storeId]: {
-                                        visits: newVisits,
-                                        spend: newSpend
-                                    }
-                                },
-                                updated_at: admin.firestore.FieldValue.serverTimestamp()
-                            });
-                        }
-
-                        // Historique des Lames (ENRICHI)
-                        if (lameBonus > 0) {
-                            const historyRef = userRef.collection('lame_history').doc();
-                            transaction.set(historyRef, {
-                                amount: lameBonus,
-                                source: `Cashback ${storeData.name || 'Magasin'}`,
-                                timestamp: admin.firestore.FieldValue.serverTimestamp(),
-                                type: 'cashback',
-                                metadata: {
-                                    store_id: storeId,
-                                    store_name: storeData.name || 'Magasin',
-                                    amount_spent_euro: amount,
-                                    cashback_earned_euro: cashbackAmount,
-                                    receipt_hash: receiptHash,
-                                    loyalty_tier: loyaltyTierLabel || null
-                                }
-                            });
-                        }
-
-                        // Historique du Cashback
-                        const cbHistoryRef = userRef.collection('cashback_history').doc();
-                        transaction.set(cbHistoryRef, {
-                            store_id: storeId,
-                            store_name: storeData.name || 'Magasin',
-                            amount_spent: amount,
-                            cashback_amount: cashbackAmount,
-                            cashback_rate_applied: totalRate,
-                            lame_points_earned: lameBonus,
-                            loyalty_tier_applied: loyaltyTierLabel || null,
-                            receipt_text_raw: validText,
-                            receipt_hash: receiptHash,
-                            timestamp: admin.firestore.FieldValue.serverTimestamp()
-                        });
-
-                        // Transaction Commerçant & Stats
-                        const storeTxRef = storeRef.collection('store_transactions').doc();
-                        transaction.set(storeTxRef, {
-                            user_id: userId,
-                            username: userData.username || 'Anonyme',
-                            amount_spent: amount,
-                            cashback_given: cashbackAmount,
-                            rate_applied: totalRate,
-                            loyalty_tier: loyaltyTierLabel || null,
-                            timestamp: admin.firestore.FieldValue.serverTimestamp()
-                        });
-
-                        transaction.update(storeRef, {
-                            totalAmountSpentByUser: admin.firestore.FieldValue.increment(amount),
-                            totalCashbackGiven: admin.firestore.FieldValue.increment(cashbackAmount)
-                        });
-
-                        return { cashbackAmount, lameBonus, totalRate, is_capped: isCapped, rawAmount, amount, storeName: storeData.name || 'Magasin' };
-                    });
+        return { cashbackAmount, lameBonus, totalRate, is_capped: isCapped, rawAmount, amount, storeName: storeData.name || 'Magasin' };
+    });
 
     // 5. Notification Push & In-App automatique
     await sendNotification(
@@ -3517,7 +3517,7 @@ exports.createRewardOffer = onCall(async (request) => {
             newOfferData.status = data.status || 'open';
             const resolvedSubType = details_json?.type || (offer_type === 'auction' ? 'auction' : (offer_type === 'raffle' ? 'raffle' : undefined));
             newOfferData.details_json = Object.assign({}, newOfferData.details_json || {}, {
-                        contest_id_ref: details_json?.contest_id_ref || newOfferRef.id,
+                contest_id_ref: details_json?.contest_id_ref || newOfferRef.id,
                 ...(resolvedSubType ? { type: resolvedSubType } : {})
             });
             if (data.end_date || details_json?.end_date) {
@@ -3769,23 +3769,33 @@ exports.onMailDocumentCreated = onDocumentCreated({ document: "mail/{mailId}", r
         return;
     }
 
-    const emailUser = process.env.EMAIL_USER || process.env.SMTP_USER || "contact@walkmoney.com";
-    const emailPass = process.env.EMAIL_PASS || process.env.SMTP_PASS || "";
+    const emailUser = process.env.SMTP_USER || process.env.BREVO_SMTP_USER || process.env.EMAIL_USER || "contact@walkmoney.com";
+    const emailPass = process.env.SMTP_PASS || process.env.BREVO_SMTP_KEY || process.env.EMAIL_PASS || "";
+    const senderEmail = process.env.SMTP_FROM_EMAIL || process.env.EMAIL_FROM || emailUser;
 
     // 💡 Déplacé ici pour ne PAS ralentir l'initialisation de Firebase
-    const transporter = nodemailer.createTransport({
-        service: process.env.SMTP_SERVICE || "gmail",
-        host: process.env.SMTP_HOST || undefined,
-        port: process.env.SMTP_PORT ? parseInt(process.env.SMTP_PORT, 10) : undefined,
-        secure: process.env.SMTP_SECURE === "true",
-        auth: {
-            user: emailUser,
-            pass: emailPass,
-        },
-    });
+    // Compatible Brevo SMTP (smtp-relay.brevo.com:587, STARTTLS secure=false)
+    // Ne force plus service: "gmail" lorsque SMTP_HOST est configuré (conflit nodemailer).
+    const smtpHost = process.env.SMTP_HOST || "smtp-relay.brevo.com";
+    const smtpPort = process.env.SMTP_PORT ? parseInt(process.env.SMTP_PORT, 10) : 587;
+    const smtpSecure = process.env.SMTP_SECURE === "true" || smtpPort === 465;
+
+    const transportConfig = (process.env.SMTP_SERVICE && !process.env.SMTP_HOST)
+        ? {
+            service: process.env.SMTP_SERVICE,
+            auth: { user: emailUser, pass: emailPass },
+        }
+        : {
+            host: smtpHost,
+            port: smtpPort,
+            secure: smtpSecure,
+            auth: { user: emailUser, pass: emailPass },
+        };
+
+    const transporter = nodemailer.createTransport(transportConfig);
 
     const mailOptions = {
-        from: emailData.from || `"WalkMoney" <${emailUser}>`,
+        from: emailData.from || `"WalkMoney" <${senderEmail}>`,
         to: emailData.to,
         subject: emailData.message?.subject || emailData.subject || "Nouvelle notification WalkMoney",
         text: emailData.message?.text || emailData.text || "",

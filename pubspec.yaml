@@ -2,7 +2,7 @@ name: walkmoney
 description: "A new Flutter project."
 publish_to: 'none'
 
-version: 1.0.0+5
+version: 1.0.0+6
 
 environment:
   sdk: ">=3.0.0 <4.0.0"
@@ -37,6 +37,7 @@ dependencies:
   firebase_storage: ^12.0.0
   cloud_functions: ^5.0.0
   firebase_app_check: ^0.3.0
+  google_sign_in: ^6.2.2
   sensors_plus: ^7.1.0
 
   # Réseau et API
@@ -88,3 +89,4 @@ flutter:
     - assets/images/locate_me.png
     - assets/images/car.png
     - assets/images/
+    - assets/images/gift_cards/

@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:firebase_auth/firebase_auth.dart' as fb_auth;
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
+import 'package:google_sign_in/google_sign_in.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -16,9 +18,11 @@ class AuthController extends GetxController {
   final RxInt currentPage = 0.obs;
 
   final RxBool isLoadingAuth = false.obs;
+  final RxBool isLoadingGoogle = false.obs;
   final RxBool isRegistering = false.obs;
   final RxBool isLogin = true.obs;
   final RxBool acceptTerms = false.obs;
+  final RxBool obscurePassword = true.obs;
 
   final TextEditingController usernameController = TextEditingController();
   final TextEditingController emailController = TextEditingController();
@@ -387,6 +391,130 @@ class AuthController extends GetxController {
     } finally {
       isRegistering.value = false;
       isLoadingAuth.value = false;
+    }
+  }
+
+  Future<void> signInWithGoogle(BuildContext context) async {
+    if (isLoadingAuth.value || isLoadingGoogle.value) return;
+    isLoadingGoogle.value = true;
+
+    try {
+      final GoogleSignIn googleSignIn = GoogleSignIn(scopes: ['email', 'profile']);
+      final GoogleSignInAccount? googleUser = await googleSignIn.signIn();
+
+      if (googleUser == null) {
+        // L'utilisateur a annulé la sélection de compte Google
+        return;
+      }
+
+      final GoogleSignInAuthentication googleAuth =
+          await googleUser.authentication;
+      final fb_auth.OAuthCredential credential =
+          fb_auth.GoogleAuthProvider.credential(
+        accessToken: googleAuth.accessToken,
+        idToken: googleAuth.idToken,
+      );
+
+      final fb_auth.UserCredential userCred =
+          await fb_auth.FirebaseAuth.instance.signInWithCredential(credential);
+      final fb_auth.User? user = userCred.user;
+      if (user == null) {
+        throw fb_auth.FirebaseAuthException(
+          code: 'user-not-found',
+          message: 'cannotCreateAccount'.tr,
+        );
+      }
+
+      // Vérifier si le profil Firestore existe déjà (première connexion Google)
+      final userDoc = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(user.uid)
+          .get();
+
+      if (!userDoc.exists) {
+        isRegistering.value = true;
+
+        // Construire un pseudo valide (3-20 chars alphanumériques + underscore)
+        String rawBase = (user.displayName ?? user.email?.split('@').first ?? 'Walker')
+            .replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '');
+        if (rawBase.length < 3) {
+          rawBase = 'Walker${user.uid.substring(0, 4)}';
+        }
+        if (rawBase.length > 15) {
+          rawBase = rawBase.substring(0, 15);
+        }
+
+        String chosenUsername = rawBase;
+        final checkCallable =
+            FirebaseFunctions.instance.httpsCallable('checkUsernameAvailable');
+        try {
+          final checkRes = await checkCallable.call({'username': chosenUsername});
+          if (checkRes.data?['available'] != true) {
+            final suffix = (DateTime.now().millisecondsSinceEpoch % 9000 + 1000).toString();
+            chosenUsername = '${rawBase.substring(0, rawBase.length > 15 ? 15 : rawBase.length)}_$suffix';
+          }
+        } catch (_) {
+          final suffix = (DateTime.now().millisecondsSinceEpoch % 9000 + 1000).toString();
+          chosenUsername = '${rawBase.substring(0, rawBase.length > 15 ? 15 : rawBase.length)}_$suffix';
+        }
+
+        String initialCountry = 'Monde';
+        try {
+          initialCountry = await IpGeoService.getCountryName()
+              .timeout(const Duration(seconds: 2));
+        } catch (_) {}
+
+        await FirebaseFunctions.instance
+            .httpsCallable('claimInitialUsername')
+            .call({
+          'username': chosenUsername,
+          'country': initialCountry,
+        });
+
+        try {
+          await user.updateDisplayName(chosenUsername);
+        } catch (_) {}
+      }
+
+      try {
+        if (await Purchases.isConfigured) {
+          await Purchases.logIn(user.uid);
+        }
+      } catch (e) {
+        debugPrint("Erreur RevenueCat logIn (Google): $e");
+      }
+
+      emailController.clear();
+      passwordController.clear();
+      usernameController.clear();
+    } on fb_auth.FirebaseAuthException catch (e) {
+      final l10n = currentL10n;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (Get.overlayContext != null) {
+          Get.snackbar(
+            l10n.error,
+            e.message ?? l10n.authError,
+            backgroundColor: Colors.red,
+            colorText: Colors.white,
+          );
+        }
+      });
+    } catch (e) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (Get.overlayContext != null) {
+          Get.snackbar(
+            currentL10n.error,
+            'Connexion Google échouée. Vérifiez la configuration Firebase (SHA-1 / Google Auth).',
+            backgroundColor: Colors.red,
+            colorText: Colors.white,
+            duration: const Duration(seconds: 5),
+          );
+        }
+      });
+      debugPrint('Erreur Google Sign-In : $e');
+    } finally {
+      isRegistering.value = false;
+      isLoadingGoogle.value = false;
     }
   }
 
@@ -806,24 +934,34 @@ class AuthScreen extends StatelessWidget {
                         const SizedBox(height: 15),
 
                         // CHAMP MOT DE PASSE
-                        TextField(
-                          controller: authController.passwordController,
-                          obscureText: true,
-                          enableSuggestions: false,
-                          autocorrect: false,
-                          autofillHints: const [AutofillHints.password],
-                          decoration: InputDecoration(
-                            labelText: l10n.password,
-                            prefixIcon:
-                                const Icon(Icons.lock, color: primaryGreen),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(15),
-                              borderSide: BorderSide.none,
-                            ),
-                            filled: true,
-                            fillColor: Colors.grey[100],
-                          ),
-                        ),
+                        Obx(() => TextField(
+                              controller: authController.passwordController,
+                              obscureText: authController.obscurePassword.value,
+                              enableSuggestions: false,
+                              autocorrect: false,
+                              autofillHints: const [AutofillHints.password],
+                              decoration: InputDecoration(
+                                labelText: l10n.password,
+                                prefixIcon: const Icon(Icons.lock_outline,
+                                    color: primaryGreen),
+                                suffixIcon: IconButton(
+                                  icon: Icon(
+                                    authController.obscurePassword.value
+                                        ? Icons.visibility_off_outlined
+                                        : Icons.visibility_outlined,
+                                    color: Colors.grey[600],
+                                  ),
+                                  onPressed: () =>
+                                      authController.obscurePassword.toggle(),
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(15),
+                                  borderSide: BorderSide.none,
+                                ),
+                                filled: true,
+                                fillColor: Colors.grey[100],
+                              ),
+                            )),
                         // LIEN MOT DE PASSE OUBLIÉ (affiché uniquement en mode connexion)
                         Obx(() {
                           if (!authController.isLogin.value) {
@@ -932,13 +1070,17 @@ class AuthScreen extends StatelessWidget {
                         Obx(() {
                           if (authController.isLoadingAuth.value) {
                             return const Center(
-                                child: CircularProgressIndicator(
-                                    color: primaryGreen));
+                                child: Padding(
+                              padding: EdgeInsets.symmetric(vertical: 10),
+                              child: CircularProgressIndicator(
+                                  color: primaryGreen),
+                            ));
                           }
                           return ElevatedButton(
                             onPressed: () => authController.submitAuth(context),
                             style: ElevatedButton.styleFrom(
                               backgroundColor: primaryGreen,
+                              foregroundColor: Colors.white,
                               padding: const EdgeInsets.symmetric(vertical: 15),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(15),
@@ -954,7 +1096,77 @@ class AuthScreen extends StatelessWidget {
                             ),
                           );
                         }),
-                        const SizedBox(height: 15),
+                        const SizedBox(height: 18),
+
+                        // SÉPARATEUR "OU"
+                        Row(
+                          children: [
+                            Expanded(
+                                child: Divider(color: Colors.grey[300], thickness: 1)),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              child: Text(
+                                'OU',
+                                style: TextStyle(
+                                  color: Colors.grey[600],
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ),
+                            Expanded(
+                                child: Divider(color: Colors.grey[300], thickness: 1)),
+                          ],
+                        ),
+                        const SizedBox(height: 18),
+
+                        // BOUTON GOOGLE SIGN-IN (Connexion & Inscription)
+                        Obx(() {
+                          final busy = authController.isLoadingGoogle.value ||
+                              authController.isLoadingAuth.value;
+                          return OutlinedButton(
+                            onPressed: busy
+                                ? null
+                                : () => authController.signInWithGoogle(context),
+                            style: OutlinedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: textDark,
+                              side: BorderSide(color: Colors.grey.shade300, width: 1.2),
+                              padding: const EdgeInsets.symmetric(vertical: 13),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(15),
+                              ),
+                              elevation: 0,
+                            ),
+                            child: authController.isLoadingGoogle.value
+                                ? const SizedBox(
+                                    height: 20,
+                                    width: 20,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: primaryGreen,
+                                    ),
+                                  )
+                                : Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      const _GoogleGLogo(size: 20),
+                                      const SizedBox(width: 12),
+                                      Text(
+                                        authController.isLogin.value
+                                            ? 'Continuer avec Google'
+                                            : "S'inscrire avec Google",
+                                        style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w600,
+                                          color: textDark,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                          );
+                        }),
+                        const SizedBox(height: 12),
 
                         // BOUTON BASCULE LOGIN / SIGNUP
                         Obx(() => TextButton(
@@ -963,7 +1175,10 @@ class AuthScreen extends StatelessWidget {
                                 authController.isLogin.value
                                     ? l10n.noAccountYet
                                     : l10n.alreadyHaveAccount,
-                                style: TextStyle(color: Colors.grey[700]),
+                                style: const TextStyle(
+                                  color: primaryGreen,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             )),
                       ],
@@ -1093,4 +1308,65 @@ class _ForgotPasswordDialogState extends State<_ForgotPasswordDialog> {
       ],
     );
   }
+}
+
+class _GoogleGLogo extends StatelessWidget {
+  final double size;
+  const _GoogleGLogo({this.size = 20});
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      size: Size(size, size),
+      painter: _GoogleGPainter(),
+    );
+  }
+}
+
+class _GoogleGPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final double w = size.width;
+    final double h = size.height;
+    final double strokeWidth = w * 0.20;
+    final Rect rect = Rect.fromLTWH(
+      strokeWidth / 2,
+      strokeWidth / 2,
+      w - strokeWidth,
+      h - strokeWidth,
+    );
+
+    final Paint paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.butt;
+
+    // Blue arc (right)
+    paint.color = const Color(0xFF4285F4);
+    canvas.drawArc(rect, -0.35, 1.35, false, paint);
+
+    // Green arc (bottom)
+    paint.color = const Color(0xFF34A853);
+    canvas.drawArc(rect, 1.0, 1.4, false, paint);
+
+    // Yellow arc (left)
+    paint.color = const Color(0xFFFBBC05);
+    canvas.drawArc(rect, 2.4, 1.15, false, paint);
+
+    // Red arc (top)
+    paint.color = const Color(0xFFEA4335);
+    canvas.drawArc(rect, 3.55, 2.15, false, paint);
+
+    // Blue horizontal bar
+    final Paint barPaint = Paint()
+      ..color = const Color(0xFF4285F4)
+      ..style = PaintingStyle.fill;
+    canvas.drawRect(
+      Rect.fromLTWH(w * 0.50, h * 0.41, w * 0.46, strokeWidth * 0.92),
+      barPaint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

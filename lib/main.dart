@@ -27898,6 +27898,32 @@ class RewardOffer {
     }
   }
 
+  /// Résout l'asset local d'image pour les cartes cadeaux et bons de réduction
+  /// même si le document Firestore ne contient pas encore `image_url`.
+  String? get resolvedAssetImage {
+    if (imageUrl != null && imageUrl!.startsWith('assets/')) {
+      return imageUrl;
+    }
+    final key = '${id.toLowerCase()} ${title.toLowerCase()} ${(brandName ?? '').toLowerCase()}';
+    if (key.contains('amazon')) {
+      if (key.contains('20')) return 'assets/images/gift_cards/amazon_20.png';
+      return 'assets/images/gift_cards/amazon_10.png';
+    }
+    if (key.contains('decathlon')) {
+      return 'assets/images/gift_cards/decathlon_10.png';
+    }
+    if (key.contains('biocoop')) {
+      return 'assets/images/gift_cards/biocoop_5.png';
+    }
+    if (key.contains('nature') && key.contains('decouvert')) {
+      return 'assets/images/gift_cards/nature_decouvertes_15.png';
+    }
+    if (key.contains('nature') && key.contains('découvert')) {
+      return 'assets/images/gift_cards/nature_decouvertes_15.png';
+    }
+    return null;
+  }
+
   Widget getIconWidget({double size = 40, Color color = Colors.white}) {
     if (imageUrl == 'icon_megaphone_red' ||
         imageUrl == 'icon_megaphone_red_concours') {
@@ -27915,6 +27941,21 @@ class RewardOffer {
                 color: Colors.white,
                 fontWeight: FontWeight.bold,
                 fontSize: size * 0.4)),
+      );
+    }
+
+    final assetPath = resolvedAssetImage;
+    if (assetPath != null) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Image.asset(
+          assetPath,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          errorBuilder: (c, e, st) =>
+              Icon(Icons.card_giftcard_rounded, size: size * 0.7, color: color),
+        ),
       );
     }
 
@@ -28999,11 +29040,27 @@ class _RewardScreenState extends State<RewardScreen>
           padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 10.0),
           child: Row(
             children: [
-              CircleAvatar(
-                radius: 25,
-                backgroundColor: defaultColor.withOpacity(0.15),
-                child: offer.getIconWidget(size: 26, color: defaultColor),
-              ),
+              if (offer.resolvedAssetImage != null)
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Image.asset(
+                    offer.resolvedAssetImage!,
+                    width: 84,
+                    height: 54,
+                    fit: BoxFit.cover,
+                    errorBuilder: (c, e, st) => CircleAvatar(
+                      radius: 25,
+                      backgroundColor: defaultColor.withOpacity(0.15),
+                      child: Icon(defaultIcon, size: 26, color: defaultColor),
+                    ),
+                  ),
+                )
+              else
+                CircleAvatar(
+                  radius: 25,
+                  backgroundColor: defaultColor.withOpacity(0.15),
+                  child: offer.getIconWidget(size: 26, color: defaultColor),
+                ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -29698,24 +29755,34 @@ class _OfferActionPageState extends State<OfferActionPage> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Container(
-              height: 200,
-              color: Colors.grey[300],
-              child: widget.offer.imageUrl != null &&
-                      widget.offer.imageUrl!.startsWith('http')
-                  ? CachedNetworkImage(
-                      imageUrl: widget.offer.imageUrl!,
+              height: 210,
+              width: double.infinity,
+              color: Colors.grey[200],
+              child: widget.offer.resolvedAssetImage != null
+                  ? Image.asset(
+                      widget.offer.resolvedAssetImage!,
                       fit: BoxFit.cover,
-                      placeholder: (context, url) =>
-                          const Center(child: CircularProgressIndicator()),
-                      errorWidget: (context, url, error) => Center(
+                      errorBuilder: (context, error, stackTrace) => Center(
+                          child: Icon(Icons.card_giftcard_rounded,
+                              size: 80,
+                              color: Colors.grey.shade400.withOpacity(0.6))),
+                    )
+                  : (widget.offer.imageUrl != null &&
+                          widget.offer.imageUrl!.startsWith('http')
+                      ? CachedNetworkImage(
+                          imageUrl: widget.offer.imageUrl!,
+                          fit: BoxFit.cover,
+                          placeholder: (context, url) =>
+                              const Center(child: CircularProgressIndicator()),
+                          errorWidget: (context, url, error) => Center(
+                              child: widget.offer.getIconWidget(
+                                  size: 80,
+                                  color: Colors.grey.shade400.withOpacity(0.5))),
+                        )
+                      : Center(
                           child: widget.offer.getIconWidget(
                               size: 80,
-                              color: Colors.grey.shade400.withOpacity(0.5))),
-                    )
-                  : Center(
-                      child: widget.offer.getIconWidget(
-                          size: 80,
-                          color: Colors.grey.shade400.withOpacity(0.5))),
+                              color: Colors.grey.shade400.withOpacity(0.5)))),
             ),
             Padding(
               padding: const EdgeInsets.all(24.0),
@@ -31727,11 +31794,21 @@ class AccelerometerBrakeDetector {
     bool isCycling = false,
     bool isTransit = false,
   }) {
+    final bool needsSensors = !isWalking && !isCycling;
     _isWalking = isWalking;
     _isCycling = isCycling;
     _isTransit = isTransit;
     if (isWalking) {
       _aLong = 0.0;
+    }
+    if (needsSensors && !_listening) {
+      start(
+        isWalking: isWalking,
+        isCycling: isCycling,
+        isTransit: isTransit,
+      );
+    } else if (!needsSensors && _listening) {
+      stop();
     }
   }
 
@@ -31884,18 +31961,19 @@ class AccelerometerBrakeDetector {
         final double hy = e.y - aVert * uy;
         final double hz = e.z - aVert * uz;
 
-        // Accumulation sur la dernière seconde (évite qu'un nid-de-poule fausse le calibrage)
-        _sumHx += hx;
-        _sumHy += hy;
-        _sumHz += hz;
-        _horizSampleCount++;
-
-        // 2. Si le véhicule est à l'arrêt GPS (feu rouge, stop) :
-        // L'accélération physique est strictement nulle, on ignore l'inclinaison de pente et vibrations moteur
+        // 2. Si le véhicule est à l'arrêt GPS (feu rouge, stop) ou immobile :
+        // L'accélération physique est strictement nulle, on ignore l'inclinaison de pente,
+        // les vibrations moteur et on ne pollue pas la moyenne de calibrage.
         if (_isGpsStopped || isStill) {
           _aLong = 0.0;
           return;
         }
+
+        // Accumulation uniquement en mouvement (évite qu'un nid-de-poule ou moteur à l'arrêt fausse le calibrage)
+        _sumHx += hx;
+        _sumHy += hy;
+        _sumHz += hz;
+        _horizSampleCount++;
 
         // 3. Projection sur l'axe longitudinal du véhicule
         final double measuredLong = hx * _axX + hy * _axY + hz * _axZ;

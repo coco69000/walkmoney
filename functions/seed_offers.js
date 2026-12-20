@@ -88,6 +88,7 @@ const rewardOffers = [
         offer_type: "giftCard",
         eco_cost: 3000,
         value_text: "Carte cadeau 10€",
+        image_url: "assets/images/gift_cards/amazon_10.png",
         is_active: true,
         sort_order: 1,
         details_json: {
@@ -103,6 +104,7 @@ const rewardOffers = [
         offer_type: "giftCard",
         eco_cost: 6000,
         value_text: "Carte cadeau 20€",
+        image_url: "assets/images/gift_cards/amazon_20.png",
         is_active: true,
         sort_order: 2,
         details_json: {
@@ -118,6 +120,7 @@ const rewardOffers = [
         offer_type: "giftCard",
         eco_cost: 3000,
         value_text: "Carte cadeau 10€",
+        image_url: "assets/images/gift_cards/decathlon_10.png",
         is_active: true,
         sort_order: 3,
         details_json: {
@@ -133,6 +136,7 @@ const rewardOffers = [
         offer_type: "promoCode",
         eco_cost: 1500,
         value_text: "5€ de réduction",
+        image_url: "assets/images/gift_cards/biocoop_5.png",
         is_active: true,
         sort_order: 4,
         details_json: {
@@ -148,6 +152,7 @@ const rewardOffers = [
         offer_type: "promoCode",
         eco_cost: 2000,
         value_text: "-15% en magasin",
+        image_url: "assets/images/gift_cards/nature_decouvertes_15.png",
         is_active: true,
         sort_order: 5,
         details_json: {
