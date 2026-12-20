@@ -9,7 +9,6 @@ import 'dart:ui' as ui;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
-import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -29,9 +28,8 @@ import 'package:geolocator/geolocator.dart';
 import 'package:get/get.dart';
 import 'package:google_directions_api/google_directions_api.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:google_maps_utils/google_maps_utils.dart';
 import 'package:google_maps_utils/google_maps_utils.dart' as gmaps_utils
-    show Point, PolyUtils;
+    show PolyUtils;
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/date_symbol_data_local.dart';
@@ -40,9 +38,7 @@ import 'package:latlong2/latlong.dart' as latlong;
 import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:maps_toolkit/maps_toolkit.dart' as toolkit;
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:provider/provider.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 import 'package:share_plus/share_plus.dart';
@@ -695,7 +691,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       debugPrint("❌ Plugin MapLibre manquant pour $sourceId: $e");
       // L'app continuera malgré l'absence du plugin
     } on FlutterError catch (e) {
-      if (e.message?.contains("Overlay") == true) {
+      if (e.message.contains("Overlay")) {
         debugPrint(
             "⚠️ Overlay non disponible lors de la mise à jour de $sourceId (ignoré)");
       } else {
@@ -8815,10 +8811,7 @@ void onBackgroundServiceStart(ServiceInstance service) async {
   } catch (_) {}
 
   const int HOME_RADIUS_METERS = 150;
-  const int NAV_CHECK_INTERVAL_SECONDS = 5;
-  const int HOME_CHECK_INTERVAL_SECONDS = 60;
 
-  Timer? bgTimer;
   LatLng? _lastNavPosition;
   DateTime? _lastNavTime;
 
@@ -9357,7 +9350,6 @@ void onBackgroundServiceStart(ServiceInstance service) async {
   StreamSubscription<Position>? bgPositionStream;
 
   startBackgroundTracking = (bool isNavigating) {
-    bgTimer?.cancel();
     bgPositionStream?.cancel();
     iosKeepAliveStream?.cancel();
     iosKeepAliveStream = null;
@@ -9410,7 +9402,6 @@ void onBackgroundServiceStart(ServiceInstance service) async {
   }
 
   service.on('pause_navigation_tracking').listen((event) async {
-    bgTimer?.cancel();
     bgPositionStream?.cancel();
     iosKeepAliveStream?.cancel();
     bgPositionStream = null;
@@ -9484,13 +9475,22 @@ void onBackgroundServiceStart(ServiceInstance service) async {
     await prefs.remove('bg_elevation_factor');
     await prefs.remove('bg_max_deviation');
     await prefs.remove('bg_route_polyline');
-    startBackgroundTracking(false);
-    print('[BG] Navigation terminée, nettoyage effectué.');
+    final pendingIds = prefs.getStringList('pending_validation_store_ids') ?? [];
+    if (pendingIds.isEmpty) {
+      bgPositionStream?.cancel();
+      iosKeepAliveStream?.cancel();
+      bgPositionStream = null;
+      iosKeepAliveStream = null;
+      print('[BG] Navigation terminée, aucune validation magasin en attente → arrêt du service.');
+      service.stopSelf();
+    } else {
+      startBackgroundTracking(false);
+      print('[BG] Navigation terminée, surveillance domicile maintenue pour ${pendingIds.length} magasin(s).');
+    }
   });
 
   // NOUVEAU : Écouter la demande d'arrêt complet du service pour économiser la batterie
   service.on('stop_service').listen((event) async {
-    bgTimer?.cancel();
     bgPositionStream?.cancel();
     iosKeepAliveStream?.cancel();
     bgPositionStream = null;
@@ -9554,6 +9554,21 @@ Future<void> _initBackgroundService() async {
     ),
   );
   // Le service n'est plus démarré ici. Il le sera uniquement dans NavigationController.navigateToDestination()
+  // Sécurité : si un ancien service orphelin tourne encore sans trajet actif ni validation magasin en attente, on l'arrête.
+  try {
+    final bool isRunning = await service.isRunning();
+    if (isRunning) {
+      final prefs = await SharedPreferences.getInstance();
+      final bool hasActiveNav = prefs.getBool('active_nav_running') ?? false;
+      final List<String> pending =
+          prefs.getStringList('pending_validation_store_ids') ?? [];
+      if (!hasActiveNav && pending.isEmpty) {
+        service.invoke('stop_service');
+      }
+    }
+  } catch (e) {
+    debugPrint('[BG] Vérification service orphelin: $e');
+  }
 }
 
 @pragma('vm:entry-point')
@@ -11408,6 +11423,15 @@ class _MainScreenControllerState extends State<MainScreenController>
       } else {
         // Si l'utilisateur vient d'activer le GPS ou d'accorder la permission dans les paramètres
         _homeController.retryInitLocationIfNeeded();
+        // Arrêter tout service en arrière-plan resté actif sans trajet en cours ni validation magasin
+        SharedPreferences.getInstance().then((prefs) async {
+          final pending =
+              prefs.getStringList('pending_validation_store_ids') ?? [];
+          if (pending.isEmpty &&
+              await FlutterBackgroundService().isRunning()) {
+            FlutterBackgroundService().invoke('stop_service');
+          }
+        });
       }
       // Traiter une éventuelle arrivée détectée pendant que l'app était en arrière-plan
       _navigationController.flushPendingForegroundArrival();
@@ -13016,7 +13040,9 @@ class _DefisScreenState extends State<DefisScreen> {
         FirebaseFunctions.instance
             .httpsCallable('refreshChallengesCycle')
             .call()
-            .catchError((_) => null);
+            .then<void>((_) {}, onError: (e) {
+          debugPrint("⚠️ refreshChallengesCycle ignoré: $e");
+        });
       }
 
       if (mounted) {
@@ -29222,7 +29248,7 @@ class _RewardScreenState extends State<RewardScreen>
     final isAuction = offer.detailsJson?['type'] == 'auction';
     final contestTypeName = isAuction ? "ENCHÈRE" : "TIRAGE";
     final costText = isAuction
-        ? "Mise min: ${(offer.detailsJson?['min_bid'] as num?)?.toDouble()?.toStringAsFixed(1) ?? '0.0'} Lame Points"
+        ? "Mise min: ${(offer.detailsJson?['min_bid'] as num?)?.toDouble().toStringAsFixed(1) ?? '0.0'} Lame Points"
         : "${offer.ecoCost ?? 0} Lame Points / ticket";
 
     return SizedBox(

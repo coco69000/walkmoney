@@ -1,0 +1,31 @@
+{
+  "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/.git/subtree-cache/**": true,
+    "**/node_modules/**": true,
+    "**/build/**": true,
+    "**/.dart_tool/**": true,
+    "**/android/.gradle/**": true,
+    "**/ios/Pods/**": true
+  },
+  "search.exclude": {
+    "**/build": true,
+    "**/.dart_tool": true,
+    "**/functions/node_modules": true,
+    "**/android/.gradle": true,
+    "**/hs_err_pid*.log": true,
+    "**/android/replay_pid*.log": true
+  },
+  "files.exclude": {
+    "**/.dart_tool": true,
+    "**/build": true
+  },
+  "dart.analysisExcludedFolders": [
+    "build",
+    ".dart_tool",
+    "functions/node_modules",
+    "android/.gradle"
+  ],
+  "git.autofetch": false,
+  "editor.largeFileOptimizations": true
+}

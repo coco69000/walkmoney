@@ -321,7 +321,8 @@ class AuthController extends GetxController {
                     .httpsCallable('updatePublicProfile')
                     .call({'country': detectedCountry});
               } catch (e) {
-                debugPrint("Erreur sauvegarde pays via updatePublicProfile : $e");
+                debugPrint(
+                    "Erreur sauvegarde pays via updatePublicProfile : $e");
               }
             }
           }).catchError((_) {});
@@ -399,7 +400,8 @@ class AuthController extends GetxController {
     isLoadingGoogle.value = true;
 
     try {
-      final GoogleSignIn googleSignIn = GoogleSignIn(scopes: ['email', 'profile']);
+      final GoogleSignIn googleSignIn =
+          GoogleSignIn(scopes: ['email', 'profile']);
       final GoogleSignInAccount? googleUser = await googleSignIn.signIn();
 
       if (googleUser == null) {
@@ -435,8 +437,9 @@ class AuthController extends GetxController {
         isRegistering.value = true;
 
         // Construire un pseudo valide (3-20 chars alphanumériques + underscore)
-        String rawBase = (user.displayName ?? user.email?.split('@').first ?? 'Walker')
-            .replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '');
+        String rawBase =
+            (user.displayName ?? user.email?.split('@').first ?? 'Walker')
+                .replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '');
         if (rawBase.length < 3) {
           rawBase = 'Walker${user.uid.substring(0, 4)}';
         }
@@ -448,14 +451,19 @@ class AuthController extends GetxController {
         final checkCallable =
             FirebaseFunctions.instance.httpsCallable('checkUsernameAvailable');
         try {
-          final checkRes = await checkCallable.call({'username': chosenUsername});
+          final checkRes =
+              await checkCallable.call({'username': chosenUsername});
           if (checkRes.data?['available'] != true) {
-            final suffix = (DateTime.now().millisecondsSinceEpoch % 9000 + 1000).toString();
-            chosenUsername = '${rawBase.substring(0, rawBase.length > 15 ? 15 : rawBase.length)}_$suffix';
+            final suffix = (DateTime.now().millisecondsSinceEpoch % 9000 + 1000)
+                .toString();
+            chosenUsername =
+                '${rawBase.substring(0, rawBase.length > 15 ? 15 : rawBase.length)}_$suffix';
           }
         } catch (_) {
-          final suffix = (DateTime.now().millisecondsSinceEpoch % 9000 + 1000).toString();
-          chosenUsername = '${rawBase.substring(0, rawBase.length > 15 ? 15 : rawBase.length)}_$suffix';
+          final suffix =
+              (DateTime.now().millisecondsSinceEpoch % 9000 + 1000).toString();
+          chosenUsername =
+              '${rawBase.substring(0, rawBase.length > 15 ? 15 : rawBase.length)}_$suffix';
         }
 
         String initialCountry = 'Monde';
@@ -977,8 +985,8 @@ class AuthScreen extends StatelessWidget {
                                     initialEmail: authController
                                         .emailController.text
                                         .trim(),
-                                    onSendReset: (email) => authController
-                                        .sendPasswordReset(email),
+                                    onSendReset: (email) =>
+                                        authController.sendPasswordReset(email),
                                   ),
                                 );
                               },
@@ -1021,7 +1029,8 @@ class AuthScreen extends StatelessWidget {
                                             await launchUrl(
                                               Uri.parse(
                                                   'https://walkmoney-1cdad.web.app/cgu'),
-                                              mode: LaunchMode.externalApplication,
+                                              mode: LaunchMode
+                                                  .externalApplication,
                                             );
                                           } catch (_) {}
                                         },
@@ -1044,7 +1053,8 @@ class AuthScreen extends StatelessWidget {
                                             await launchUrl(
                                               Uri.parse(
                                                   'https://walkmoney-1cdad.web.app/privacy'),
-                                              mode: LaunchMode.externalApplication,
+                                              mode: LaunchMode
+                                                  .externalApplication,
                                             );
                                           } catch (_) {}
                                         },
@@ -1102,9 +1112,11 @@ class AuthScreen extends StatelessWidget {
                         Row(
                           children: [
                             Expanded(
-                                child: Divider(color: Colors.grey[300], thickness: 1)),
+                                child: Divider(
+                                    color: Colors.grey[300], thickness: 1)),
                             Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 12),
                               child: Text(
                                 'OU',
                                 style: TextStyle(
@@ -1115,7 +1127,8 @@ class AuthScreen extends StatelessWidget {
                               ),
                             ),
                             Expanded(
-                                child: Divider(color: Colors.grey[300], thickness: 1)),
+                                child: Divider(
+                                    color: Colors.grey[300], thickness: 1)),
                           ],
                         ),
                         const SizedBox(height: 18),
@@ -1127,11 +1140,13 @@ class AuthScreen extends StatelessWidget {
                           return OutlinedButton(
                             onPressed: busy
                                 ? null
-                                : () => authController.signInWithGoogle(context),
+                                : () =>
+                                    authController.signInWithGoogle(context),
                             style: OutlinedButton.styleFrom(
                               backgroundColor: Colors.white,
                               foregroundColor: textDark,
-                              side: BorderSide(color: Colors.grey.shade300, width: 1.2),
+                              side: BorderSide(
+                                  color: Colors.grey.shade300, width: 1.2),
                               padding: const EdgeInsets.symmetric(vertical: 13),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(15),
