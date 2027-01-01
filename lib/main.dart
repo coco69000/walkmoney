@@ -266,6 +266,25 @@ class MyStop {
   MyStop({this.name, this.location});
 }
 
+dynamic _deepConvertDynamic(dynamic value) {
+  if (value is Map) {
+    return value.map<String, dynamic>(
+      (k, v) => MapEntry(k.toString(), _deepConvertDynamic(v)),
+    );
+  }
+  if (value is List) {
+    return value.map(_deepConvertDynamic).toList();
+  }
+  return value;
+}
+
+Map<String, dynamic> _deepConvertMap(dynamic value) {
+  if (value is Map) {
+    return _deepConvertDynamic(value) as Map<String, dynamic>;
+  }
+  return <String, dynamic>{};
+}
+
 class MyTransitDetails {
   final MyStop? arrivalStop;
   final MyStop? departureStop;
@@ -1148,14 +1167,14 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
     try {
       final Map<String, dynamic> route =
-          Map<String, dynamic>.from(transitRouteOptions[index]);
+          _deepConvertMap(transitRouteOptions[index]);
       if (route['legs'] == null || (route['legs'] as List).isEmpty) {
         gettingRoute.value = false;
         return;
       }
       final Map<String, dynamic> leg =
-          Map<String, dynamic>.from(route['legs'][0]);
-      final List<dynamic> steps = leg['steps'] as List<dynamic>;
+          _deepConvertMap((route['legs'] as List)[0]);
+      final List<dynamic> steps = leg['steps'] as List<dynamic>? ?? [];
 
       LatLng? firstTransitStopLocation;
       LatLng? alightingStopLocation;
@@ -1169,7 +1188,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       List<dynamic> dottedFeatures = [];
 
       for (int stepIndex = 0; stepIndex < steps.length; stepIndex++) {
-        var step = steps[stepIndex] as Map<String, dynamic>;
+        var step = _deepConvertMap(steps[stepIndex]);
 
         List<List<double>> stepCoords = [];
 
@@ -2155,6 +2174,71 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
   DateTime? _lastPermissionErrorTime; // Cooldown anti-spam
   Position? _cachedPosition;
   DateTime? _cachedPositionTime;
+  bool _isGpsDialogOpen = false;
+
+  Future<bool> ensureGpsEnabledWithDialog({bool showDialogIfDisabled = true}) async {
+    final bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (serviceEnabled) return true;
+    if (showDialogIfDisabled) {
+      showEnableGpsDialog();
+    }
+    return false;
+  }
+
+  void showEnableGpsDialog() {
+    if (_isGpsDialogOpen || Get.isDialogOpen == true) return;
+    _isGpsDialogOpen = true;
+    Get.dialog(
+      AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: Row(
+          children: [
+            const Icon(Icons.location_off_rounded, color: Colors.orange, size: 28),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'locationServicesDisabled'.tr,
+                style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          'enableGps'.tr,
+          style: const TextStyle(fontSize: 14),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              _isGpsDialogOpen = false;
+              Get.back();
+            },
+            child: Text('cancel'.tr),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: primaryGreen,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            icon: const Icon(Icons.gps_fixed_rounded, size: 18),
+            label: Text('openSettings'.tr.isNotEmpty && 'openSettings'.tr != 'openSettings'
+                ? 'openSettings'.tr
+                : 'Activer le GPS'),
+            onPressed: () async {
+              _isGpsDialogOpen = false;
+              Get.back();
+              _lastPermissionErrorTime = null;
+              await Geolocator.openLocationSettings();
+            },
+          ),
+        ],
+      ),
+      barrierDismissible: true,
+    ).whenComplete(() {
+      _isGpsDialogOpen = false;
+    });
+  }
 
   Future<Position> getMyCurrentLocation() {
     // Réutiliser une position très récente (< 12s) pour éviter les appels GPS redondants
@@ -2180,8 +2264,11 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       _cachedPositionTime = DateTime.now();
       return pos;
     }).catchError((e) {
-      _lastPermissionErrorTime =
-          DateTime.now(); // Active le cooldown en cas d'erreur
+      // Ne pas activer le cooldown si c'est simplement le GPS désactivé :
+      // l'utilisateur peut l'activer immédiatement et réessayer.
+      if (e.toString() != 'locationServicesDisabled'.tr) {
+        _lastPermissionErrorTime = DateTime.now();
+      }
       throw e; // Re-throw pour que l'appelant gère l'erreur
     }).whenComplete(() {
       _pendingLocationFuture = null; // Libère le verrou une fois terminé
@@ -2268,8 +2355,22 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
         Get.find<SpeedController>().setExpectedTravelMode(normalized);
       }
     } catch (_) {}
-    if (mapStatus.value == Constants.route && destination.value.isNotEmpty) {
+    final bool hasDest = destination.value.isNotEmpty ||
+        (destinationCoordinates.latitude != 0.0 ||
+            destinationCoordinates.longitude != 0.0);
+    if (hasDest &&
+        (mapStatus.value == Constants.route ||
+            normalized == TravelMode.transit)) {
+      if (normalized == TravelMode.transit) {
+        showTransitOptions.value = true;
+      }
       drawRoute(destinationCoordinates);
+    } else if (normalized == TravelMode.transit && !hasDest) {
+      _safeSnackbar(
+        "Transports",
+        "Choisis d'abord une destination pour afficher les lignes de bus/métro.",
+        backgroundColor: Colors.blueGrey.shade700,
+      );
     }
   }
 
@@ -2281,8 +2382,15 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       bool clearOldRoute = true}) async {
     // <-- 1. ON AJOUTE LE PARAMÈTRE ICI
 
-    // Attendre que le style soit chargé (sources disponibles) avant d'utiliser mapController
-    await _styleReadyCompleter.future;
+    // Attendre que le style soit chargé avec timeout pour éviter tout blocage silencieux
+    if (!_styleReadyCompleter.isCompleted) {
+      try {
+        await _styleReadyCompleter.future
+            .timeout(const Duration(seconds: 4));
+      } catch (_) {
+        debugPrint("⚠️ Style carte pas encore prêt — poursuite du calcul de route.");
+      }
+    }
     // 1. Initialisation et Nettoyage
     gettingRoute.value = true;
     if (clearOldRoute) {
@@ -2306,6 +2414,13 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
       if (origin != null) {
         start = origin;
       } else {
+        final bool gpsOn = await ensureGpsEnabledWithDialog();
+        if (!gpsOn) {
+          if (currentTravelMode.value == TravelMode.transit) {
+            showTransitOptions.value = true;
+          }
+          return false;
+        }
         Position pos = await getMyCurrentLocation();
         start = LatLng(pos.latitude, pos.longitude);
       }
@@ -2333,25 +2448,56 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
         }
 
         try {
-          final callable =
-              FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
-          final result = await callable.call({
-            'origin': originStr,
-            'destination': destStr,
-            'mode': 'transit',
-            'alternatives': true,
-            'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
-            if (depSec != null) 'departureTime': depSec,
-            if (arrSec != null) 'arrivalTime': arrSec,
-          });
-          final data = Map<String, dynamic>.from(result.data as Map);
+          Map<String, dynamic> data = {};
+          try {
+            final callable =
+                FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
+            final result = await callable.call({
+              'origin': originStr,
+              'destination': destStr,
+              'mode': 'transit',
+              'language': Get.locale?.languageCode ?? 'fr',
+              'alternatives': true,
+              'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
+              if (depSec != null) 'departureTime': depSec,
+              if (arrSec != null) 'arrivalTime': arrSec,
+            });
+            data = _deepConvertMap(result.data);
+          } catch (proxyErr) {
+            debugPrint("⚠️ Proxy getDirectionsProxy indisponible ($proxyErr) - fallback API directe");
+          }
+
+          // Fallback direct Google Directions API si le proxy Cloud Function échoue ou n'a pas la clé serveur
+          if (data['status'] != 'OK') {
+            final apiKey = dotenv.env['GOOGLE_MAPS_API_KEY'] ?? '';
+            if (apiKey.isNotEmpty) {
+              final queryParams = <String, String>{
+                'origin': originStr,
+                'destination': destStr,
+                'mode': 'transit',
+                'language': Get.locale?.languageCode ?? 'fr',
+                'alternatives': 'true',
+                'key': apiKey,
+                if (depSec != null) 'departure_time': depSec.toString(),
+                if (arrSec != null) 'arrival_time': arrSec.toString(),
+              };
+              final uri = Uri.https(
+                  'maps.googleapis.com', '/maps/api/directions/json', queryParams);
+              final resp = await http.get(uri).timeout(const Duration(seconds: 15));
+              if (resp.statusCode == 200) {
+                data = _deepConvertMap(jsonDecode(resp.body));
+              }
+            }
+          }
 
           debugPrint("📝 Statut API Google : ${data['status']}");
 
           if (data['status'] == 'OK' &&
               data['routes'] != null &&
               (data['routes'] as List).isNotEmpty) {
-            List<dynamic> routes = data['routes'];
+            List<dynamic> routes = (data['routes'] as List)
+                .map((r) => _deepConvertMap(r))
+                .toList();
             debugPrint(
                 "✅ Succès : ${routes.length} itinéraire(s) de bus/métro trouvé(s).");
 
@@ -2388,6 +2534,7 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
             debugPrint("❌ Données d'erreur HTTP : ${e.response?.data}");
           }
           transitRouteOptions.clear();
+          showTransitOptions.value = true;
           gettingRoute.value = false;
           _safeSnackbar(
             "Transports",
@@ -2398,7 +2545,13 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
           // 🔍 LOGS PRÉCIS : Si le code plante (erreur de parsing JSON, etc.)
           debugPrint("❌ Erreur Inattendue Google Transit : $e");
           transitRouteOptions.clear();
+          showTransitOptions.value = true;
           gettingRoute.value = false;
+          _safeSnackbar(
+            "Transports",
+            'noTransitRouteAvailable'.tr,
+            backgroundColor: Colors.orange.shade700,
+          );
         }
 
         gettingRoute.value = false;
@@ -2521,11 +2674,19 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
     } catch (e) {
       debugPrint("Erreur globale drawRoute: $e");
       if (clearOldRoute) {
-        _safeSnackbar(
-          'error'.tr,
-          'cannotRestoreRoute'.tr,
-          backgroundColor: Colors.orange.shade800,
-        );
+        final errStr = e.toString();
+        if (errStr.contains('locationServicesDisabled'.tr)) {
+          showEnableGpsDialog();
+        } else {
+          _safeSnackbar(
+            'error'.tr,
+            'cannotRestoreRoute'.tr,
+            backgroundColor: Colors.orange.shade800,
+          );
+        }
+        if (currentTravelMode.value == TravelMode.transit) {
+          showTransitOptions.value = true;
+        }
       }
       return false;
     } finally {
@@ -2640,6 +2801,8 @@ class HomeController extends GetxController with GetTickerProviderStateMixin {
 
   Future<void> recenterMap() async {
     try {
+      final bool gpsOn = await ensureGpsEnabledWithDialog();
+      if (!gpsOn) return;
       final Position pos = await getMyCurrentLocation();
       if (mapStatus.value == Constants.onDestination) {
         // CAS NAVIGATION : On reverrouille la caméra sur le conducteur
@@ -3568,7 +3731,7 @@ class NavigationController extends GetxController {
         _hasReachedBusStop = false;
         _busStopArrivalTime = null;
         _targetBusStopLocation = null;
-        currentInstructionText.value = "🚌 Bus parti. Bon voyage !";
+        currentInstructionText.value = "🚌 ${'busInMotion'.tr}";
         homeController._safeSnackbar(
           "🚌 Bus parti",
           'busInMotion'.tr,
@@ -3842,7 +4005,7 @@ class NavigationController extends GetxController {
     _hasUsedManualRecalculate = false;
 
     // Pour s'assurer qu'une instruction s'affiche immédiatement en navigation
-    currentInstructionText.value = "Navigation en cours...";
+    currentInstructionText.value = 'navigationInProgress'.tr;
 
     homeController.stopIdleTracking();
     homeController.mapStatus.value = Constants.onDestination;
@@ -5048,11 +5211,13 @@ class NavigationController extends GetxController {
     }
   }
 
-  /// Traduit un type de manœuvre OSRM en texte lisible
+  /// Traduit un type de manœuvre OSRM en texte lisible dans la langue de l'app
   String _translateManeuver(String type, String modifier) {
-    switch (type) {
+    final String t = type.toLowerCase().trim();
+    final String m = modifier.toLowerCase().trim();
+    switch (t) {
       case 'turn':
-        switch (modifier) {
+        switch (m) {
           case 'left':
             return 'turnLeft'.tr;
           case 'right':
@@ -5067,37 +5232,51 @@ class NavigationController extends GetxController {
             return 'sharpRight'.tr;
           case 'uturn':
             return 'makeUturn'.tr;
+          case 'straight':
+            return 'continueStraight'.tr;
           default:
             return 'turnManeuver'.tr;
         }
       case 'depart':
-        return modifier.isNotEmpty
-            ? modifier
-            : 'departure'.tr;
+        return 'departure'.tr;
       case 'arrive':
         return 'youHaveArrived'.tr;
       case 'merge':
+      case 'new name':
+      case 'notification':
+      case 'use lane':
+      case 'continue':
+        if (m == 'left' || m == 'slight left' || m == 'sharp left') {
+          return 'stayLeft'.tr;
+        }
+        if (m == 'right' || m == 'slight right' || m == 'sharp right') {
+          return 'stayRight'.tr;
+        }
+        if (m == 'uturn') {
+          return 'makeUturn'.tr;
+        }
         return 'continueStraight'.tr;
       case 'on ramp':
         return 'takeRamp'.tr;
       case 'off ramp':
         return 'exitManeuver'.tr;
       case 'fork':
-        return modifier.contains('left')
-            ? 'stayLeft'.tr
-            : 'stayRight'.tr;
+        return m.contains('left') ? 'stayLeft'.tr : 'stayRight'.tr;
       case 'end of road':
-        return modifier.contains('left')
+        return m.contains('left')
             ? 'turnLeftEndOfRoad'.tr
             : 'turnRightEndOfRoad'.tr;
       case 'roundabout':
-        return 'takeRoundabout'.tr;
       case 'rotary':
+      case 'roundabout turn':
+      case 'exit roundabout':
+      case 'exit rotary':
         return 'takeRoundabout'.tr;
-      case 'continue':
-        return 'continueStraight'.tr;
       default:
-        return type.isNotEmpty ? type : 'continueWord'.tr;
+        if (m.contains('uturn')) return 'makeUturn'.tr;
+        if (m.contains('left')) return 'turnLeft'.tr;
+        if (m.contains('right')) return 'turnRight'.tr;
+        return 'continueStraight'.tr;
     }
   }
 
@@ -6501,7 +6680,9 @@ class HomePage extends StatelessWidget {
             // Affiche les instructions dès que la navigation est active (route calculée ou navigation en cours)
             if (home.mapStatus.value != Constants.idle) {
               return Positioned(
-                top: MediaQuery.of(context).padding.top + 10,
+                top: math.max(MediaQuery.of(context).viewPadding.top,
+                        MediaQuery.of(context).padding.top) +
+                    16,
                 left: 15,
                 right: 15,
                 child: Column(
@@ -6977,7 +7158,7 @@ class InstructionHeader extends GetView<NavigationController> {
     return Obx(() {
       String text = controller.currentInstructionText.value;
       if (text.trim().isEmpty) {
-        text = "Navigation en cours...";
+        text = 'navigationInProgress'.tr;
       }
 
       // Récupérer le mode actuel pour afficher l'icône appropriée
@@ -7032,7 +7213,7 @@ class InstructionHeader extends GetView<NavigationController> {
             ),
             const SizedBox(height: 8),
             Text(
-              "Mode : $modeLabel",
+              "${'mode'.tr} : $modeLabel",
               style: const TextStyle(
                   color: Colors.white70,
                   fontSize: 13,
@@ -7269,7 +7450,7 @@ class BottomPanel extends GetView<HomeController> {
                     Obx(() => Text(
                           nav.currentInstructionText.value.isNotEmpty
                               ? nav.currentInstructionText.value
-                              : "Navigation en cours...",
+                              : 'navigationInProgress'.tr,
                           style: const TextStyle(
                               color: Colors.black54, fontSize: 13),
                           maxLines: 2,
@@ -9760,7 +9941,7 @@ const String CURRENT_APP_VERSION_NAME = "1.0.0";
 const String ANDROID_STORE_URL =
     "https://play.google.com/store/apps/details?id=com.parrel.walkmoney";
 const String IOS_STORE_URL =
-    "https://apps.apple.com/"; // Fallback sûr vers l'App Store si storeUrlIos n'est pas configuré dans Firestore/.env
+    "https://apps.apple.com/app/id6854639348";
 
 /// Widget enveloppe de sécurité globale (Force Update & Soft Update & Maintenance)
 class ForceUpdateGate extends StatefulWidget {
@@ -13487,10 +13668,16 @@ class _DefisScreenState extends State<DefisScreen> {
     }
   }
 
-// --- CALCUL DYNAMIQUE DE RÉCOMPENSE ---
-  Future<int> _calculateDynamicReward(
+// --- CALCUL DYNAMIQUE DE RÉCOMPENSE (SOURCE UNIQUE DE VÉRITÉ) ---
+  Future<Map<String, dynamic>> _calculateDynamicRewardBreakdown(
       Challenge challenge, TravelType travelType) async {
-    double baseEffort = 10;
+    double baseEffort = 10.0;
+    double distKm = 0.0;
+    double durMin = 0.0;
+    double pointsDistance = 0.0;
+    double pointsDuree = 0.0;
+    double pointsDenivele = 0.0;
+    bool usedTransitApi = false;
 
     if (challenge.latitude != null && challenge.longitude != null) {
       try {
@@ -13501,12 +13688,11 @@ class _DefisScreenState extends State<DefisScreen> {
             .toDouble();
 
         // Distance plafonnée à 15 km pour éviter des gains absurdes
-        // (ex: défi par défaut situé à Paris alors que l'utilisateur est loin)
-        double distanceKm = math.min((rawMeters / 1000.0) * 1.3, 15.0);
+        distKm = math.min((rawMeters / 1000.0) * 1.3, 15.0);
         double speedKmh = travelType == TravelType.bike
             ? 15.0
             : (travelType == TravelType.transit ? 20.0 : 5.0);
-        double durationMinutes = (distanceKm / speedKmh) * 60.0;
+        durMin = (distKm / speedKmh) * 60.0;
 
         // Estimation du dénivelé via Open-Meteo
         double elevationDiff = 0.0;
@@ -13534,153 +13720,230 @@ class _DefisScreenState extends State<DefisScreen> {
                 if (e2 > e1) {
                   elevationDiff = e2 - e1;
                 } else {
-                  // Parfois le trajet monte et descend, on prend l'écart absolu minimum
                   elevationDiff = (e1 - e2).abs() * 0.5;
                 }
               }
               _openMeteoElevationCache[cacheKey] = elevationDiff;
             } catch (_) {
-              // Silencieux pour éviter de saturer les logs en cas de limite 429
               _openMeteoElevationCache[cacheKey] = 0.0;
             }
           }
         }
 
         if (travelType == TravelType.walk) {
-          baseEffort = (distanceKm * 10.0) +
-              (durationMinutes * 0.5) +
-              (elevationDiff / 3.0);
+          pointsDistance = distKm * 10.0;
+          pointsDuree = durMin * 0.5;
+          pointsDenivele = elevationDiff / 3.0;
+          baseEffort = pointsDistance + pointsDuree + pointsDenivele;
         } else if (travelType == TravelType.bike) {
-          baseEffort = (distanceKm * 6.0) +
-              (durationMinutes * 0.2) +
-              (elevationDiff / 5.0);
+          pointsDistance = distKm * 6.0;
+          pointsDuree = durMin * 0.2;
+          pointsDenivele = elevationDiff / 5.0;
+          baseEffort = pointsDistance + pointsDuree + pointsDenivele;
         } else if (travelType == TravelType.transit) {
-          // Logique de base en cas d'échec API
-          baseEffort = (distanceKm * 5.0 * 0.8) + (durationMinutes * 0.5 * 0.8);
+          pointsDistance = distKm * 5.0 * 0.8;
+          pointsDuree = durMin * 0.5 * 0.8;
+          baseEffort = pointsDistance + pointsDuree;
         }
       } catch (e) {
-        baseEffort = 10;
+        baseEffort = 10.0;
       }
 
-      // --- NOUVEAU CALCUL TRANSIT VIA API ---
+      // --- CALCUL TRANSIT VIA API ---
       if (travelType == TravelType.transit) {
         try {
           final userPos = await widget.homeController.getMyCurrentLocation();
           String originStr = "${userPos.latitude},${userPos.longitude}";
           String destStr = "${challenge.latitude},${challenge.longitude}";
-          final callable =
-              FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
-          final result = await callable.call({
-            'origin': originStr,
-            'destination': destStr,
-            'mode': 'transit',
-            'alternatives': true,
-            'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
-          });
-          final data = Map<String, dynamic>.from(result.data as Map);
+          Map<String, dynamic> data = {};
+          try {
+            final callable =
+                FirebaseFunctions.instance.httpsCallable('getDirectionsProxy');
+            final result = await callable.call({
+              'origin': originStr,
+              'destination': destStr,
+              'mode': 'transit',
+              'language': Get.locale?.languageCode ?? 'fr',
+              'alternatives': true,
+              'clientBuildNumber': CURRENT_APP_BUILD_NUMBER,
+            });
+            data = _deepConvertMap(result.data);
+          } catch (_) {}
+
+          if (data['status'] != 'OK') {
+            final apiKey = dotenv.env['GOOGLE_MAPS_API_KEY'] ?? '';
+            if (apiKey.isNotEmpty) {
+              final uri = Uri.https(
+                'maps.googleapis.com',
+                '/maps/api/directions/json',
+                {
+                  'origin': originStr,
+                  'destination': destStr,
+                  'mode': 'transit',
+                  'language': Get.locale?.languageCode ?? 'fr',
+                  'alternatives': 'true',
+                  'key': apiKey,
+                },
+              );
+              final resp = await http.get(uri).timeout(const Duration(seconds: 15));
+              if (resp.statusCode == 200) {
+                data = _deepConvertMap(jsonDecode(resp.body));
+              }
+            }
+          }
 
           if (data['status'] == 'OK' &&
               data['routes'] != null &&
               (data['routes'] as List).isNotEmpty) {
-            List<dynamic> routes = data['routes'];
+            List<dynamic> routes = data['routes'] as List<dynamic>;
             double totalTransitEffort = 0;
+            double totalDurMin = 0;
+            double totalTransitStopsPts = 0;
             int count = 0;
-            for (var route in routes) {
-              if (route['legs'] != null && route['legs'].isNotEmpty) {
-                var leg = route['legs'][0];
-                double durMin = 0.0;
+            for (var routeRaw in routes) {
+              final route = _deepConvertMap(routeRaw);
+              if (route['legs'] != null && (route['legs'] as List).isNotEmpty) {
+                var leg = _deepConvertMap((route['legs'] as List)[0]);
+                double legDurMin = 0.0;
                 if (leg['duration'] != null &&
                     leg['duration']['value'] != null) {
-                  durMin = (leg['duration']['value'] as num).toDouble() / 60.0;
+                  legDurMin = (leg['duration']['value'] as num).toDouble() / 60.0;
                 }
                 int tCount = 0;
                 final List<dynamic> steps =
                     leg['steps'] as List<dynamic>? ?? [];
                 for (var stepData in steps) {
-                  final step = stepData as Map<String, dynamic>;
+                  final step = _deepConvertMap(stepData);
                   if (step['travel_mode'] == 'TRANSIT') tCount++;
                 }
-                totalTransitEffort += (durMin * 0.5) + (tCount * 5.0);
+                totalDurMin += legDurMin;
+                totalTransitStopsPts += tCount * 5.0;
+                totalTransitEffort += (legDurMin * 0.5) + (tCount * 5.0);
                 count++;
               }
             }
             if (count > 0) {
+              usedTransitApi = true;
+              durMin = totalDurMin / count;
+              pointsDuree = durMin * 0.5;
+              pointsDistance = totalTransitStopsPts / count;
+              pointsDenivele = 0.0;
               baseEffort = totalTransitEffort / count;
             }
           }
         } catch (e) {
-          print("Erreur transit API defi: $e");
+          debugPrint("Erreur transit API defi: $e");
         }
       }
     }
 
     double challengeMultiplier = 1.0 + (challenge.rewardLame / 100.0);
-    double baseReward = baseEffort * challengeMultiplier;
+    double total = baseEffort * challengeMultiplier;
 
     // ── Bonus temps sur place ──
+    double stayBonus = 0.0;
     if (challenge.stayDurationSeconds != null &&
         challenge.stayDurationSeconds! > 0) {
       int stayMin = (challenge.stayDurationSeconds! / 60).round();
-      baseReward += stayMin;
-      if (stayMin > 3) baseReward += (stayMin - 3);
+      stayBonus = stayMin.toDouble();
+      if (stayMin > 3) stayBonus += (stayMin - 3);
+      total += stayBonus;
     }
 
     // ── Multi-visites (Badge "Double Lames" x2 effectif) ──
     int visitCount = challenge.visitCount ?? 1;
     if (visitCount > 1) {
-      baseReward = baseReward * 2.0 * visitCount;
+      total = total * 2.0 * visitCount;
     }
 
     // ── Boost Visibilité Commerçant (lamePointMultiplier) ──
+    double storeMultiplier = 1.0;
     if (challenge.partnerStoreId != null) {
       try {
         final store = widget.ecoStores
             .firstWhere((s) => s.id == challenge.partnerStoreId);
         if (store.lamePointMultiplier > 1.0) {
-          baseReward *= store.lamePointMultiplier;
+          storeMultiplier = store.lamePointMultiplier;
+          total *= storeMultiplier;
         }
       } catch (_) {}
     }
 
     // ── Boost Boutique actif (ex: Boost x1.5 / x2 24h) ──
-    if (widget.userProfile.activeShopBoostMultiplier > 1.0) {
-      baseReward *= widget.userProfile.activeShopBoostMultiplier;
+    double shopBoostMultiplier =
+        widget.userProfile.activeShopBoostMultiplier > 1.0
+            ? widget.userProfile.activeShopBoostMultiplier
+            : 1.0;
+    if (shopBoostMultiplier > 1.0) {
+      total *= shopBoostMultiplier;
     }
 
-    // --- Multiplicateurs Généraux (Harmonisés avec trajets normaux) ---
-    final weather = widget.weatherData;
-    if (weather != null) {
-      bool isBadWeather = weather.weatherCode >= 51 ||
-          weather.weatherCode == 45 ||
-          weather.weatherCode == 48;
-      bool isExtremeTemp = weather.temperature < 2 || weather.temperature > 32;
-      if (isBadWeather || isExtremeTemp || weather.windSpeed > 30) {
-        baseReward *= 1.5;
-      }
+    // --- Multiplicateurs Généraux (règle unifiée isBadWeatherBoostApplicable) ---
+    double weatherMultiplier =
+        (widget.weatherData?.isBadWeatherBoostApplicable ?? false) ? 1.5 : 1.0;
+    if (weatherMultiplier > 1.0) {
+      total *= weatherMultiplier;
     }
 
     // ── Série de Connexion (nextLevelBoost) ──
-    if (widget.userProfile.nextLevelBoost > 1.0) {
-      baseReward *= widget.userProfile.nextLevelBoost;
+    double streakMultiplier = widget.userProfile.nextLevelBoost > 1.0
+        ? widget.userProfile.nextLevelBoost
+        : 1.0;
+    if (streakMultiplier > 1.0) {
+      total *= streakMultiplier;
     }
 
     // ── Bonus VIP x1.15 ──
-    if (widget.userProfile.isVip) {
-      baseReward *= 1.15;
+    double vipMultiplier = widget.userProfile.isVip ? 1.15 : 1.0;
+    if (vipMultiplier > 1.0) {
+      total *= vipMultiplier;
     }
 
     // ── Bonus de Niveau (+1% par niveau) ──
     final levelData = calculateUserLevel(widget.userProfile.totalLameEarned ?? 0);
     final int currentLevel = (levelData['currentLevel'] as num?)?.toInt() ?? 1;
-    baseReward *= (1.0 + (currentLevel * 0.01));
+    double levelMultiplier = 1.0 + (currentLevel * 0.01);
+    total *= levelMultiplier;
 
     // ── Multiplicateur Ad Points : x1.2 dès 10 ADP ──
-    if (widget.userProfile.adPoints >= 10) {
-      baseReward *= 1.2;
+    double adMultiplier = widget.userProfile.adPoints >= 10 ? 1.2 : 1.0;
+    if (adMultiplier > 1.0) {
+      total *= adMultiplier;
     }
 
     // Plafond réaliste aligné sur le serveur (validateTrip : 500 Lames max / défi)
-    return math.min(math.max(baseReward.round(), challenge.rewardLame), 500);
+    final double exactFinal =
+        roundLames(math.min(math.max(total, challenge.rewardLame.toDouble()), 500.0));
+
+    return {
+      'baseEffort': roundLames(baseEffort),
+      'distKm': distKm,
+      'durMin': durMin,
+      'pointsDistance': roundLames(pointsDistance),
+      'pointsDuree': roundLames(pointsDuree),
+      'pointsDenivele': roundLames(pointsDenivele),
+      'usedTransitApi': usedTransitApi,
+      'challengeMultiplier': challengeMultiplier,
+      'stayBonus': roundLames(stayBonus),
+      'visitCount': visitCount,
+      'storeMultiplier': storeMultiplier,
+      'shopBoostMultiplier': shopBoostMultiplier,
+      'weatherMultiplier': weatherMultiplier,
+      'streakMultiplier': streakMultiplier,
+      'vipMultiplier': vipMultiplier,
+      'currentLevel': currentLevel,
+      'levelMultiplier': levelMultiplier,
+      'adMultiplier': adMultiplier,
+      'rawTotal': roundLames(total),
+      'finalTotal': exactFinal,
+    };
+  }
+
+  Future<double> _calculateDynamicReward(
+      Challenge challenge, TravelType travelType) async {
+    final breakdown =
+        await _calculateDynamicRewardBreakdown(challenge, travelType);
+    return roundLames((breakdown['finalTotal'] as num).toDouble());
   }
 
   Future<latlong.LatLng> _safeGetUserLocation() async {
@@ -14143,7 +14406,7 @@ out center 20;
       if (challenge.latitude != null && challenge.longitude != null) {
         int liveReward = challenge.rewardLame;
         try {
-          liveReward = await _calculateDynamicReward(challenge, usedType);
+          liveReward = (await _calculateDynamicReward(challenge, usedType)).round();
         } catch (_) {
           liveReward = challenge.rewardLame;
         }
@@ -14779,7 +15042,7 @@ class DefisCard extends StatefulWidget {
   final Future<latlong.LatLng?> Function() userLocation;
   final HomeController homeController;
   final NavigationController navigationController;
-  final Future<int> Function(Challenge, TravelType) calculateDynamicReward;
+  final Future<double> Function(Challenge, TravelType) calculateDynamicReward;
   final UserProfile userProfile;
   final WeatherData? weatherData;
   final Function(
@@ -14808,7 +15071,7 @@ class DefisCard extends StatefulWidget {
 class _DefisCardState extends State<DefisCard> {
   TravelType _selectedTravelType = TravelType.walk;
   bool _isUpdatingChallenge = false;
-  Future<int>? _cachedRewardFuture;
+  Future<double>? _cachedRewardFuture;
 
   // ── TIMER "RESTER SUR PLACE" ─────────────────────────────────────────────
   Timer? _stayTimer;
@@ -15233,17 +15496,16 @@ class _DefisCardState extends State<DefisCard> {
     );
   }
 
-  void _showGainDetailsDialog(BuildContext context) async {
-    int estimatedTotal = await widget.calculateDynamicReward(
-        widget.challenge, _selectedTravelType);
-
-    double baseEffort = 10;
+  void _showGainDetailsDialog(BuildContext context, {double? displayedGain}) async {
+    final double baseEffortFallback = 10.0;
+    double baseEffort = baseEffortFallback;
     double distKm = 0.0;
     double durMin = 0.0;
     double pointsDistance = 0.0;
     double pointsDuree = 0.0;
     double pointsDenivele = 0.0;
     double elevationDiff = 0.0;
+    double storeMultiplier = 1.0;
 
     if (widget.challenge.latitude != null &&
         widget.challenge.longitude != null) {
@@ -15299,20 +15561,27 @@ class _DefisCardState extends State<DefisCard> {
           pointsDistance = distKm * 10.0;
           pointsDuree = durMin * 0.5;
           pointsDenivele = elevationDiff / 3.0;
+          baseEffort = pointsDistance + pointsDuree + pointsDenivele;
         } else if (_selectedTravelType == TravelType.bike) {
           pointsDistance = distKm * 6.0;
           pointsDuree = durMin * 0.2;
           pointsDenivele = elevationDiff / 5.0;
+          baseEffort = pointsDistance + pointsDuree + pointsDenivele;
         } else if (_selectedTravelType == TravelType.transit) {
           pointsDistance = distKm * 5.0 * 0.8;
           pointsDuree = durMin * 0.5 * 0.8;
+          baseEffort = pointsDistance + pointsDuree;
         }
-        baseEffort = pointsDistance + pointsDuree + pointsDenivele;
       } catch (e) {}
     }
 
+    if (widget.associatedPartnerStore != null &&
+        widget.associatedPartnerStore!.lamePointMultiplier > 1.0) {
+      storeMultiplier = widget.associatedPartnerStore!.lamePointMultiplier;
+    }
+
     double challengeMultiplier = 1.0 + (widget.challenge.rewardLame / 100.0);
-    double stayBonus = 0;
+    double stayBonus = 0.0;
     if (widget.challenge.stayDurationSeconds != null &&
         widget.challenge.stayDurationSeconds! > 0) {
       int stayMin = (widget.challenge.stayDurationSeconds! / 60).round();
@@ -15321,17 +15590,13 @@ class _DefisCardState extends State<DefisCard> {
     }
     int visitCount = widget.challenge.visitCount ?? 1;
 
-    double weatherMultiplier = 1.0;
-    final weather = widget.weatherData;
-    if (weather != null) {
-      bool isBadWeather = weather.weatherCode >= 51 ||
-          weather.weatherCode == 45 ||
-          weather.weatherCode == 48;
-      bool isExtremeTemp = weather.temperature < 2 || weather.temperature > 32;
-      if (isBadWeather || isExtremeTemp || weather.windSpeed > 30) {
-        weatherMultiplier = 1.5;
-      }
-    }
+    double shopBoostMultiplier =
+        widget.userProfile.activeShopBoostMultiplier > 1.0
+            ? widget.userProfile.activeShopBoostMultiplier
+            : 1.0;
+
+    double weatherMultiplier =
+        (widget.weatherData?.isBadWeatherBoostApplicable ?? false) ? 1.5 : 1.0;
 
     double adMultiplier = (widget.userProfile.adPoints >= 10) ? 1.2 : 1.0;
     double vipMultiplier = widget.userProfile.isVip ? 1.15 : 1.0;
@@ -15341,7 +15606,25 @@ class _DefisCardState extends State<DefisCard> {
     final int userLvl = (levelData['currentLevel'] as num?)?.toInt() ?? 1;
     double levelMultiplier = 1.0 + (userLvl * 0.01);
 
-    int finalTotal = estimatedTotal;
+    // Recalcul exact aligné sur le serveur et le cercle
+    double computedTotal = baseEffort * challengeMultiplier;
+    computedTotal += stayBonus;
+    if (visitCount > 1) {
+      computedTotal = computedTotal * 2.0 * visitCount;
+    }
+    if (storeMultiplier > 1.0) computedTotal *= storeMultiplier;
+    if (shopBoostMultiplier > 1.0) computedTotal *= shopBoostMultiplier;
+    if (weatherMultiplier > 1.0) computedTotal *= weatherMultiplier;
+    if (streakMultiplier > 1.0) computedTotal *= streakMultiplier;
+    if (vipMultiplier > 1.0) computedTotal *= vipMultiplier;
+    computedTotal *= levelMultiplier;
+    if (adMultiplier > 1.0) computedTotal *= adMultiplier;
+
+    final double exactComputedTotal = roundLames(
+        math.min(math.max(computedTotal, widget.challenge.rewardLame.toDouble()), 500.0));
+    final double finalTotal = displayedGain != null
+        ? roundLames(displayedGain.toDouble())
+        : exactComputedTotal;
 
     showModalBottomSheet(
       context: context,
@@ -15376,19 +15659,19 @@ class _DefisCardState extends State<DefisCard> {
               _buildSectionHeader('physicalEffortEstimation'.tr),
               _buildDetailRowDialog(
                   "${'estimatedDistance'.tr} (${distKm.toStringAsFixed(1)} km) :",
-                  "+${pointsDistance.round()} L",
+                  "+${formatLames(pointsDistance)} L",
                   valueColor: Colors.blueGrey),
               _buildDetailRowDialog(
                   "${'estimatedDuration'.tr} (${durMin.toStringAsFixed(0)} min) :",
-                  "+${pointsDuree.round()} L",
+                  "+${formatLames(pointsDuree)} L",
                   valueColor: Colors.blueGrey),
               if (_selectedTravelType != TravelType.transit)
                 _buildDetailRowDialog(
-                    "${'estimatedElevation'.tr} :", "+${pointsDenivele.round()} L",
+                    "${'estimatedElevation'.tr} :", "+${formatLames(pointsDenivele)} L",
                     valueColor: Colors.blueGrey),
               const Divider(),
               _buildDetailRowDialog(
-                  "${'effortSubtotal'.tr} :", "${baseEffort.round()} ${'lames'.tr}",
+                  "${'effortSubtotal'.tr} :", "${formatLames(baseEffort)} ${'lames'.tr}",
                   valueColor: Colors.purple, isBold: true),
               const SizedBox(height: 20),
               _buildSectionHeader('challengeBonus'.tr),
@@ -15400,7 +15683,7 @@ class _DefisCardState extends State<DefisCard> {
               if (stayBonus > 0) ...[
                 _buildDetailRowDialog(
                     "${'timeOnSiteLabel'.tr} (${(widget.challenge.stayDurationSeconds! / 60).round()} min) :",
-                    "+${stayBonus.round()} L",
+                    "+${formatLames(stayBonus)} L",
                     valueColor: Colors.teal),
               ],
               if (visitCount > 1)
@@ -15411,6 +15694,16 @@ class _DefisCardState extends State<DefisCard> {
                     isBold: true),
               const Divider(height: 30),
               _buildSectionHeader('otherMultipliers'.tr),
+              if (storeMultiplier > 1.0)
+                _buildDetailRowDialog("Boost Commerçant :",
+                    "x${storeMultiplier.toStringAsFixed(2)}",
+                    valueColor: Colors.orange.shade700,
+                    icon: Icons.storefront),
+              if (shopBoostMultiplier > 1.0)
+                _buildDetailRowDialog("Boost Boutique :",
+                    "x${shopBoostMultiplier.toStringAsFixed(2)}",
+                    valueColor: Colors.deepPurple,
+                    icon: Icons.flash_on),
               _buildDetailRowDialog("${'difficultWeather'.tr} :",
                   weatherMultiplier > 1.0 ? "x1.5" : 'none'.tr,
                   valueColor:
@@ -15449,7 +15742,7 @@ class _DefisCardState extends State<DefisCard> {
                             fontSize: 16,
                             fontWeight: FontWeight.bold,
                             color: Colors.black87)),
-                    Text("$finalTotal ${'lames'.tr}",
+                    Text("${formatLames(finalTotal)} ${'lames'.tr}",
                         style: const TextStyle(
                             fontSize: 22,
                             fontWeight: FontWeight.bold,
@@ -15508,10 +15801,10 @@ class _DefisCardState extends State<DefisCard> {
         child: ElevatedButton(
           onPressed: () async {
             if (isGeolocatedChallenge) {
-              int reward = await widget.calculateDynamicReward(
+              final double reward = await widget.calculateDynamicReward(
                   widget.challenge, _selectedTravelType);
               widget.onStartChallengeTrip(
-                  widget.challenge, _selectedTravelType, reward);
+                  widget.challenge, _selectedTravelType, reward.round());
               // AJOUT CRUCIAL : On informe Firebase que le défi est commencé !
               widget.onAction(widget.challenge, ChallengeStatus.inProgress,
                   newStep: 0);
@@ -15552,10 +15845,10 @@ class _DefisCardState extends State<DefisCard> {
                 label: Text('resumeNavigation'.tr,
                     overflow: TextOverflow.ellipsis),
                 onPressed: () async {
-                  int reward = await widget.calculateDynamicReward(
+                  final double reward = await widget.calculateDynamicReward(
                       widget.challenge, _selectedTravelType);
                   widget.onStartChallengeTrip(
-                      widget.challenge, _selectedTravelType, reward);
+                      widget.challenge, _selectedTravelType, reward.round());
                 },
               ),
             ));
@@ -15616,10 +15909,10 @@ class _DefisCardState extends State<DefisCard> {
         } else if (isLocalPoiChallenge || isPartnerStoreChallenge) {
           buttonText = 'resumeNavigation'.tr;
           action = () async {
-            int reward = await widget.calculateDynamicReward(
+            final double reward = await widget.calculateDynamicReward(
                 widget.challenge, _selectedTravelType);
             widget.onStartChallengeTrip(
-                widget.challenge, _selectedTravelType, reward);
+                widget.challenge, _selectedTravelType, reward.round());
           };
         } else {
           buttonText =
@@ -15841,16 +16134,16 @@ class _DefisCardState extends State<DefisCard> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                FutureBuilder<int>(
+                FutureBuilder<double>(
                   future: _cachedRewardFuture ??= widget.calculateDynamicReward(
                       widget.challenge, _selectedTravelType),
                   builder: (context, snapshot) {
                     String gainText = "-";
-                    int? gainValue;
+                    double? gainValue;
                     if (snapshot.connectionState == ConnectionState.done &&
                         snapshot.hasData) {
-                      gainValue = snapshot.data;
-                      gainText = gainValue.toString();
+                      gainValue = roundLames(snapshot.data!);
+                      gainText = formatLames(gainValue);
                     }
 
                     // Infos bonus pour l'affichage dans le cercle
@@ -15899,7 +16192,8 @@ class _DefisCardState extends State<DefisCard> {
                             ),
                           ),
                         InkWell(
-                          onTap: () => _showGainDetailsDialog(context),
+                          onTap: () => _showGainDetailsDialog(context,
+                              displayedGain: gainValue),
                           borderRadius: BorderRadius.circular(30),
                           child: Container(
                             width: 68,
@@ -16256,7 +16550,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     if (user == null) return;
 
     try {
-      await user.sendEmailVerification();
+      await FirebaseFunctions.instance
+          .httpsCallable('sendVerificationEmailBrevo')
+          .call();
       setState(() {
         _emailResendCountdown = 60; // 60s cooldown anti-spam
       });
@@ -17612,6 +17908,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     }
 
     setState(() {
+      homeController.currentTravelMode.value = TravelMode.transit;
       homeController.transitRouteOptions.clear();
     });
 
@@ -17964,7 +18261,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
     int transitCount = 0;
     final List<dynamic> steps = leg['steps'] as List<dynamic>? ?? [];
     for (var stepData in steps) {
-      final step = stepData as Map<String, dynamic>;
+      final step = _deepConvertMap(stepData);
       if (step['travel_mode'] == 'TRANSIT') {
         transitCount++;
       }
@@ -18746,7 +19043,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
 
                   // --- INSTRUCTIONS NAVIGATION ---
                   Positioned(
-                    top: MediaQuery.of(context).padding.top + 10,
+                    top: math.max(MediaQuery.of(context).viewPadding.top,
+                            MediaQuery.of(context).padding.top) +
+                        16,
                     left: 15,
                     right: 15,
                     child: Obx(() => Visibility(
@@ -18915,6 +19214,9 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                           customBorder: const CircleBorder(),
                           onTap: () async {
                             try {
+                              final bool gpsOn = await homeController
+                                  .ensureGpsEnabledWithDialog();
+                              if (!gpsOn) return;
                               final Position position =
                                   await homeController.getMyCurrentLocation();
                               final LatLng target = LatLng(
@@ -18925,9 +19227,14 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                                   zoom: 16.0);
                               homeController.startIdleTracking();
                             } catch (e) {
-                              _showSnackBar(
-                                  "Impossible d'obtenir votre position: $e",
-                                  backgroundColor: Colors.red);
+                              if (e.toString().contains(
+                                  'locationServicesDisabled'.tr)) {
+                                homeController.showEnableGpsDialog();
+                              } else {
+                                _showSnackBar(
+                                    "Impossible d'obtenir votre position: $e",
+                                    backgroundColor: Colors.red);
+                              }
                             }
                           },
                           child: const SizedBox(
@@ -19157,8 +19464,7 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                           fontSize: 12)),
                 ),
                 _buildWeatherSection(),
-              ] else if (isTransit &&
-                  homeController.showTransitOptions.value) ...[
+              ] else if (isTransit && !isSearching) ...[
                 _buildAdvancedTransitOptionsUI(),
                 const SizedBox(height: 10),
                 _buildWeatherSection(),
@@ -19653,8 +19959,10 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
               final int selectedIdx = homeController
                   .selectedTransitRouteIndex.value
                   .clamp(0, homeController.transitRouteOptions.length - 1);
-              _showTransitLameCalculationDetails(context,
-                  homeController.transitRouteOptions[selectedIdx]['legs'][0]);
+              _showTransitLameCalculationDetails(
+                  context,
+                  _deepConvertMap(
+                      homeController.transitRouteOptions[selectedIdx]['legs'][0]));
             } else {
               _showLameCalculationDetails(context);
             }
@@ -20203,7 +20511,8 @@ class _MainHomeScreenState extends State<MainHomeScreen> {
                       if (_activeChallenge != null) {
                         _showChallengeRewardInfo(_activeChallenge!);
                       } else {
-                        _showTransitLameCalculationDetails(context, leg);
+                        _showTransitLameCalculationDetails(
+                            context, _deepConvertMap(leg));
                       }
                     },
                     child: Padding(
@@ -24792,7 +25101,7 @@ class ProfileBottomSheet extends StatelessWidget {
   Future<void> _openAppStoreRating(BuildContext context) async {
     final String storeUrl = (!kIsWeb && Platform.isIOS)
         ? (dotenv.env['IOS_APP_STORE_URL'] ??
-            'https://apps.apple.com/app/walkmoney/id0000000000')
+            'https://apps.apple.com/app/walkmoney/id6854639348')
         : 'https://play.google.com/store/apps/details?id=com.parrel.walkmoney';
     final Uri storeUri = Uri.parse(storeUrl);
     if (!await launchUrl(storeUri, mode: LaunchMode.externalApplication)) {
@@ -25302,8 +25611,9 @@ class ProfileBottomSheet extends StatelessWidget {
                   onPressed: () async {
                     if (user.email != null) {
                       try {
-                        await FirebaseAuth.instance
-                            .sendPasswordResetEmail(email: user.email!);
+                        await FirebaseFunctions.instance
+                            .httpsCallable('sendPasswordResetEmailBrevo')
+                            .call({'email': user.email!});
                         if (dialogCtx.mounted) Navigator.pop(dialogCtx);
                         Get.snackbar(
                           'emailSentTitle'.tr,
@@ -27326,7 +27636,8 @@ class _PremiumPaywallDialogState extends State<_PremiumPaywallDialog> {
 
       // 3. Vérification des droits (Entitlement)
       // Note: Le Webhook Firebase Functions met à jour Firestore en arrière-plan
-      final isVipActive = customerInfo.entitlements.all["VIP"]?.isActive ??
+      final isVipActive = customerInfo.entitlements.all["premium"]?.isActive ??
+          customerInfo.entitlements.all["VIP"]?.isActive ??
           customerInfo.entitlements.active.isNotEmpty;
 
       if (!isVipActive) {
@@ -33057,7 +33368,7 @@ Future<void> maybeShowAppRatingDialog(BuildContext context) async {
                             ? ((dotenv.isInitialized
                                     ? dotenv.env['IOS_STORE_URL']
                                     : null) ??
-                                'https://apps.apple.com/app/walkmoney')
+                                'https://apps.apple.com/app/id6854639348')
                             : 'https://play.google.com/store/apps/details?id=com.parrel.walkmoney';
                         final Uri storeUri = Uri.parse(storeUrl);
                         try {
