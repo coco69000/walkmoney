@@ -79,9 +79,24 @@
 		<true/>
 		<key>UIStatusBarHidden</key>
 		<false/>
-		<!-- ID de test officiel AdMob iOS -->
+		<key>ITSAppUsesNonExemptEncryption</key>
+		<false/>
+		<key>GIDClientID</key>
+		<string>996207167634-g24pm98b7hckgav9bjpdfvnr12247muf.apps.googleusercontent.com</string>
+		<key>CFBundleURLTypes</key>
+		<array>
+			<dict>
+				<key>CFBundleTypeRole</key>
+				<string>Editor</string>
+				<key>CFBundleURLSchemes</key>
+				<array>
+					<string>com.googleusercontent.apps.996207167634-g24pm98b7hckgav9bjpdfvnr12247muf</string>
+				</array>
+			</dict>
+		</array>
+		<!-- ID de production officiel AdMob iOS -->
 		<key>GADApplicationIdentifier</key>
-		<string>ca-app-pub-3940256099942544~1458602516</string>
+		<string>ca-app-pub-6212521202047182~2491106270</string>
 		<key>SKAdNetworkItems</key>
 		<array>
 			<dict>
