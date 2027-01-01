@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:firebase_auth/firebase_auth.dart' as fb_auth;
@@ -329,7 +331,9 @@ class AuthController extends GetxController {
         }
 
         try {
-          await user.sendEmailVerification();
+          await FirebaseFunctions.instance
+              .httpsCallable('sendVerificationEmailBrevo')
+              .call();
         } catch (_) {}
 
         emailController.clear();
@@ -526,6 +530,54 @@ class AuthController extends GetxController {
     }
   }
 
+  Future<void> signInWithApple(BuildContext context) async {
+    if (isLoadingAuth.value || isLoadingGoogle.value) return;
+    isLoadingGoogle.value = true;
+    try {
+      final appleProvider = fb_auth.AppleAuthProvider()
+        ..addScope('email')
+        ..addScope('name');
+      final userCred = await fb_auth.FirebaseAuth.instance
+          .signInWithProvider(appleProvider);
+      final user = userCred.user;
+      if (user == null) return;
+      final userDocRef =
+          FirebaseFirestore.instance.collection('users').doc(user.uid);
+      final userDoc = await userDocRef.get();
+      if (!userDoc.exists) {
+        final displayName = (user.displayName ?? '').trim();
+        await userDocRef.set({
+          'uid': user.uid,
+          'email': user.email ?? '',
+          'name': displayName.isNotEmpty ? displayName : 'WalkMoney',
+          'points': 0,
+          'lames': 0,
+          'createdAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
+      }
+      try {
+        await Purchases.logIn(user.uid);
+      } catch (e) {
+        debugPrint("Erreur RevenueCat logIn (Apple): $e");
+      }
+      Get.offAllNamed('/main');
+    } catch (e) {
+      debugPrint('Erreur Apple Sign-In : $e');
+      if (Get.overlayContext != null) {
+        Get.snackbar(
+          currentL10n.error,
+          'Connexion Apple échouée : $e',
+          backgroundColor: Colors.red,
+          colorText: Colors.white,
+          duration: const Duration(seconds: 5),
+        );
+      }
+    } finally {
+      isRegistering.value = false;
+      isLoadingGoogle.value = false;
+    }
+  }
+
   Future<bool> sendPasswordReset(String email) async {
     final l10n = currentL10n;
     final trimmedEmail = email.trim();
@@ -556,10 +608,9 @@ class AuthController extends GetxController {
     }
 
     try {
-      final langCode = Get.locale?.languageCode ?? 'fr';
-      await fb_auth.FirebaseAuth.instance.setLanguageCode(langCode);
-      await fb_auth.FirebaseAuth.instance
-          .sendPasswordResetEmail(email: trimmedEmail);
+      await FirebaseFunctions.instance
+          .httpsCallable('sendPasswordResetEmailBrevo')
+          .call({'email': trimmedEmail});
       if (Get.overlayContext != null) {
         Get.snackbar(
           l10n.emailSent,
@@ -570,6 +621,16 @@ class AuthController extends GetxController {
         );
       }
       return true;
+    } on FirebaseFunctionsException catch (e) {
+      if (Get.overlayContext != null) {
+        Get.snackbar(
+          l10n.error,
+          e.message ?? l10n.invalidEmail,
+          backgroundColor: Colors.red,
+          colorText: Colors.white,
+        );
+      }
+      return false;
     } on fb_auth.FirebaseAuthException catch (e) {
       if (e.code == 'user-not-found') {
         // Protection anti-énumération de comptes
@@ -1181,6 +1242,36 @@ class AuthScreen extends StatelessWidget {
                                   ),
                           );
                         }),
+                        if (!kIsWeb && Platform.isIOS) ...[
+                          const SizedBox(height: 10),
+                          Obx(() {
+                            final busy = authController.isLoadingGoogle.value ||
+                                authController.isLoadingAuth.value;
+                            return ElevatedButton.icon(
+                              onPressed: busy
+                                  ? null
+                                  : () => authController.signInWithApple(context),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: Colors.black,
+                                foregroundColor: Colors.white,
+                                minimumSize: const Size(double.infinity, 52),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                              ),
+                              icon: const Icon(Icons.apple, size: 22),
+                              label: Text(
+                                authController.isLogin.value
+                                    ? 'Continuer avec Apple'
+                                    : "S'inscrire avec Apple",
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
                         const SizedBox(height: 12),
 
                         // BOUTON BASCULE LOGIN / SIGNUP
