@@ -26,6 +26,23 @@ jobs:
       - name: Disable Swift Package Manager
         run: flutter config --no-enable-swift-package-manager
 
+      - name: Inject WalkMoney .env from GitHub secret
+        env:
+          ENV_FILE_BASE64: ${{ secrets.ENV_FILE_BASE64 }}
+        run: |
+          if [ -z "$ENV_FILE_BASE64" ]; then
+            echo "::error::Missing ENV_FILE_BASE64 secret!"
+            exit 1
+          fi
+          echo "$ENV_FILE_BASE64" | base64 --decode > .env
+          echo "✅ .env injected from GitHub secret"
+
+      - name: Verify WalkMoney .env production keys
+        run: |
+          grep -q "ADMOB_REWARDED_IOS=ca-app-pub-6212521202047182" .env || (echo "::error::Production ADMOB_REWARDED_IOS missing in .env!" && exit 1)
+          grep -q "REVENUECAT_IOS_KEY=appl_" .env || (echo "::error::Production REVENUECAT_IOS_KEY missing in .env!" && exit 1)
+          echo "✅ WalkMoney .env production iOS keys verified"
+
       - name: Clean & install dependencies
         run: |
           flutter clean
@@ -35,12 +52,6 @@ jobs:
           rm -rf Pods Podfile.lock .symlinks
           pod install --repo-update
           cd ..
-
-      - name: Verify WalkMoney .env production keys
-        run: |
-          grep -q "ADMOB_REWARDED_IOS=ca-app-pub-6212521202047182" .env || (echo "::error::Production ADMOB_REWARDED_IOS missing in .env!" && exit 1)
-          grep -q "REVENUECAT_IOS_KEY=appl_" .env || (echo "::error::Production REVENUECAT_IOS_KEY missing in .env!" && exit 1)
-          echo "✅ WalkMoney .env production iOS keys verified"
 
       - name: Configure App Store Connect API Key
         env:
