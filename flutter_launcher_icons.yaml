@@ -4,7 +4,7 @@ flutter_launcher_icons:
   image_path: "assets/app_icon.png"
 
   # Options recommandées
-  adaptive_icon_background: "#01393E"
+  adaptive_icon_background: "#0AA676"
   adaptive_icon_foreground: "assets/app_icon_foreground.png"
 
   # Minimum sizes
